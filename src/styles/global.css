@@ -1,0 +1,59 @@
+:root {
+  color: #e8e8ec;
+  background: #17191f;
+  font-family: Inter, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+.app-shell {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 2rem;
+  background: radial-gradient(circle at top, #2a2c36 0%, #17191f 58%);
+}
+
+.welcome-card {
+  width: min(100%, 42rem);
+  padding: 3rem;
+  border: 1px solid #3a3d49;
+  border-radius: 1rem;
+  background: rgb(28 30 38 / 88%);
+  box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 22%);
+}
+
+.eyebrow {
+  margin: 0;
+  color: #b8a8ff;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+}
+
+h1 {
+  margin: 0.8rem 0;
+  font-size: clamp(2rem, 6vw, 3.5rem);
+}
+
+.welcome-card > p:last-child {
+  margin: 0;
+  color: #b9bac2;
+  line-height: 1.7;
+}

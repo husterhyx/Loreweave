@@ -1,0 +1,16 @@
+[package]
+name = "loreweave"
+version = "0.1.0"
+description = "A local-first rich-text editor for story creation"
+authors = ["Loreweave"]
+edition = "2021"
+
+[lib]
+name = "loreweave_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }

@@ -1,0 +1,18 @@
+# JavaScript dependencies and build output
+node_modules/
+dist/
+
+# Tauri and Rust build output
+src-tauri/target/
+
+# Local application data and secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+# Local editor settings
+.idea/workspace.xml
+

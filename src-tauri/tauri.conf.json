@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "Loreweave",
+        "backgroundColor": "#1c1c22",
         "width": 1200,
         "height": 800,
         "minWidth": 900,

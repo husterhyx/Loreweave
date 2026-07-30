@@ -1,40 +1,81 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { projectApi, type DocumentKind, type Project, type ProjectDocument } from "../lib/project-api";
 
-type Kind = "设定" | "正文" | "补充说明" | "Flag";
-const documents = [
-  { id: "world", title: "阿斯特拉大陆", kind: "设定" as Kind, words: 1280 },
-  { id: "hero", title: "林霁", kind: "设定" as Kind, words: 864 },
-  { id: "chapter-one", title: "第一章 · 雨夜来信", kind: "正文" as Kind, words: 1826 },
-  { id: "chapter-two", title: "第二章 · 雾港", kind: "正文" as Kind, words: 2160 },
-  { id: "notes", title: "时间线待确认事项", kind: "补充说明" as Kind, words: 246 },
-  { id: "flag", title: "银钥匙的去向", kind: "Flag" as Kind, words: 92 },
+const kinds: { value: DocumentKind; label: string }[] = [
+  { value: "setting", label: "设定" }, { value: "body", label: "正文" },
+  { value: "note", label: "补充说明" }, { value: "flag", label: "Flag" },
 ];
-const kinds: Kind[] = ["设定", "正文", "补充说明", "Flag"];
+const kindLabel = (kind: DocumentKind) => kinds.find((item) => item.value === kind)?.label ?? kind;
 
 export default function App() {
-  const [activeId, setActiveId] = useState("chapter-one");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [documents, setDocuments] = useState<ProjectDocument[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [query, setQuery] = useState("");
-  const active = documents.find((document) => document.id === activeId) ?? documents[0];
-  const visible = useMemo(() => documents.filter((document) => document.title.includes(query) && (!preview || (document.kind !== "补充说明" && document.kind !== "Flag"))), [preview, query]);
+  const [projectName, setProjectName] = useState("");
+  const [documentName, setDocumentName] = useState("");
+  const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
+  const [dialog, setDialog] = useState<"project" | "document" | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState("正在加载…");
+
+  const active = documents.find((document) => document.id === activeId) ?? null;
+  const visible = useMemo(() => documents.filter((document) => document.title.includes(query) && (!preview || !["note", "flag"].includes(document.kind))), [documents, preview, query]);
+
+  useEffect(() => { void loadProjects().finally(() => setLoading(false)); }, []);
+
+  async function loadProjects() {
+    try {
+      const items = await projectApi.listProjects();
+      setProjects(items);
+      if (items[0]) await selectProject(items[0]); else setStatus("创建一个项目，开始编织故事世界");
+    } catch (error) { setStatus(`无法读取本地项目：${String(error)}`); }
+  }
+  async function selectProject(next: Project) {
+    setProject(next); setStatus("正在读取文档…");
+    const items = await projectApi.listDocuments(next.id);
+    setDocuments(items); setActiveId(items[0]?.id ?? null); setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
+  }
+  async function createProject() {
+    if (!projectName.trim()) return;
+    const created = await projectApi.createProject(projectName);
+    setProjects((items) => [...items, created]); setProjectName(""); setDialog(null); await selectProject(created);
+  }
+  async function createDocument() {
+    if (!project) return;
+    const created = await projectApi.createDocument(project.id, documentName.trim() || "未命名文档", documentKind);
+    setDocuments((items) => [...items, created]); setActiveId(created.id); setDocumentName(""); setDialog(null); setStatus("所有更改已保存");
+  }
+  async function saveDocument(next: ProjectDocument) {
+    if (!project) return;
+    setStatus("正在保存…");
+    try { await projectApi.saveDocument(project.id, next); setStatus("所有更改已保存"); }
+    catch (error) { setStatus(`保存失败：${String(error)}`); }
+  }
+  function updateActive(patch: Partial<ProjectDocument>) {
+    if (!active) return;
+    const next = { ...active, ...patch };
+    setDocuments((items) => items.map((item) => item.id === next.id ? next : item));
+    void saveDocument(next);
+  }
+  function enterPreview() {
+    if (active && ["note", "flag"].includes(active.kind)) setActiveId(documents.find((item) => item.kind === "body")?.id ?? null);
+    setPreview(true);
+  }
+
+  if (loading) return <main className="startup-screen">正在打开 Loreweave…</main>;
+  if (!project) return <main className="empty-state"><div><p className="eyebrow">LOREWEAVE</p><h1>开始你的故事世界</h1><p>{status}</p><button className="primary-action" onClick={() => setDialog("project")}>＋ 创建项目</button></div>{dialog === "project" && <Dialog title="创建项目" onClose={() => setDialog(null)}><input autoFocus value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="项目名称" /><button className="primary-action" onClick={() => void createProject()}>创建项目</button></Dialog>}</main>;
 
   return <main className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"}`}>
-    <button className="inspector-toggle" onClick={() => setInspectorOpen((open) => !open)}>{inspectorOpen ? "收起信息栏" : "显示信息栏"}</button>
-    <aside className="sidebar">
-      <header className="brand"><i>L</i><div><b>Loreweave</b><small>故事工作台</small></div><button>•••</button></header>
-      <button className="project">●　星海纪事 <span>⌄</span></button>
-      <div className="create"><button>＋　新建文档</button></div>
-      <label className="search">⌕　<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文档" /></label>
-      <nav>{kinds.filter((kind) => !preview || (kind !== "补充说明" && kind !== "Flag")).map((kind) => <section key={kind}><h3>⌄　{kind}<small>{visible.filter((document) => document.kind === kind).length}</small></h3>{visible.filter((document) => document.kind === kind).map((document) => <button key={document.id} className={active.id === document.id ? "active" : ""} onClick={() => setActiveId(document.id)}>{kind === "Flag" ? "⚑" : "▤"}　{document.title}</button>)}</section>)}</nav>
-      <footer><button onClick={() => setSettingsOpen(true)}>⚙　设置</button><small>● 已保存</small></footer>
-    </aside>
-    <section className="editor"><header className="topbar"><p>星海纪事　/　{active.kind}</p><div><small>● 所有更改已保存</small><span><button className={!preview ? "selected" : ""} onClick={() => setPreview(false)}>✎ 编辑</button><button className={preview ? "selected" : ""} onClick={() => setPreview(true)}>◉ 预览</button></span></div></header><div className="page-wrap"><article><div className="tag">{active.kind}</div><h1>{active.title}</h1><p className="meta">◷ 更新于 刚刚　·　{active.words.toLocaleString("zh-CN")} 字</p>{!preview && <div className="toolbar"><b>B</b>　<em>I</em>　<s>S</s>　│　H1　H2　●　•••</div>}<div className="prose" contentEditable={!preview} suppressContentEditableWarning><p>雨从黄昏一直下到夜里。林霁推开旅店的窗，雾港的灯火在湿漉漉的石板路上铺成一道模糊的金线。</p><p>信封压在桌角，没有署名，只在蜡封上留着一枚银色的钥匙印记。她知道，那是父亲失踪前最后留下的标记。</p><blockquote><b>设定关联</b>银钥匙属于旧王室的密库，每一把都对应一段被遗忘的航路。</blockquote><p>门外响起第三次敲门声时，壁炉里的火焰忽然矮了一截。</p>{!preview && <p className="placeholder">继续书写……</p>}</div></article></div></section>
-    <aside className="inspector"><header><div><b>文档信息</b><small>概览与关联</small></div><button>×</button></header><div className="summary"><p>文档类型 <b>{active.kind}</b></p><p>字数 <b>{active.words.toLocaleString("zh-CN")}</b></p><p>最后修改 <b>刚刚</b></p></div><section><h2>⌁　反向链接　<small>2</small></h2><Card title="阿斯特拉大陆" text="提及了“雾港”与“银钥匙”" /><Card title="林霁" text="提及了本章节事件" /></section><section><h2>⚑　相关 Flag　<small>1</small></h2><div className="flag">●　<div><b>银钥匙的去向</b><small>已埋设，等待回收</small></div></div></section><div className="hint"><b>写作提示</b><p>这是示例数据。接入本地项目后，这里会显示真实的关联与状态。</p></div></aside>
-    {settingsOpen && <div className="overlay" onMouseDown={() => setSettingsOpen(false)}><section className="settings" onMouseDown={(event) => event.stopPropagation()}><header><div><b>设置</b><small>偏好会在后续保存到本地项目</small></div><button onClick={() => setSettingsOpen(false)}>×</button></header><Setting title="深色主题" detail="跟随 Loreweave 的默认阅读界面" /><Setting title="自动保存" detail="编辑时自动保存草稿" /><div className="setting"><div><b>正文字号</b><small>当前为舒适阅读大小</small></div><button>16 px　⌄</button></div></section></div>}
+    <button className="inspector-toggle" title={inspectorOpen ? "收起信息栏" : "显示信息栏"} onClick={() => setInspectorOpen((open) => !open)}>▤</button>
+    <aside className="sidebar"><header className="brand"><i>L</i><div><b>Loreweave</b><small>故事工作台</small></div></header><select className="project-select" value={project.id} onChange={(event) => { const next = projects.find((item) => item.id === event.target.value); if (next) void selectProject(next); }}>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><div className="create"><button onClick={() => setDialog("document")}>＋　新建文档</button></div><label className="search">⌕　<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文档" /></label><nav>{kinds.filter((kind) => !preview || !["note", "flag"].includes(kind.value)).map((kind) => <section key={kind.value}><h3>⌄　{kind.label}<small>{visible.filter((item) => item.kind === kind.value).length}</small></h3>{visible.filter((item) => item.kind === kind.value).map((item) => <button key={item.id} className={item.id === activeId ? "active" : ""} onClick={() => setActiveId(item.id)}>▤　{item.title}</button>)}</section>)}</nav><footer><small>{status}</small></footer></aside>
+    <section className="editor"><header className="topbar"><p>{project.name}　/　{active ? kindLabel(active.kind) : "文档"}</p><div><small>{status}</small><span><button className={!preview ? "selected" : ""} onClick={() => setPreview(false)}>✎ 编辑</button><button className={preview ? "selected" : ""} onClick={enterPreview}>◉ 预览</button></span></div></header>{active ? <div className="page-wrap"><article><div className="tag">{kindLabel(active.kind)}</div><input className="document-title" value={active.title} onChange={(event) => updateActive({ title: event.target.value })} disabled={preview} /><p className="meta">◷　{active.updatedAt || "刚刚"}</p>{!preview && <div className="toolbar"><b>B</b>　<em>I</em>　<s>S</s>　│　H1　H2　●　•••</div>}<div className="prose" contentEditable={!preview} suppressContentEditableWarning onBlur={(event) => updateActive({ content: event.currentTarget.textContent ?? "" })}>{active.content || "开始书写你的故事…"}</div></article></div> : <div className="empty-document">还没有文档。点击“新建文档”开始创作。</div>}</section>
+    {inspectorOpen && <aside className="inspector"><header><div><b>文档信息</b><small>概览与关联</small></div></header>{active ? <><div className="summary"><p>文档类型 <b>{kindLabel(active.kind)}</b></p><p>字数 <b>{active.content.length}</b></p><p>最后修改 <b>{active.updatedAt || "刚刚"}</b></p></div><section><h2>⌁　反向链接</h2><p className="empty-copy">保存设定关联后将在这里显示。</p></section><section><h2>⚑　相关 Flag</h2><p className="empty-copy">Flag 引用与回收状态将在后续加入。</p></section></> : <p className="empty-copy">选择一篇文档查看信息。</p>}</aside>}
+    {dialog === "document" && <Dialog title="新建文档" onClose={() => setDialog(null)}><input autoFocus value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="文档标题" /><select value={documentKind} onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}>{kinds.map((kind) => <option key={kind.value} value={kind.value}>{kind.label}</option>)}</select><button className="primary-action" onClick={() => void createDocument()}>创建文档</button></Dialog>}
   </main>;
 }
 
-function Card({ title, text }: { title: string; text: string }) { return <button className="card">▤　<span><b>{title}</b><small>{text}</small></span>›</button>; }
-function Setting({ title, detail }: { title: string; detail: string }) { return <div className="setting"><div><b>{title}</b><small>{detail}</small></div><button className="toggle">●</button></div>; }
+function Dialog({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) { return <div className="overlay" onMouseDown={onClose}><section className="settings create-dialog" onMouseDown={(event) => event.stopPropagation()}><header><b>{title}</b><button onClick={onClose}>×</button></header>{children}</section></div>; }

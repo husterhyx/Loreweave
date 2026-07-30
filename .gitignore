@@ -12,7 +12,9 @@ src-tauri/target/
 .env
 .env.*
 !.env.example
+local-projects/
+src-tauri/gen/
+*.iml
 
 # Local editor settings
 .idea/workspace.xml
-

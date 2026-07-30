@@ -1,0 +1,20 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type Project = { id: string; name: string };
+export type DocumentKind = "setting" | "body" | "note" | "flag";
+export type ProjectDocument = {
+  id: string;
+  title: string;
+  kind: DocumentKind;
+  content: string;
+  sortOrder: number;
+  updatedAt: string;
+};
+
+export const projectApi = {
+  listProjects: () => invoke<Project[]>("list_projects"),
+  createProject: (name: string) => invoke<Project>("create_project", { name }),
+  listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
+  createDocument: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDocument>("create_document", { projectId, title, kind }),
+  saveDocument: (projectId: string, document: ProjectDocument) => invoke<void>("save_document", { projectId, document }),
+};

@@ -1,6 +1,15 @@
+mod project_store;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            project_store::list_projects,
+            project_store::create_project,
+            project_store::list_documents,
+            project_store::create_document,
+            project_store::save_document,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Loreweave");
 }

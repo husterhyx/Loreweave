@@ -1,33 +1,976 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
-import { AlarmClock, BookOpen, CalendarClock, CalendarDays, Castle, Clapperboard, Clock, Coffee, Compass, Crown, Eye, Feather, FileText, Flag, Flame, FlaskConical, Flower2, Gem, Ghost, Globe2, Heart, Hourglass, KeyRound, Landmark, LibraryBig, Lightbulb, Map, MapPin, MessageCircle, Moon, Music, NotebookPen, Palette, PenTool, Scroll, ScrollText, Shield, Skull, Sparkles, Star, Sun, Sword, Swords, Target, Telescope, Timer, TreePine, Users, UserRound, WandSparkles, Watch, Zap, type LucideIcon } from "lucide-react";
+import { GripVertical, Trash2 } from "lucide-react";
+import {
+  AlarmClock,
+  BookOpen,
+  CalendarClock,
+  CalendarDays,
+  Castle,
+  Clapperboard,
+  Clock,
+  Coffee,
+  Compass,
+  Crown,
+  Eye,
+  Feather,
+  FileText,
+  Flag,
+  Flame,
+  FlaskConical,
+  Flower2,
+  Gem,
+  Ghost,
+  Globe2,
+  Heart,
+  Hourglass,
+  KeyRound,
+  Landmark,
+  LibraryBig,
+  Lightbulb,
+  Map,
+  MapPin,
+  MessageCircle,
+  Moon,
+  Music,
+  NotebookPen,
+  Palette,
+  PenTool,
+  Scroll,
+  ScrollText,
+  Shield,
+  Skull,
+  Sparkles,
+  Star,
+  Sun,
+  Sword,
+  Swords,
+  Target,
+  Telescope,
+  Timer,
+  TreePine,
+  Users,
+  UserRound,
+  WandSparkles,
+  Watch,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
 import RichEditor from "../components/RichEditor";
-import { projectApi, type DocumentKind, type Project, type ProjectDocument } from "../lib/project-api";
+import {
+  projectApi,
+  type DocumentKind,
+  type Project,
+  type ProjectDocument,
+} from "../lib/project-api";
 
-const kinds: { value: DocumentKind; label: string }[] = [{ value: "setting", label: "设定" }, { value: "body", label: "正文" }, { value: "note", label: "补充说明" }, { value: "flag", label: "Flag" }];
-const fonts = [{ value: "default", label: "默认字体" }, { value: "serif", label: "衬线" }, { value: "sans", label: "无衬线" }, { value: "songti", label: "宋体" }, { value: "yahei", label: "微软雅黑" }, { value: "heiti", label: "黑体" }, { value: "kaiti", label: "楷体" }, { value: "fangsong", label: "仿宋" }] as const;
-const iconChoices: { value: string; label: string; Icon: LucideIcon }[] = [{ value: "file-text", label: "文档", Icon: FileText }, { value: "notebook-pen", label: "笔记", Icon: NotebookPen }, { value: "scroll-text", label: "卷轴", Icon: ScrollText }, { value: "flag", label: "Flag", Icon: Flag }, { value: "book-open", label: "书籍", Icon: BookOpen }, { value: "library", label: "图书馆", Icon: LibraryBig }, { value: "clock", label: "时钟 时间", Icon: Clock }, { value: "alarm-clock", label: "闹钟 时间", Icon: AlarmClock }, { value: "calendar", label: "日历 时间", Icon: CalendarDays }, { value: "calendar-clock", label: "日历时钟 时间", Icon: CalendarClock }, { value: "hourglass", label: "沙漏 时间", Icon: Hourglass }, { value: "timer", label: "计时器 时间", Icon: Timer }, { value: "watch", label: "手表 时间", Icon: Watch }, { value: "users", label: "人物", Icon: Users }, { value: "user", label: "角色", Icon: UserRound }, { value: "heart", label: "情感", Icon: Heart }, { value: "crown", label: "王冠", Icon: Crown }, { value: "castle", label: "城堡", Icon: Castle }, { value: "map", label: "地图", Icon: Map }, { value: "map-pin", label: "地点", Icon: MapPin }, { value: "compass", label: "罗盘", Icon: Compass }, { value: "globe", label: "世界", Icon: Globe2 }, { value: "sword", label: "武器", Icon: Sword }, { value: "swords", label: "战斗", Icon: Swords }, { value: "shield", label: "盾牌", Icon: Shield }, { value: "target", label: "目标", Icon: Target }, { value: "key", label: "钥匙", Icon: KeyRound }, { value: "gem", label: "宝石", Icon: Gem }, { value: "flask", label: "药剂", Icon: FlaskConical }, { value: "flame", label: "火焰", Icon: Flame }, { value: "moon", label: "月亮", Icon: Moon }, { value: "sun", label: "太阳", Icon: Sun }, { value: "sparkles", label: "灵感", Icon: Sparkles }, { value: "wand", label: "魔法", Icon: WandSparkles }, { value: "ghost", label: "幽灵", Icon: Ghost }, { value: "skull", label: "危险", Icon: Skull }, { value: "eye", label: "观察", Icon: Eye }, { value: "message", label: "对话", Icon: MessageCircle }, { value: "feather", label: "羽毛", Icon: Feather }, { value: "palette", label: "艺术", Icon: Palette }, { value: "pen", label: "创作", Icon: PenTool }, { value: "music", label: "音乐", Icon: Music }, { value: "clapperboard", label: "剧本", Icon: Clapperboard }, { value: "landmark", label: "地标", Icon: Landmark }, { value: "telescope", label: "望远镜", Icon: Telescope }, { value: "tree", label: "森林", Icon: TreePine }, { value: "flower", label: "花朵", Icon: Flower2 }, { value: "coffee", label: "咖啡", Icon: Coffee }, { value: "lightbulb", label: "想法", Icon: Lightbulb }, { value: "scroll", label: "手稿", Icon: Scroll }];
-const iconColors = [{ label: "默认", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }, { label: "玫红", value: "#dc8cb7" }, { label: "橙色", value: "#ed9c68" }];
-type EditorFont = typeof fonts[number]["value"]; type EditorSpacing = "compact" | "standard" | "relaxed";
-const kindLabel = (kind: DocumentKind) => kinds.find((item) => item.value === kind)?.label ?? kind;
-function DocumentIcon({ icon, kind, color, size = 15 }: { icon: string; kind: DocumentKind; color?: string; size?: number }) { const fallback = kind === "setting" ? "notebook-pen" : kind === "note" ? "scroll-text" : kind === "flag" ? "flag" : "file-text"; const Icon = iconChoices.find((choice) => choice.value === icon)?.Icon ?? iconChoices.find((choice) => choice.value === fallback)!.Icon; return <Icon size={size} strokeWidth={1.7} color={color} />; }
+const kinds: { value: DocumentKind; label: string }[] = [
+  { value: "setting", label: "设定" },
+  { value: "body", label: "正文" },
+  { value: "note", label: "补充说明" },
+  { value: "flag", label: "Flag" },
+];
+const fonts = [
+  { value: "default", label: "默认字体" },
+  { value: "serif", label: "衬线" },
+  { value: "sans", label: "无衬线" },
+  { value: "songti", label: "宋体" },
+  { value: "yahei", label: "微软雅黑" },
+  { value: "heiti", label: "黑体" },
+  { value: "kaiti", label: "楷体" },
+  { value: "fangsong", label: "仿宋" },
+] as const;
+const iconChoices: { value: string; label: string; Icon: LucideIcon }[] = [
+  { value: "file-text", label: "文档", Icon: FileText },
+  { value: "notebook-pen", label: "笔记", Icon: NotebookPen },
+  { value: "scroll-text", label: "卷轴", Icon: ScrollText },
+  { value: "flag", label: "Flag", Icon: Flag },
+  { value: "book-open", label: "书籍", Icon: BookOpen },
+  { value: "library", label: "图书馆", Icon: LibraryBig },
+  { value: "clock", label: "时钟 时间", Icon: Clock },
+  { value: "alarm-clock", label: "闹钟 时间", Icon: AlarmClock },
+  { value: "calendar", label: "日历 时间", Icon: CalendarDays },
+  { value: "calendar-clock", label: "日历时钟 时间", Icon: CalendarClock },
+  { value: "hourglass", label: "沙漏 时间", Icon: Hourglass },
+  { value: "timer", label: "计时器 时间", Icon: Timer },
+  { value: "watch", label: "手表 时间", Icon: Watch },
+  { value: "users", label: "人物", Icon: Users },
+  { value: "user", label: "角色", Icon: UserRound },
+  { value: "heart", label: "情感", Icon: Heart },
+  { value: "crown", label: "王冠", Icon: Crown },
+  { value: "castle", label: "城堡", Icon: Castle },
+  { value: "map", label: "地图", Icon: Map },
+  { value: "map-pin", label: "地点", Icon: MapPin },
+  { value: "compass", label: "罗盘", Icon: Compass },
+  { value: "globe", label: "世界", Icon: Globe2 },
+  { value: "sword", label: "武器", Icon: Sword },
+  { value: "swords", label: "战斗", Icon: Swords },
+  { value: "shield", label: "盾牌", Icon: Shield },
+  { value: "target", label: "目标", Icon: Target },
+  { value: "key", label: "钥匙", Icon: KeyRound },
+  { value: "gem", label: "宝石", Icon: Gem },
+  { value: "flask", label: "药剂", Icon: FlaskConical },
+  { value: "flame", label: "火焰", Icon: Flame },
+  { value: "moon", label: "月亮", Icon: Moon },
+  { value: "sun", label: "太阳", Icon: Sun },
+  { value: "sparkles", label: "灵感", Icon: Sparkles },
+  { value: "wand", label: "魔法", Icon: WandSparkles },
+  { value: "ghost", label: "幽灵", Icon: Ghost },
+  { value: "skull", label: "危险", Icon: Skull },
+  { value: "eye", label: "观察", Icon: Eye },
+  { value: "message", label: "对话", Icon: MessageCircle },
+  { value: "feather", label: "羽毛", Icon: Feather },
+  { value: "palette", label: "艺术", Icon: Palette },
+  { value: "pen", label: "创作", Icon: PenTool },
+  { value: "music", label: "音乐", Icon: Music },
+  { value: "clapperboard", label: "剧本", Icon: Clapperboard },
+  { value: "landmark", label: "地标", Icon: Landmark },
+  { value: "telescope", label: "望远镜", Icon: Telescope },
+  { value: "tree", label: "森林", Icon: TreePine },
+  { value: "flower", label: "花朵", Icon: Flower2 },
+  { value: "coffee", label: "咖啡", Icon: Coffee },
+  { value: "lightbulb", label: "想法", Icon: Lightbulb },
+  { value: "scroll", label: "手稿", Icon: Scroll },
+];
+const iconColors = [
+  { label: "默认", value: "#d7d4dc" },
+  { label: "绯红", value: "#ef9a9a" },
+  { label: "琥珀", value: "#e5bb77" },
+  { label: "青绿", value: "#85c9b4" },
+  { label: "天青", value: "#91c6f2" },
+  { label: "紫罗兰", value: "#d5b4ff" },
+  { label: "玫红", value: "#dc8cb7" },
+  { label: "橙色", value: "#ed9c68" },
+];
+type EditorFont = (typeof fonts)[number]["value"];
+type EditorSpacing = "compact" | "standard" | "relaxed";
+const kindLabel = (kind: DocumentKind) =>
+  kinds.find((item) => item.value === kind)?.label ?? kind;
+function DocumentIcon({
+  icon,
+  kind,
+  color,
+  size = 15,
+}: {
+  icon: string;
+  kind: DocumentKind;
+  color?: string;
+  size?: number;
+}) {
+  const fallback =
+    kind === "setting"
+      ? "notebook-pen"
+      : kind === "note"
+        ? "scroll-text"
+        : kind === "flag"
+          ? "flag"
+          : "file-text";
+  const Icon =
+    iconChoices.find((choice) => choice.value === icon)?.Icon ??
+    iconChoices.find((choice) => choice.value === fallback)!.Icon;
+  return <Icon size={size} strokeWidth={1.7} color={color} />;
+}
 
 export default function App() {
-  const [projects, setProjects] = useState<Project[]>([]); const [project, setProject] = useState<Project | null>(null); const [documents, setDocuments] = useState<ProjectDocument[]>([]); const [activeId, setActiveId] = useState<string | null>(null); const [preview, setPreview] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(true); const [query, setQuery] = useState(""); const [projectName, setProjectName] = useState(""); const [documentName, setDocumentName] = useState(""); const [documentKind, setDocumentKind] = useState<DocumentKind>("body"); const [dialog, setDialog] = useState<"project" | "document" | null>(null); const [loading, setLoading] = useState(true); const [entering, setEntering] = useState(false); const [status, setStatus] = useState("正在加载…"); const [collapsedKinds, setCollapsedKinds] = useState<Set<DocumentKind>>(() => new Set()); const [preferencesOpen, setPreferencesOpen] = useState(false); const [iconPickerOpen, setIconPickerOpen] = useState(false); const [iconQuery, setIconQuery] = useState(""); const [editorFont, setEditorFont] = useState<EditorFont>(() => (localStorage.getItem("loreweave.editor-font") as EditorFont) || "default"); const [editorSpacing, setEditorSpacing] = useState<EditorSpacing>(() => (localStorage.getItem("loreweave.editor-spacing") as EditorSpacing) || "standard"); const saveTimer = useRef<number | null>(null);
-  const active = documents.find((document) => document.id === activeId) ?? null; const visible = useMemo(() => documents.filter((document) => document.title.includes(query) && (!preview || !["note", "flag"].includes(document.kind))), [documents, preview, query]); const matchingIcons = useMemo(() => iconChoices.filter((choice) => choice.label.includes(iconQuery) || choice.value.includes(iconQuery.toLowerCase())), [iconQuery]);
-  useEffect(() => { void loadProjects().finally(() => { setEntering(true); window.setTimeout(() => setLoading(false), 280); window.setTimeout(() => setEntering(false), 850); }); return () => { if (saveTimer.current) window.clearTimeout(saveTimer.current); }; }, []);
-  async function loadProjects() { try { const items = await projectApi.listProjects(); setProjects(items); if (items[0]) await selectProject(items[0]); else setStatus("创建一个项目，开始编织故事世界"); } catch (error) { setStatus(`无法读取本地项目：${String(error)}`); } }
-  async function selectProject(next: Project) { if (saveTimer.current) window.clearTimeout(saveTimer.current); setProject(next); setStatus("正在读取文档…"); const items = await projectApi.listDocuments(next.id); setDocuments(items); setActiveId(items[0]?.id ?? null); setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作"); }
-  async function createProject() { if (!projectName.trim()) return; const created = await projectApi.createProject(projectName.trim()); setProjects((items) => [...items, created]); setProjectName(""); setDialog(null); await selectProject(created); }
-  async function createDocument() { if (!project) return; const created = await projectApi.createDocument(project.id, documentName.trim() || "未命名文档", documentKind); setDocuments((items) => [...items, created]); setActiveId(created.id); setDocumentName(""); setDialog(null); setStatus("所有更改已保存"); }
-  function scheduleSave(next: ProjectDocument) { if (!project) return; if (saveTimer.current) window.clearTimeout(saveTimer.current); setStatus("等待保存…"); const projectId = project.id; saveTimer.current = window.setTimeout(async () => { setStatus("正在保存…"); try { await projectApi.saveDocument(projectId, next); setStatus("所有更改已保存"); } catch (error) { setStatus(`保存失败：${String(error)}`); } }, 550); }
-  function updateActive(patch: Partial<ProjectDocument>) { if (!active) return; const next = { ...active, ...patch }; setDocuments((items) => items.map((item) => item.id === next.id ? next : item)); scheduleSave(next); }
-  function enterPreview() { if (active && ["note", "flag"].includes(active.kind)) setActiveId(documents.find((item) => item.kind === "body")?.id ?? null); setPreview(true); }
-  function updateFont(font: EditorFont) { setEditorFont(font); localStorage.setItem("loreweave.editor-font", font); } function updateSpacing(spacing: EditorSpacing) { setEditorSpacing(spacing); localStorage.setItem("loreweave.editor-spacing", spacing); }
-  if (loading) return <main className={`startup-screen ${entering ? "is-leaving" : ""}`}><div className="startup-content"><i className="startup-mark">L</i><b>Loreweave</b><span className="startup-spinner" /><p>正在载入你的故事世界…</p></div></main>;
-  if (!project) return <main className="empty-state"><div><p className="eyebrow">LOREWEAVE</p><h1>开始你的故事世界</h1><p>{status}</p><button className="primary-action" onClick={() => setDialog("project")}>＋ 创建项目</button></div>{dialog === "project" && <Dialog title="创建项目" onClose={() => setDialog(null)}><input autoFocus value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="项目名称" /><button className="primary-action" onClick={() => void createProject()}>创建项目</button></Dialog>}</main>;
-  return <main className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}><button className="inspector-toggle" title={inspectorOpen ? "收起信息栏" : "显示信息栏"} onClick={() => setInspectorOpen((open) => !open)}>▤</button><aside className="sidebar"><header className="brand"><i>L</i><div><b>Loreweave</b><small>故事工作台</small></div></header><select className="project-select" value={project.id} onChange={(event) => { const next = projects.find((item) => item.id === event.target.value); if (next) void selectProject(next); }}>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><div className="create"><button onClick={() => setDialog("document")}>＋　新建文档</button></div><label className="search">⌕　<input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文档" /></label><nav>{kinds.filter((kind) => !preview || !["note", "flag"].includes(kind.value)).map((kind) => { const entries = visible.filter((item) => item.kind === kind.value); const collapsed = collapsedKinds.has(kind.value); return <section key={kind.value}><button className="section-heading" onClick={() => setCollapsedKinds((current) => { const next = new Set(current); next.has(kind.value) ? next.delete(kind.value) : next.add(kind.value); return next; })}><span>{collapsed ? "›" : "⌄"}　{kind.label}</span><small>{entries.length}</small></button>{!collapsed && entries.map((item) => <button key={item.id} className={item.id === activeId ? "active document-item" : "document-item"} onClick={() => setActiveId(item.id)}><DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} /> <span>{item.title}</span></button>)}</section>; })}</nav></aside>
-    <section className="editor"><header className="topbar"><p>{project.name}　/　{active ? kindLabel(active.kind) : "文档"}</p><div><small className={status === "所有更改已保存" ? "save-state is-saved" : "save-state"}>{status}</small><div className="preferences"><button className={preferencesOpen ? "preferences-button active" : "preferences-button"} title="全局版式偏好" onClick={() => setPreferencesOpen((open) => !open)}>Aa</button>{preferencesOpen && <div className="preferences-popover"><b>全局版式</b><label>字体</label><div className="font-options">{fonts.map((font) => <button key={font.value} className={editorFont === font.value ? "active" : ""} onClick={() => updateFont(font.value)}>{font.label}</button>)}</div><label>行距与段距</label><div className="spacing-options">{(["compact", "standard", "relaxed"] as EditorSpacing[]).map((spacing, index) => <button key={spacing} className={editorSpacing === spacing ? "active" : ""} onClick={() => updateSpacing(spacing)}>{["紧", "中", "松"][index]}</button>)}</div></div>}</div><span><button className={!preview ? "selected" : ""} onClick={() => setPreview(false)}>✎ 编辑</button><button className={preview ? "selected" : ""} onClick={enterPreview}>◉ 预览</button></span></div></header>{active ? <div className="page-wrap"><article><div className="tag">{kindLabel(active.kind)}</div><div className="document-heading"><button className="document-icon-trigger" title="更改文档图标" disabled={preview} onClick={() => setIconPickerOpen((open) => !open)}><DocumentIcon icon={active.icon} kind={active.kind} color={active.iconColor} size={28} /></button><input className="document-title" value={active.title} onChange={(event) => updateActive({ title: event.target.value })} disabled={preview} />{iconPickerOpen && !preview && <div className="icon-popover"><header><b>选择图标</b><button title="关闭" onClick={() => setIconPickerOpen(false)}>×</button></header><label className="icon-search">⌕<input autoFocus value={iconQuery} onChange={(event) => setIconQuery(event.target.value)} placeholder="搜索图标" /></label><small>图标库</small><div className="icon-library">{matchingIcons.map((choice) => <button key={choice.value} title={choice.label} className={active.icon === choice.value ? "active" : ""} onClick={() => updateActive({ icon: choice.value })}><choice.Icon size={19} strokeWidth={1.7} /></button>)}</div><small>图标颜色</small><div className="icon-colors">{iconColors.map((color) => <button key={color.value} title={color.label} className={active.iconColor === color.value ? "active" : ""} style={{ "--icon-color": color.value } as React.CSSProperties} onClick={() => updateActive({ iconColor: color.value })} />)}</div></div>}</div><p className="meta">◷　{active.updatedAt || "刚刚"}</p><RichEditor documentId={active.id} content={active.content} preview={preview} spacing={editorSpacing} font={editorFont} onChange={(content) => updateActive({ content })} /></article></div> : <div className="empty-document">还没有文档。点击“新建文档”开始创作。</div>}</section>
-    {inspectorOpen && <aside className="inspector"><header><div><b>文档信息</b><small>概览与关联</small></div></header>{active ? <><div className="summary"><p>文档类型 <b>{kindLabel(active.kind)}</b></p><p>字数 <b>{active.content.length}</b></p><p>最后修改 <b>{active.updatedAt || "刚刚"}</b></p></div><section><h2>⌁　反向链接</h2><p className="empty-copy">保存设定关联后将在这里显示。</p></section><section><h2>⚑　相关 Flag</h2><p className="empty-copy">Flag 引用与回收状态将在后续加入。</p></section></> : <p className="empty-copy">选择一篇文档查看信息。</p>}</aside>}{dialog === "document" && <Dialog title="新建文档" onClose={() => setDialog(null)}><input autoFocus value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="文档标题" /><select value={documentKind} onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}>{kinds.map((kind) => <option key={kind.value} value={kind.value}>{kind.label}</option>)}</select><button className="primary-action" onClick={() => void createDocument()}>创建文档</button></Dialog>}</main>;
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [documents, setDocuments] = useState<ProjectDocument[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [preview, setPreview] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [query, setQuery] = useState("");
+  const [projectName, setProjectName] = useState("");
+  const [documentName, setDocumentName] = useState("");
+  const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
+  const [dialog, setDialog] = useState<"project" | "document" | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [entering, setEntering] = useState(false);
+  const [status, setStatus] = useState("正在加载…");
+  const [collapsedKinds, setCollapsedKinds] = useState<Set<DocumentKind>>(
+    () => new Set(),
+  );
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
+  const [iconQuery, setIconQuery] = useState("");
+  const [editorFont, setEditorFont] = useState<EditorFont>(
+    () =>
+      (localStorage.getItem("loreweave.editor-font") as EditorFont) ||
+      "default",
+  );
+  const [editorSpacing, setEditorSpacing] = useState<EditorSpacing>(
+    () =>
+      (localStorage.getItem("loreweave.editor-spacing") as EditorSpacing) ||
+      "standard",
+  );
+  const saveTimer = useRef<number | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const dragOverRef = useRef<string | null>(null);
+  const dragRef = useRef<{
+    documentId: string;
+    kind: DocumentKind;
+    startX: number;
+    startY: number;
+    dragging: boolean;
+  } | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    documentId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renameDocumentId, setRenameDocumentId] = useState<string | null>(null);
+  const [renameTitle, setRenameTitle] = useState("");
+  const active = documents.find((document) => document.id === activeId) ?? null;
+  const visible = useMemo(
+    () =>
+      documents.filter(
+        (document) =>
+          document.title.includes(query) &&
+          (!preview || !["note", "flag"].includes(document.kind)),
+      ),
+    [documents, preview, query],
+  );
+  const matchingIcons = useMemo(
+    () =>
+      iconChoices.filter(
+        (choice) =>
+          choice.label.includes(iconQuery) ||
+          choice.value.includes(iconQuery.toLowerCase()),
+      ),
+    [iconQuery],
+  );
+  useEffect(() => {
+    void loadProjects().finally(() => {
+      setEntering(true);
+      window.setTimeout(() => setLoading(false), 280);
+      window.setTimeout(() => setEntering(false), 850);
+    });
+    return () => {
+      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    };
+  }, []);
+  useEffect(() => {
+    const closeContextMenu = () => setContextMenu(null);
+    document.addEventListener("click", closeContextMenu);
+    return () => document.removeEventListener("click", closeContextMenu);
+  }, []);
+  useEffect(() => {
+    const finishDocumentDrag = () => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const targetId = dragOverRef.current;
+      dragRef.current = null;
+      dragOverRef.current = null;
+      setDraggedId(null);
+      setDragOverId(null);
+      if (drag.dragging && targetId)
+        void reorderDocuments(drag.kind, drag.documentId, targetId);
+    };
+    const moveDocumentDrag = (event: PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      if (!drag.dragging) {
+        if (
+          Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) <
+          4
+        )
+          return;
+        drag.dragging = true;
+        setDraggedId(drag.documentId);
+        document.body.classList.add("is-document-dragging");
+      }
+      const target = document
+        .elementFromPoint(event.clientX, event.clientY)
+        ?.closest<HTMLElement>("[data-document-id]");
+      const targetId = target?.dataset.documentKind === drag.kind && target.dataset.documentId !== drag.documentId ? (target.dataset.documentId ?? null) : null;
+      dragOverRef.current = targetId;
+      setDragOverId(targetId);
+    };
+    const cancelDocumentDrag = () => {
+      if (!dragRef.current) return;
+      dragRef.current = null;
+      dragOverRef.current = null;
+      setDraggedId(null);
+      setDragOverId(null);
+      document.body.classList.remove("is-document-dragging");
+    };
+    const endDocumentDrag = () => {
+      document.body.classList.remove("is-document-dragging");
+      finishDocumentDrag();
+    };
+    window.addEventListener("pointermove", moveDocumentDrag);
+    window.addEventListener("pointerup", endDocumentDrag);
+    window.addEventListener("blur", cancelDocumentDrag);
+    return () => {
+      window.removeEventListener("pointermove", moveDocumentDrag);
+      window.removeEventListener("pointerup", endDocumentDrag);
+      window.removeEventListener("blur", cancelDocumentDrag);
+      document.body.classList.remove("is-document-dragging");
+    };
+  }, [documents, project, preview, query]);
+  async function loadProjects() {
+    try {
+      const items = await projectApi.listProjects();
+      setProjects(items);
+      if (items[0]) await selectProject(items[0]);
+      else setStatus("创建一个项目，开始编织故事世界");
+    } catch (error) {
+      setStatus(`无法读取本地项目：${String(error)}`);
+    }
+  }
+  async function selectProject(next: Project) {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    setProject(next);
+    setStatus("正在读取文档…");
+    const items = await projectApi.listDocuments(next.id);
+    setDocuments(items);
+    setActiveId(items[0]?.id ?? null);
+    setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
+  }
+  async function createProject() {
+    if (!projectName.trim()) return;
+    const created = await projectApi.createProject(projectName.trim());
+    setProjects((items) => [...items, created]);
+    setProjectName("");
+    setDialog(null);
+    await selectProject(created);
+  }
+  async function createDocument() {
+    if (!project) return;
+    const created = await projectApi.createDocument(
+      project.id,
+      documentName.trim() || "未命名文档",
+      documentKind,
+    );
+    setDocuments((items) => [...items, created]);
+    setActiveId(created.id);
+    setDocumentName("");
+    setDialog(null);
+    setStatus("所有更改已保存");
+  }
+  function scheduleSave(next: ProjectDocument) {
+    if (!project) return;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    setStatus("等待保存…");
+    const projectId = project.id;
+    saveTimer.current = window.setTimeout(async () => {
+      setStatus("正在保存…");
+      try {
+        await projectApi.saveDocument(projectId, next);
+        setStatus("所有更改已保存");
+      } catch (error) {
+        setStatus(`保存失败：${String(error)}`);
+      }
+    }, 550);
+  }
+  function updateActive(patch: Partial<ProjectDocument>) {
+    if (!active) return;
+    const next = { ...active, ...patch };
+    setDocuments((items) =>
+      items.map((item) => (item.id === next.id ? next : item)),
+    );
+    scheduleSave(next);
+  }
+  async function deleteActive() {
+    if (!project || !active) return;
+    const deletedId = active.id;
+    try {
+      await projectApi.deleteDocument(project.id, deletedId);
+      const remaining = documents.filter(
+        (document) => document.id !== deletedId,
+      );
+      setDocuments(remaining);
+      setActiveId(
+        remaining.find((document) => document.kind === active.kind)?.id ??
+          remaining[0]?.id ??
+          null,
+      );
+      setDeleteDialogOpen(false);
+      setStatus("文档已删除");
+    } catch (error) {
+      setStatus(`删除失败：${String(error)}`);
+    }
+  }
+  function beginRename(documentId: string) {
+    const document = documents.find((item) => item.id === documentId);
+    if (!document) return;
+    setActiveId(documentId);
+    setRenameDocumentId(documentId);
+    setRenameTitle(document.title);
+    setContextMenu(null);
+  }
+  function renameDocument() {
+    if (!renameDocumentId || !renameTitle.trim()) return;
+    const document = documents.find((item) => item.id === renameDocumentId);
+    if (!document) return;
+    const next = { ...document, title: renameTitle.trim() };
+    setDocuments((items) =>
+      items.map((item) => (item.id === next.id ? next : item)),
+    );
+    scheduleSave(next);
+    setRenameDocumentId(null);
+    setRenameTitle("");
+  }
+  function startDocumentDrag(event: React.PointerEvent, item: ProjectDocument) {
+    if (preview || query || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragRef.current = {
+      documentId: item.id,
+      kind: item.kind,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragging: false,
+    };
+  }
+  async function reorderDocuments(
+    kind: DocumentKind,
+    sourceId: string | null,
+    targetId: string,
+  ) {
+    if (!project || !sourceId || sourceId === targetId || preview || query)
+      return;
+    const group = documents
+      .filter((document) => document.kind === kind)
+      .sort((left, right) => left.sortOrder - right.sortOrder);
+    const sourceIndex = group.findIndex((document) => document.id === sourceId);
+    const targetIndex = group.findIndex((document) => document.id === targetId);
+    if (sourceIndex < 0 || targetIndex < 0) return;
+    const reordered = [...group];
+    const [moved] = reordered.splice(sourceIndex, 1);
+    reordered.splice(targetIndex, 0, moved);
+    const order = Object.fromEntries(
+      reordered.map((document, index) => [document.id, index]),
+    );
+    setDocuments((items) =>
+      items.map((document) =>
+        document.kind === kind
+          ? { ...document, sortOrder: order[document.id] ?? document.sortOrder }
+          : document,
+      ),
+    );
+    setDraggedId(null);
+    setStatus("正在保存排序…");
+    try {
+      await projectApi.reorderDocuments(
+        project.id,
+        kind,
+        reordered.map((document) => document.id),
+      );
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setStatus(`排序失败：${String(error)}`);
+      const refreshed = await projectApi.listDocuments(project.id);
+      setDocuments(refreshed);
+    }
+  }
+  function enterPreview() {
+    if (active && ["note", "flag"].includes(active.kind))
+      setActiveId(documents.find((item) => item.kind === "body")?.id ?? null);
+    setPreview(true);
+  }
+  function updateFont(font: EditorFont) {
+    setEditorFont(font);
+    localStorage.setItem("loreweave.editor-font", font);
+  }
+  function updateSpacing(spacing: EditorSpacing) {
+    setEditorSpacing(spacing);
+    localStorage.setItem("loreweave.editor-spacing", spacing);
+  }
+  if (loading)
+    return (
+      <main className={`startup-screen ${entering ? "is-leaving" : ""}`}>
+        <div className="startup-content">
+          <i className="startup-mark">L</i>
+          <b>Loreweave</b>
+          <span className="startup-spinner" />
+          <p>正在载入你的故事世界…</p>
+        </div>
+      </main>
+    );
+  if (!project)
+    return (
+      <main className="empty-state">
+        <div>
+          <p className="eyebrow">LOREWEAVE</p>
+          <h1>开始你的故事世界</h1>
+          <p>{status}</p>
+          <button
+            className="primary-action"
+            onClick={() => setDialog("project")}
+          >
+            ＋ 创建项目
+          </button>
+        </div>
+        {dialog === "project" && (
+          <Dialog title="创建项目" onClose={() => setDialog(null)}>
+            <input
+              autoFocus
+              value={projectName}
+              onChange={(event) => setProjectName(event.target.value)}
+              placeholder="项目名称"
+            />
+            <button
+              className="primary-action"
+              onClick={() => void createProject()}
+            >
+              创建项目
+            </button>
+          </Dialog>
+        )}
+      </main>
+    );
+  return (
+    <main
+      className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
+    >
+      <button
+        className="inspector-toggle"
+        title={inspectorOpen ? "收起信息栏" : "显示信息栏"}
+        onClick={() => setInspectorOpen((open) => !open)}
+      >
+        ▤
+      </button>
+      <aside className="sidebar">
+        <header className="brand">
+          <i>L</i>
+          <div>
+            <b>Loreweave</b>
+            <small>故事工作台</small>
+          </div>
+        </header>
+        <select
+          className="project-select"
+          value={project.id}
+          onChange={(event) => {
+            const next = projects.find(
+              (item) => item.id === event.target.value,
+            );
+            if (next) void selectProject(next);
+          }}
+        >
+          {projects.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
+            </option>
+          ))}
+        </select>
+        <div className="create">
+          <button onClick={() => setDialog("document")}>＋　新建文档</button>
+        </div>
+        <label className="search">
+          ⌕　
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索文档"
+          />
+        </label>
+        <nav>
+          {kinds
+            .filter(
+              (kind) => !preview || !["note", "flag"].includes(kind.value),
+            )
+            .map((kind) => {
+              const entries = visible
+                .filter((item) => item.kind === kind.value)
+                .sort((left, right) => left.sortOrder - right.sortOrder);
+              const collapsed = collapsedKinds.has(kind.value);
+              return (
+                <section key={kind.value}>
+                  <button
+                    className="section-heading"
+                    onClick={() =>
+                      setCollapsedKinds((current) => {
+                        const next = new Set(current);
+                        next.has(kind.value)
+                          ? next.delete(kind.value)
+                          : next.add(kind.value);
+                        return next;
+                      })
+                    }
+                  >
+                    <span>
+                      {collapsed ? "›" : "⌄"}　{kind.label}
+                    </span>
+                    <small>{entries.length}</small>
+                  </button>
+                  {!collapsed &&
+                    entries.map((item) => (
+                      <div
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        data-document-id={item.id}
+                        data-document-kind={item.kind}
+                        className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setContextMenu({
+                            documentId: item.id,
+                            x: Math.min(event.clientX, window.innerWidth - 176),
+                            y: Math.min(
+                              event.clientY,
+                              window.innerHeight - 150,
+                            ),
+                          });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ")
+                            setActiveId(item.id);
+                        }}
+                        onClick={() => setActiveId(item.id)}
+                      >
+                        <DocumentIcon
+                          icon={item.icon}
+                          kind={item.kind}
+                          color={item.iconColor}
+                        />{" "}
+                        <span>{item.title}</span>
+                        {!preview && !query && (
+                          <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}>
+                            <GripVertical size={14} strokeWidth={1.7} />
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                </section>
+              );
+            })}
+        </nav>
+      </aside>
+      <section className="editor">
+        <header className="topbar">
+          <p>
+            {project.name}　/　{active ? kindLabel(active.kind) : "文档"}
+          </p>
+          <div>
+            <small
+              className={
+                status === "所有更改已保存"
+                  ? "save-state is-saved"
+                  : "save-state"
+              }
+            >
+              {status}
+            </small>
+            <div className="preferences">
+              <button
+                className={
+                  preferencesOpen
+                    ? "preferences-button active"
+                    : "preferences-button"
+                }
+                title="全局版式偏好"
+                onClick={() => setPreferencesOpen((open) => !open)}
+              >
+                Aa
+              </button>
+              {preferencesOpen && (
+                <div className="preferences-popover">
+                  <b>全局版式</b>
+                  <label>字体</label>
+                  <div className="font-options">
+                    {fonts.map((font) => (
+                      <button
+                        key={font.value}
+                        className={editorFont === font.value ? "active" : ""}
+                        onClick={() => updateFont(font.value)}
+                      >
+                        {font.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label>行距与段距</label>
+                  <div className="spacing-options">
+                    {(
+                      ["compact", "standard", "relaxed"] as EditorSpacing[]
+                    ).map((spacing, index) => (
+                      <button
+                        key={spacing}
+                        className={editorSpacing === spacing ? "active" : ""}
+                        onClick={() => updateSpacing(spacing)}
+                      >
+                        {["紧", "中", "松"][index]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <span>
+              <button
+                className={!preview ? "selected" : ""}
+                onClick={() => setPreview(false)}
+              >
+                ✎ 编辑
+              </button>
+              <button
+                className={preview ? "selected" : ""}
+                onClick={enterPreview}
+              >
+                ◉ 预览
+              </button>
+            </span>
+          </div>
+        </header>
+        {active ? (
+          <div className="page-wrap">
+            <article>
+              <div className="tag">{kindLabel(active.kind)}</div>
+              <div className="document-heading">
+                <button
+                  className="document-icon-trigger"
+                  title="更改文档图标"
+                  disabled={preview}
+                  onClick={() => setIconPickerOpen((open) => !open)}
+                >
+                  <DocumentIcon
+                    icon={active.icon}
+                    kind={active.kind}
+                    color={active.iconColor}
+                    size={28}
+                  />
+                </button>
+                <input
+                  className="document-title"
+                  value={active.title}
+                  onChange={(event) =>
+                    updateActive({ title: event.target.value })
+                  }
+                  disabled={preview}
+                />
+                {iconPickerOpen && !preview && (
+                  <div className="icon-popover">
+                    <header>
+                      <b>选择图标</b>
+                      <button
+                        title="关闭"
+                        onClick={() => setIconPickerOpen(false)}
+                      >
+                        ×
+                      </button>
+                    </header>
+                    <label className="icon-search">
+                      ⌕
+                      <input
+                        autoFocus
+                        value={iconQuery}
+                        onChange={(event) => setIconQuery(event.target.value)}
+                        placeholder="搜索图标"
+                      />
+                    </label>
+                    <small>图标库</small>
+                    <div className="icon-library">
+                      {matchingIcons.map((choice) => (
+                        <button
+                          key={choice.value}
+                          title={choice.label}
+                          className={
+                            active.icon === choice.value ? "active" : ""
+                          }
+                          onClick={() => updateActive({ icon: choice.value })}
+                        >
+                          <choice.Icon size={19} strokeWidth={1.7} />
+                        </button>
+                      ))}
+                    </div>
+                    <small>图标颜色</small>
+                    <div className="icon-colors">
+                      {iconColors.map((color) => (
+                        <button
+                          key={color.value}
+                          title={color.label}
+                          className={
+                            active.iconColor === color.value ? "active" : ""
+                          }
+                          style={
+                            {
+                              "--icon-color": color.value,
+                            } as React.CSSProperties
+                          }
+                          onClick={() =>
+                            updateActive({ iconColor: color.value })
+                          }
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+              <p className="meta">◷　{active.updatedAt || "刚刚"}</p>
+              <RichEditor
+                documentId={active.id}
+                content={active.content}
+                preview={preview}
+                spacing={editorSpacing}
+                font={editorFont}
+                onChange={(content) => updateActive({ content })}
+              />
+            </article>
+          </div>
+        ) : (
+          <div className="empty-document">
+            还没有文档。点击“新建文档”开始创作。
+          </div>
+        )}
+      </section>
+      {inspectorOpen && (
+        <aside className="inspector">
+          <header>
+            <div>
+              <b>文档信息</b>
+              <small>概览与关联</small>
+            </div>
+          </header>
+          {active ? (
+            <>
+              <div className="summary">
+                <p>
+                  文档类型 <b>{kindLabel(active.kind)}</b>
+                </p>
+                <p>
+                  字数 <b>{active.content.length}</b>
+                </p>
+                <p>
+                  最后修改 <b>{active.updatedAt || "刚刚"}</b>
+                </p>
+              </div>
+              <section>
+                <h2>⌁　反向链接</h2>
+                <p className="empty-copy">保存设定关联后将在这里显示。</p>
+              </section>
+              <section>
+                <h2>⚑　相关 Flag</h2>
+                <p className="empty-copy">Flag 引用与回收状态将在后续加入。</p>
+              </section>
+              <section className="document-actions">
+                <button onClick={() => setDeleteDialogOpen(true)}>
+                  <Trash2 size={14} strokeWidth={1.8} /> 删除文档
+                </button>
+              </section>
+            </>
+          ) : (
+            <p className="empty-copy">选择一篇文档查看信息。</p>
+          )}
+        </aside>
+      )}
+      {contextMenu && (
+        <div
+          className="document-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            onClick={() => {
+              setActiveId(contextMenu.documentId);
+              setContextMenu(null);
+            }}
+          >
+            打开文档
+          </button>
+          <button onClick={() => beginRename(contextMenu.documentId)}>
+            重命名
+          </button>
+          <button
+            onClick={() => {
+              setActiveId(contextMenu.documentId);
+              setContextMenu(null);
+              setDeleteDialogOpen(true);
+            }}
+          >
+            删除文档
+          </button>
+        </div>
+      )}
+      {dialog === "document" && (
+        <Dialog title="新建文档" onClose={() => setDialog(null)}>
+          <input
+            autoFocus
+            value={documentName}
+            onChange={(event) => setDocumentName(event.target.value)}
+            placeholder="文档标题"
+          />
+          <select
+            value={documentKind}
+            onChange={(event) =>
+              setDocumentKind(event.target.value as DocumentKind)
+            }
+          >
+            {kinds.map((kind) => (
+              <option key={kind.value} value={kind.value}>
+                {kind.label}
+              </option>
+            ))}
+          </select>
+          <button
+            className="primary-action"
+            onClick={() => void createDocument()}
+          >
+            创建文档
+          </button>
+        </Dialog>
+      )}
+      {renameDocumentId && (
+        <Dialog title="重命名文档" onClose={() => setRenameDocumentId(null)}>
+          <input
+            autoFocus
+            value={renameTitle}
+            onChange={(event) => setRenameTitle(event.target.value)}
+            placeholder="文档标题"
+            onKeyDown={(event) => {
+              if (event.key === "Enter") renameDocument();
+            }}
+          />
+          <div className="delete-dialog-actions">
+            <button onClick={() => setRenameDocumentId(null)}>取消</button>
+            <button className="primary-action" onClick={renameDocument}>
+              保存
+            </button>
+          </div>
+        </Dialog>
+      )}
+      {deleteDialogOpen && active && (
+        <Dialog title="删除文档" onClose={() => setDeleteDialogOpen(false)}>
+          <p className="delete-copy">
+            确定删除“{active.title}”吗？此操作无法撤销。
+          </p>
+          <div className="delete-dialog-actions">
+            <button onClick={() => setDeleteDialogOpen(false)}>取消</button>
+            <button
+              className="danger-action"
+              onClick={() => void deleteActive()}
+            >
+              删除文档
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </main>
+  );
 }
-function Dialog({ title, children, onClose }: { title: string; children: ReactNode; onClose: () => void }) { return <div className="overlay" onMouseDown={onClose}><section className="settings create-dialog" onMouseDown={(event) => event.stopPropagation()}><header><b>{title}</b><button onClick={onClose}>×</button></header>{children}</section></div>; }
+function Dialog({
+  title,
+  children,
+  onClose,
+}: {
+  title: string;
+  children: ReactNode;
+  onClose: () => void;
+}) {
+  return (
+    <div className="overlay" onMouseDown={onClose}>
+      <section
+        className="settings create-dialog"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <header>
+          <b>{title}</b>
+          <button onClick={onClose}>×</button>
+        </header>
+        {children}
+      </section>
+    </div>
+  );
+}

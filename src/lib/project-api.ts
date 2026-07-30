@@ -19,4 +19,6 @@ export const projectApi = {
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
   createDocument: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDocument>("create_document", { projectId, title, kind }),
   saveDocument: (projectId: string, document: ProjectDocument) => invoke<void>("save_document", { projectId, document }),
+  deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
+  reorderDocuments: (projectId: string, kind: DocumentKind, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, documentIds }),
 };

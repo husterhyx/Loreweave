@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{collections::HashSet, fs, path::PathBuf};
 use uuid::Uuid;
 
 #[derive(Serialize, Clone)]
@@ -97,5 +97,29 @@ pub fn create_document(project_id: String, title: String, kind: String) -> Resul
 pub fn save_document(project_id: String, document: Document) -> Result<(), String> {
     let connection = open_database(&project_id)?;
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![document.title.trim(), document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_document(project_id: String, document_id: String) -> Result<(), String> {
+    let connection = open_database(&project_id)?;
+    let deleted = connection.execute("DELETE FROM documents WHERE id = ?1", [document_id]).map_err(|error| error.to_string())?;
+    if deleted != 1 { return Err("Document not found".into()); }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_documents(project_id: String, kind: String, document_ids: Vec<String>) -> Result<(), String> {
+    if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
+    let mut connection = open_database(&project_id)?;
+    let count: i64 = connection.query_row("SELECT COUNT(*) FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+    let unique_count = document_ids.iter().collect::<HashSet<_>>().len();
+    if count < 0 || count as usize != document_ids.len() || unique_count != document_ids.len() { return Err("Invalid document order".into()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    for (index, id) in document_ids.iter().enumerate() {
+        let updated = transaction.execute("UPDATE documents SET sort_order = ?1 WHERE id = ?2 AND kind = ?3", params![index as i64, id, kind]).map_err(|error| error.to_string())?;
+        if updated != 1 { return Err("Invalid document order".into()); }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }

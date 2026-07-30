@@ -4,6 +4,7 @@ import Underline from "@tiptap/extension-underline";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Color from "@tiptap/extension-color";
 import Highlight from "@tiptap/extension-highlight";
+import Placeholder from "@tiptap/extension-placeholder";
 import { useCallback, useEffect, useState, type CSSProperties, type MouseEvent } from "react";
 import { Callout } from "./Callout";
 
@@ -11,7 +12,7 @@ type Props = { documentId: string; content: string; preview: boolean; spacing: "
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
-function contentValue(content: string) { try { return JSON.parse(content); } catch { return content || "开始书写你的故事…"; } }
+function contentValue(content: string) { try { return JSON.parse(content); } catch { return content; } }
 
 export default function RichEditor({ documentId, content, preview, spacing, font, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
@@ -25,7 +26,7 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     setMenu({ left: Math.max(18, Math.min(window.innerWidth - 18, rect.left + rect.width / 2)), top: showBelow ? rect.bottom + 10 : rect.top - 10, placement: showBelow ? "below" : "above", visible: true });
   }, [hideMenu]);
   const editor = useEditor({
-    extensions: [StarterKit, Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout],
+    extensions: [StarterKit, Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout],
     content: contentValue(content),
     editorProps: {
       attributes: { class: "tiptap-prose" },

@@ -9,31 +9,41 @@ pub struct Project { pub id: String, pub name: String }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct Document { pub id: String, pub title: String, pub kind: String, pub content: String, pub sort_order: i64, pub updated_at: String }
+pub struct Document { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub sort_order: i64, pub updated_at: String }
 
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
     let root = workspace.join("local-projects");
     let legacy_root = tauri_directory.join("local-projects");
-    if !root.exists() && legacy_root.exists() {
-        fs::rename(&legacy_root, &root).map_err(|error| error.to_string())?;
-    }
+    if !root.exists() && legacy_root.exists() { fs::rename(&legacy_root, &root).map_err(|error| error.to_string())?; }
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     Ok(root)
 }
-fn project_path(id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); }
-    Ok(projects_root()?.join(id))
-}
+fn project_path(id: &str) -> Result<PathBuf, String> { if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
 fn database_path(id: &str) -> Result<PathBuf, String> { Ok(project_path(id)?.join("loreweave.sqlite")) }
+fn migrate(connection: &Connection) -> Result<(), String> {
+    connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
+    let has_icon: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name = 'icon')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !has_icon { connection.execute_batch(include_str!("../migrations/002_document_icons.sql")).map_err(|error| error.to_string())?; }
+    let has_icon_color: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name = 'icon_color')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !has_icon_color { connection.execute_batch(include_str!("../migrations/003_document_icon_colors.sql")).map_err(|error| error.to_string())?; }
+    connection.execute_batch("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)").map_err(|error| error.to_string())?;
+    let aligned_defaults: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = '004-default-icons')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !aligned_defaults {
+        connection.execute_batch(include_str!("../migrations/004_align_default_document_icons.sql")).map_err(|error| error.to_string())?;
+        connection.execute("INSERT INTO schema_migrations (version) VALUES ('004-default-icons')", []).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
 fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
     if !path.exists() { return Err("Project not found".into()); }
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
-    connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
+    migrate(&connection)?;
     Ok(connection)
 }
+fn default_icon(kind: &str) -> &'static str { match kind { "setting" => "notebook-pen", "note" => "scroll-text", "flag" => "flag", _ => "file-text" } }
 
 #[tauri::command]
 pub fn list_projects() -> Result<Vec<Project>, String> {
@@ -59,19 +69,16 @@ pub fn create_project(name: String) -> Result<Project, String> {
     fs::create_dir_all(path.join("assets")).map_err(|error| error.to_string())?;
     fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
     let connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
-    connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
+    migrate(&connection)?;
     Ok(Project { id, name: trimmed.to_string() })
 }
 
 #[tauri::command]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let connection = open_database(&project_id)?;
-    let mut statement = connection.prepare("SELECT id, title, kind, content, sort_order, updated_at FROM documents ORDER BY kind, sort_order, created_at").map_err(|error| error.to_string())?;
-    let documents = statement
-        .query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, content: row.get(3)?, sort_order: row.get(4)?, updated_at: row.get(5)? }))
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, sort_order, updated_at FROM documents ORDER BY kind, sort_order, created_at").map_err(|error| error.to_string())?;
+    let documents = statement.query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, sort_order: row.get(6)?, updated_at: row.get(7)? }))
+        .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     Ok(documents)
 }
 
@@ -81,13 +88,14 @@ pub fn create_document(project_id: String, title: String, kind: String) -> Resul
     let connection = open_database(&project_id)?;
     let id = Uuid::new_v4().to_string();
     let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
-    connection.execute("INSERT INTO documents (id, title, kind, sort_order) VALUES (?1, ?2, ?3, ?4)", params![id, title.trim(), kind, order]).map_err(|error| error.to_string())?;
-    Ok(Document { id, title: title.trim().to_string(), kind, content: String::new(), sort_order: order, updated_at: "刚刚".into() })
+    let icon = default_icon(&kind).to_string();
+    connection.execute("INSERT INTO documents (id, title, kind, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, title.trim(), kind, icon, order]).map_err(|error| error.to_string())?;
+    Ok(Document { id, title: title.trim().to_string(), kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), sort_order: order, updated_at: "刚刚".into() })
 }
 
 #[tauri::command]
 pub fn save_document(project_id: String, document: Document) -> Result<(), String> {
     let connection = open_database(&project_id)?;
-    connection.execute("UPDATE documents SET title = ?1, content = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = ?3", params![document.title.trim(), document.content, document.id]).map_err(|error| error.to_string())?;
+    connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![document.title.trim(), document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
     Ok(())
 }

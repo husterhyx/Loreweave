@@ -6,6 +6,8 @@ export type ProjectDocument = {
   id: string;
   title: string;
   kind: DocumentKind;
+  icon: string;
+  iconColor: string;
   content: string;
   sortOrder: number;
   updatedAt: string;

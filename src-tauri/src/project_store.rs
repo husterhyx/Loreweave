@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
 
 #[derive(Serialize, Clone)]
@@ -15,6 +15,10 @@ pub struct Document { pub id: String, pub title: String, pub kind: String, pub i
 #[serde(rename_all = "camelCase")]
 pub struct Backlink { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAsset { pub id: String, pub path: String }
+
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
@@ -26,6 +30,23 @@ fn projects_root() -> Result<PathBuf, String> {
 }
 fn project_path(id: &str) -> Result<PathBuf, String> { if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
 fn database_path(id: &str) -> Result<PathBuf, String> { Ok(project_path(id)?.join("loreweave.sqlite")) }
+fn assets_path(id: &str) -> Result<PathBuf, String> {
+    let path = project_path(id)?.join("assets");
+    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+const MAX_IMAGE_SIZE: u64 = 20 * 1024 * 1024;
+fn image_extension(path: &Path) -> Result<String, String> {
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
+    if ["png", "jpg", "jpeg", "gif", "webp", "avif"].contains(&extension.as_str()) { Ok(extension) } else { Err("Unsupported image type".into()) }
+}
+fn save_image_bytes(project_id: &str, bytes: &[u8], extension: &str) -> Result<ImageAsset, String> {
+    if bytes.len() as u64 > MAX_IMAGE_SIZE { return Err("Image files may not exceed 20 MB".into()); }
+    let id = Uuid::new_v4().to_string();
+    let path = assets_path(project_id)?.join(format!("{}.{}", id, extension));
+    fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(ImageAsset { id, path: path.to_string_lossy().to_string() })
+}
 fn migrate(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
     let has_icon: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name = 'icon')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
@@ -87,6 +108,36 @@ pub fn create_project(name: String) -> Result<Project, String> {
     let connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
     migrate(&connection)?;
     Ok(Project { id, name: trimmed.to_string() })
+}
+
+#[tauri::command]
+pub fn import_local_image(project_id: String, source_path: String) -> Result<ImageAsset, String> {
+    let source = PathBuf::from(source_path);
+    if !source.is_file() { return Err("Image file not found".into()); }
+    let metadata = fs::metadata(&source).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_IMAGE_SIZE { return Err("Image files may not exceed 20 MB".into()); }
+    let extension = image_extension(&source)?;
+    let bytes = fs::read(source).map_err(|error| error.to_string())?;
+    save_image_bytes(&project_id, &bytes, &extension)
+}
+
+#[tauri::command]
+pub fn import_remote_image(project_id: String, url: String) -> Result<ImageAsset, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid image URL".to_string())?;
+    if !["http", "https"].contains(&parsed.scheme()) { return Err("Only http and https image URLs are supported".into()); }
+    let response = reqwest::blocking::Client::builder().timeout(Duration::from_secs(25)).build().map_err(|error| error.to_string())?.get(parsed.clone()).send().map_err(|error| error.to_string())?.error_for_status().map_err(|error| error.to_string())?;
+    if response.content_length().is_some_and(|size| size > MAX_IMAGE_SIZE) { return Err("Image files may not exceed 20 MB".into()); }
+    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("");
+    let extension = image_extension(Path::new(parsed.path())).or_else(|_| match content_type.split(';').next().unwrap_or("") {
+        "image/png" => Ok::<String, String>("png".into()),
+        "image/jpeg" => Ok("jpg".into()),
+        "image/gif" => Ok("gif".into()),
+        "image/webp" => Ok("webp".into()),
+        "image/avif" => Ok("avif".into()),
+        _ => Err("Unsupported image type".into()),
+    })?;
+    let bytes = response.bytes().map_err(|error| error.to_string())?;
+    save_image_bytes(&project_id, &bytes, &extension)
 }
 
 #[tauri::command]

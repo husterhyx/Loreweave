@@ -13,10 +13,13 @@ export type ProjectDocument = {
   sortOrder: number;
   updatedAt: string;
 };
+export type ImageAsset = { id: string; path: string };
 
 export const projectApi = {
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string) => invoke<Project>("create_project", { name }),
+  importLocalImage: (projectId: string, sourcePath: string) => invoke<ImageAsset>("import_local_image", { projectId, sourcePath }),
+  importRemoteImage: (projectId: string, url: string) => invoke<ImageAsset>("import_remote_image", { projectId, url }),
   renameProject: (projectId: string, name: string) => invoke<Project>("rename_project", { projectId, name }),
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),

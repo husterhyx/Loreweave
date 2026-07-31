@@ -1,6 +1,6 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
 
-export type ReferenceTarget = { id: string; title: string; preview: string };
+export type ReferenceTarget = { id: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[] };
 type ContentNode = { type?: string; text?: string; marks?: { type: string; attrs?: Record<string, unknown> }[]; content?: ContentNode[]; [key: string]: unknown };
 
 export const DocumentReference = Mark.create({

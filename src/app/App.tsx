@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
@@ -178,27 +180,40 @@ function DocumentIcon({
 // without changing how previews and automatic references are generated.
 const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
 const MAX_DOCUMENT_TITLE_LENGTH = 20;
+type PreviewPart = { type: "text" | "image"; value: string };
+type PreviewPayload = { text: string; parts: PreviewPart[] };
 
-function documentPreview(
+function documentPreviewPayload(
   content: string,
   characterLimit = DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT,
-) {
+) : PreviewPayload {
   try {
     const textOf = (node: { text?: string; content?: unknown[] }): string => node.text ?? node.content?.map((child) => textOf(child as { text?: string; content?: unknown[] })).join("") ?? "";
-    const root = JSON.parse(content) as { content?: unknown[] };
-    const paragraphs = (root.content ?? []).map((node) => textOf(node as { text?: string; content?: unknown[] }).replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 3);
-    const preview = paragraphs.join("\n");
-    return preview.length > characterLimit
-      ? `${preview.slice(0, characterLimit).trimEnd()}…`
-      : preview;
+    const root = JSON.parse(content) as { content?: { type?: string; attrs?: { src?: unknown }; text?: string; content?: unknown[] }[] };
+    const segments: PreviewPart[] = [];
+    for (const node of root.content ?? []) {
+      if (node.type === "image" && typeof node.attrs?.src === "string") segments.push({ type: "image", value: node.attrs.src });
+      else {
+        const text = textOf(node).replace(/\s+/g, " ").trim();
+        if (text) segments.push({ type: "text", value: text });
+      }
+      if (segments.length >= 3) break;
+    }
+    let remainingCharacters = characterLimit;
+    const parts = segments.flatMap((segment) => {
+      if (segment.type === "image") return [segment];
+      if (remainingCharacters <= 0) return [];
+      const value = segment.value.length > remainingCharacters ? `${segment.value.slice(0, remainingCharacters).trimEnd()}…` : segment.value;
+      remainingCharacters -= segment.value.length;
+      return value ? [{ type: "text" as const, value }] : [];
+    });
+    return { text: parts.filter((part) => part.type === "text").map((part) => part.value).join("\n"), parts };
   } catch {
     const preview = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 3).join("\n");
-    return preview.length > characterLimit
-      ? `${preview.slice(0, characterLimit).trimEnd()}…`
-      : preview;
+    const text = preview.length > characterLimit ? `${preview.slice(0, characterLimit).trimEnd()}…` : preview;
+    return { text, parts: text ? [{ type: "text", value: text }] : [] };
   }
 }
-
 function displayUpdatedAt(updatedAt: string) {
   if (!updatedAt || updatedAt === "刚刚") return "刚刚";
   const date = new Date(`${updatedAt.replace(" ", "T").replace(/Z$/, "")}Z`);
@@ -240,8 +255,15 @@ export default function App() {
   const [selectedFlagTargetId, setSelectedFlagTargetId] = useState<string | null>(null);
   const [flagInsertRequest, setFlagInsertRequest] = useState<{ id: number; target: { id: string; title: string }; phase: "setup" | "payoff" } | null>(null);
   const [flagInsertSequence, setFlagInsertSequence] = useState(0);
+  const [imagePickerOpen, setImagePickerOpen] = useState(false);
+  const [imageMode, setImageMode] = useState<"local" | "url">("local");
+  const [imageUrl, setImageUrl] = useState("");
+  const [saveRemoteImage, setSaveRemoteImage] = useState(true);
+  const [imageError, setImageError] = useState("");
+  const [imageInsertRequest, setImageInsertRequest] = useState<{ id: number; src: string; assetId: string | null; title: string } | null>(null);
+  const [imageInsertSequence, setImageInsertSequence] = useState(0);
   const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string } | null>(null);
-  const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; x: number; y: number } | null>(null);
+  const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; previewParts: PreviewPart[]; x: number; y: number } | null>(null);
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [projectName, setProjectName] = useState("");
@@ -314,15 +336,15 @@ export default function App() {
     [iconQuery],
   );
   const referenceTargets = useMemo(
-    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => ({ id: document.id, title: document.title, preview: documentPreview(document.content) })),
+    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
     [documents, activeId],
   );
   const manualLinkTargets = useMemo(
-    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => ({ id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: documentPreview(document.content) })),
+    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: preview.text, previewParts: preview.parts }; }),
     [documents, activeId],
   );
   const flagTargets = useMemo(
-    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId).map((document) => ({ id: document.id, title: document.title })),
+    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
     [documents, activeId],
   );
   const flagUsage = useMemo(() => {
@@ -381,12 +403,14 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); };
+    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
   useEffect(() => {
     setInspectorPreview(null);
+    setImagePickerOpen(false);
+    setImageError("");
   }, [activeId, preview]);
   useEffect(() => {
     if (!project || !active) { setBacklinks([]); return; }
@@ -585,6 +609,52 @@ export default function App() {
     setFlagPickerOpen(false);
     setSelectedFlagTargetId(null);
   }
+  function requestImageInsert(src: string, assetId: string | null, title: string) {
+    const id = imageInsertSequence + 1;
+    setImageInsertSequence(id);
+    setImageInsertRequest({ id, src, assetId, title });
+    setImagePickerOpen(false);
+    setImageError("");
+  }
+  async function chooseLocalImage() {
+    if (!project) return;
+    try {
+      setImageError("");
+      const selected = await openFileDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "gif", "webp", "avif"] }],
+      });
+      if (typeof selected !== "string") return;
+      const asset = await projectApi.importLocalImage(project.id, selected);
+      requestImageInsert(convertFileSrc(asset.path), asset.id, "本地图片");
+    } catch (error) {
+      setImageError(`导入图片失败 ${String(error)}`);
+    }
+  }
+  async function insertOnlineImage() {
+    if (!project) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(imageUrl.trim());
+      if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("仅支持 http 或 https 地址");
+    } catch (error) {
+      setImageError(error instanceof Error && error.message ? error.message : "请输入有效的图片地址");
+      return;
+    }
+    try {
+      setImageError("");
+      if (saveRemoteImage) {
+        const asset = await projectApi.importRemoteImage(project.id, parsed.href);
+        requestImageInsert(convertFileSrc(asset.path), asset.id, "在线图片副本");
+      } else {
+        requestImageInsert(parsed.href, null, "在线图片");
+      }
+      setImageUrl("");
+    } catch (error) {
+      setImageError(`获取在线图片失败 ${String(error)}`);
+    }
+  }
   function removeFlagSetupAndPayoffsEverywhere(flagId: string, setupTokenId: string | null, sourceDocumentId: string) {
     if (!project) return null;
     const setupCount = documents.flatMap((document) => extractFlagReferences(document.content)).filter((occurrence) => occurrence.targetId === flagId && occurrence.phase === "setup").length;
@@ -608,19 +678,24 @@ export default function App() {
     flagFocusSequenceRef.current += 1;
     setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId });
   }
-  function showInspectorPreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, previewText: string) {
+  function showInspectorPreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, preview: string | PreviewPayload) {
     const bounds = event.currentTarget.getBoundingClientRect();
     const previewWidth = Math.min(270, window.innerWidth - 24);
     const gap = 12;
     const left = bounds.right + gap + previewWidth <= window.innerWidth - 12
       ? bounds.right + gap
       : Math.max(12, bounds.left - gap - previewWidth);
+    const estimatedHeight = typeof preview === "string" ? 160 : Math.min(390, 54 + preview.parts.reduce((height, part) => height + (part.type === "image" ? 92 : 42), 0));
+    const top = bounds.top + estimatedHeight <= window.innerHeight - 12
+      ? bounds.top
+      : Math.max(12, bounds.top - estimatedHeight - gap);
     setInspectorPreview({
       title: document.title,
       kind: document.kind,
-      preview: previewText,
+      preview: typeof preview === "string" ? preview : preview.text,
+      previewParts: typeof preview === "string" ? (preview ? [{ type: "text", value: preview }] : []) : preview.parts,
       x: left,
-      y: Math.max(12, Math.min(bounds.top, window.innerHeight - 160)),
+      y: top,
     });
   }
   async function deleteActive() {
@@ -1075,8 +1150,11 @@ export default function App() {
                 font={editorFont}
                 referenceTargets={referenceTargets}
                 linkTargets={manualLinkTargets}
+                flagPreviewTargets={flagTargets}
                 flagInsertRequest={active.kind === "body" ? flagInsertRequest : null}
                 onFlagInserted={() => setFlagInsertRequest(null)}
+                imageInsertRequest={imageInsertRequest}
+                onImageInserted={() => setImageInsertRequest(null)}
                 flagFocusRequest={flagFocusRequest}
                 onFlagFocused={() => setFlagFocusRequest(null)}
                 onRemoveFlagSetupAndPayoffs={removeFlagSetupAndPayoffsEverywhere}
@@ -1096,25 +1174,14 @@ export default function App() {
           <header>
             <div>
               <b>文档信息</b>
-              <small>概览与关联</small>
             </div>
+            {active && <small className="inspector-word-count">{documentCharacterCount(active.content).toLocaleString()} 字</small>}
           </header>
           {active ? (
             <>
-              <div className="summary">
-                <p>
-                  文档类型 <b>{kindLabel(active.kind)}</b>
-                </p>
-                <p>
-                  字数 <b>{documentCharacterCount(active.content).toLocaleString()}</b>
-                </p>
-                <p>
-                  最后修改 <b>{displayUpdatedAt(active.updatedAt)}</b>
-                </p>
-              </div>
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
-                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreview(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
               </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
@@ -1127,9 +1194,18 @@ export default function App() {
                 <h2>⚑　Flag</h2>
                 <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
                 {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreview(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
-              {inspectorPreview && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b><p>{inspectorPreview.preview}</p></div>}
+              {!preview && <section className="image-insert-section">
+                <h2>▧　图片</h2>
+                <button className="image-insert-trigger" title="图片将作为独立段落插入到当前光标处" onClick={(event) => { event.stopPropagation(); setImagePickerOpen((open) => !open); setImageError(""); }}>＋　插入图片</button>
+                {imagePickerOpen && <div className="image-insert-picker" onClick={(event) => event.stopPropagation()}>
+                  <div className="image-insert-modes"><button className={imageMode === "local" ? "active" : ""} onClick={() => { setImageMode("local"); setImageError(""); }}>本地图片</button><button className={imageMode === "url" ? "active" : ""} onClick={() => { setImageMode("url"); setImageError(""); }}>在线图片</button></div>
+                  {imageMode === "local" ? <><p>导入后将复制到当前项目的素材文件夹</p><button className="image-file-picker" onClick={() => void chooseLocalImage()}>选择本地图片</button></> : <><input autoFocus value={imageUrl} onChange={(event) => setImageUrl(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void insertOnlineImage(); }} placeholder="https://example.com/image.png" /><label className="image-local-copy"><input type="checkbox" checked={saveRemoteImage} onChange={(event) => setSaveRemoteImage(event.target.checked)} /> 保存一份本地副本</label><button className="image-file-picker" onClick={() => void insertOnlineImage()}>插入在线图片</button></>}
+                  {imageError && <small className="image-insert-error">{imageError}</small>}
+                </div>}
+              </section>}
+              {inspectorPreview && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
               <section className="document-actions">
                 <button onClick={() => setDeleteDialogOpen(true)}>
                   <Trash2 size={14} strokeWidth={1.8} /> 删除文档

@@ -5,6 +5,7 @@ export type ManualLinkTarget = {
   title: string;
   kind: "body" | "note";
   preview: string;
+  previewParts?: { type: "text" | "image"; value: string }[];
 };
 
 type ContentNode = {

@@ -21,7 +21,11 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$HOME/Documents/富文本编辑器/Loreweave/local-projects/**"]
+      }
     }
   },
   "bundle": {

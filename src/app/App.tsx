@@ -182,6 +182,7 @@ const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
 const MAX_DOCUMENT_TITLE_LENGTH = 20;
 type PreviewPart = { type: "text" | "image"; value: string };
 type PreviewPayload = { text: string; parts: PreviewPart[] };
+type SearchResult = { document: ProjectDocument; snippet: string };
 
 function documentPreviewPayload(
   content: string,
@@ -213,6 +214,45 @@ function documentPreviewPayload(
     const text = preview.length > characterLimit ? `${preview.slice(0, characterLimit).trimEnd()}…` : preview;
     return { text, parts: text ? [{ type: "text", value: text }] : [] };
   }
+}
+
+function documentSearchText(content: string) {
+  try {
+    const parts: string[] = [];
+    const visit = (node: { type?: string; text?: unknown; attrs?: { title?: unknown }; content?: unknown[] }) => {
+      if (typeof node.text === "string") parts.push(node.text);
+      if (node.type === "flagToken" && typeof node.attrs?.title === "string") parts.push(node.attrs.title);
+      node.content?.forEach((child) => visit(child as { type?: string; text?: unknown; attrs?: { title?: unknown }; content?: unknown[] }));
+    };
+    visit(JSON.parse(content));
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  } catch {
+    return content.replace(/\s+/g, " ").trim();
+  }
+}
+
+function searchSnippet(text: string, index: number, length: number) {
+  const start = Math.max(0, index - 26);
+  const end = Math.min(text.length, index + length + 54);
+  return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
+}
+
+function SearchHighlight({ text, query }: { text: string; query: string }) {
+  const keyword = query.trim();
+  if (!keyword) return text;
+  const normalizedText = text.toLocaleLowerCase();
+  const normalizedKeyword = keyword.toLocaleLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let index = normalizedText.indexOf(normalizedKeyword, cursor);
+  while (index >= 0) {
+    if (index > cursor) parts.push(text.slice(cursor, index));
+    parts.push(<mark key={`${index}-${cursor}`}>{text.slice(index, index + keyword.length)}</mark>);
+    cursor = index + keyword.length;
+    index = normalizedText.indexOf(normalizedKeyword, cursor);
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return <>{parts}</>;
 }
 function displayUpdatedAt(updatedAt: string) {
   if (!updatedAt || updatedAt === "刚刚") return "刚刚";
@@ -266,6 +306,9 @@ export default function App() {
   const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; previewParts: PreviewPart[]; x: number; y: number } | null>(null);
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
+  const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
+  const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string } | null>(null);
+  const searchFocusSequenceRef = useRef(0);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
@@ -321,11 +364,22 @@ export default function App() {
     () =>
       documents.filter(
         (document) =>
-          document.title.includes(query) &&
-          (!preview || !["note", "flag"].includes(document.kind)),
+          !preview || !["note", "flag"].includes(document.kind),
       ),
-    [documents, preview, query],
+    [documents, preview],
   );
+  const searchResults = useMemo(() => {
+    const keyword = query.trim();
+    if (!keyword) return [];
+    const normalizedKeyword = keyword.toLocaleLowerCase();
+    return documents.filter((document) => (!preview || !["note", "flag"].includes(document.kind)) && (searchKind === "all" || document.kind === searchKind)).flatMap((document): SearchResult[] => {
+      const titleIndex = document.title.toLocaleLowerCase().indexOf(normalizedKeyword);
+      const content = documentSearchText(document.content);
+      const contentIndex = content.toLocaleLowerCase().indexOf(normalizedKeyword);
+      if (titleIndex < 0 && contentIndex < 0) return [];
+      return [{ document, snippet: contentIndex >= 0 ? searchSnippet(content, contentIndex, keyword.length) : "" }];
+    });
+  }, [documents, preview, query, searchKind]);
   const matchingIcons = useMemo(
     () =>
       iconChoices.filter(
@@ -670,6 +724,12 @@ export default function App() {
     void Promise.all(changed.map((document) => projectApi.saveDocument(project.id, document))).then(() => setStatus("所有更改已保存")).catch((error) => setStatus(`保存失败：${String(error)}`));
     return updated.find((document) => document.id === sourceDocumentId)?.content ?? null;
   }
+  function openSearchResult(result: SearchResult) {
+    setActiveId(result.document.id);
+    setPreview(false);
+    searchFocusSequenceRef.current += 1;
+    setSearchFocusRequest({ id: searchFocusSequenceRef.current, query: query.trim() });
+  }
   function navigateToFlag(documentId: string, tokenId: string | null) {
     setInspectorPreview(null);
     setActiveId(documentId);
@@ -913,7 +973,17 @@ export default function App() {
           />
         </label>
         <nav>
-          {kinds
+          {query.trim() ? <>
+            <div className="search-kind-filters">
+              <button className={searchKind === "all" ? "active" : ""} onClick={() => setSearchKind("all")}>全部</button>
+              {kinds.filter((kind) => !preview || !["note", "flag"].includes(kind.value)).map((kind) => <button key={kind.value} className={searchKind === kind.value ? "active" : ""} onClick={() => setSearchKind(kind.value)}>{kind.label}</button>)}
+            </div>
+            <p className="search-result-summary">找到 {searchResults.length} 个结果</p>
+            <div className="search-results">
+              {searchResults.map((result) => <button key={result.document.id} className={result.document.id === activeId ? "active" : ""} onClick={() => openSearchResult(result)}><DocumentIcon icon={result.document.icon} kind={result.document.kind} color={result.document.iconColor} /><span><b><SearchHighlight text={result.document.title} query={query} /></b><small><em>{kindLabel(result.document.kind)}</em>{result.snippet && <SearchHighlight text={result.snippet} query={query} />}</small></span></button>)}
+              {!searchResults.length && <p className="empty-search-result">没有找到匹配内容</p>}
+            </div>
+          </> : kinds
             .filter(
               (kind) => !preview || !["note", "flag"].includes(kind.value),
             )
@@ -1157,6 +1227,8 @@ export default function App() {
                 onImageInserted={() => setImageInsertRequest(null)}
                 flagFocusRequest={flagFocusRequest}
                 onFlagFocused={() => setFlagFocusRequest(null)}
+                searchFocusRequest={searchFocusRequest}
+                onSearchFocused={() => setSearchFocusRequest(null)}
                 onRemoveFlagSetupAndPayoffs={removeFlagSetupAndPayoffsEverywhere}
                 onNavigate={(documentId) => { setActiveId(documentId); setPreview(false); }}
                 onChange={(content) => updateActive({ content })}

@@ -6,7 +6,7 @@ import { TextStyle } from "@tiptap/extension-text-style";
 import Color from "@tiptap/extension-color";
 import Highlight from "@tiptap/extension-highlight";
 import Placeholder from "@tiptap/extension-placeholder";
-import { NodeSelection } from "@tiptap/pm/state";
+import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { Callout } from "./Callout";
@@ -15,7 +15,7 @@ import { ManualLink, type ManualLinkTarget } from "./ManualLink";
 import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
 import { StoryImage } from "./StoryImage";
 
-type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -30,7 +30,7 @@ function normalizeUrl(value: string) {
   } catch { return null; }
 }
 
-export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, flagFocusRequest, onFlagFocused, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
+export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
@@ -50,6 +50,8 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   const handledImageInsertRef = useRef<number | null>(null);
   const imagePointerSelectionRef = useRef(false);
   const handledFlagFocusRef = useRef<number | null>(null);
+  const handledSearchFocusRef = useRef<number | null>(null);
+  const suppressFloatingMenuRef = useRef(false);
   const removeFlagSetupAndPayoffsRef = useRef(onRemoveFlagSetupAndPayoffs);
   useEffect(() => { referenceTargetsRef.current = referenceTargets; }, [referenceTargets]);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
@@ -117,7 +119,7 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   // would incorrectly turn a partial title into a link.
   useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); if (editor) cursorPositionRef.current = editor.state.selection.from; hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu, hideImageMenu]);
   useEffect(() => { editor?.setEditable(!preview); if (preview) { hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); } }, [editor, preview, hideMenu, hideImageMenu]);
-  useEffect(() => { const finishSelection = () => window.setTimeout(revealMenu, 0); document.addEventListener("mouseup", finishSelection); return () => document.removeEventListener("mouseup", finishSelection); }, [revealMenu]);
+  useEffect(() => { const finishSelection = () => window.setTimeout(() => { if (suppressFloatingMenuRef.current) { suppressFloatingMenuRef.current = false; hideMenu(); return; } revealMenu(); }, 0); document.addEventListener("mouseup", finishSelection); return () => document.removeEventListener("mouseup", finishSelection); }, [hideMenu, revealMenu]);
   useEffect(() => {
     const dismissReferencePreview = () => { setHoveredReference(null); hideImageMenu(); };
     // Capture also receives scroll events from the editor's scroll container.
@@ -170,6 +172,38 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     handledFlagFocusRef.current = flagFocusRequest.id;
     onFlagFocused();
   }, [editor, flagFocusRequest, onFlagFocused]);
+  useEffect(() => {
+    if (!editor || !searchFocusRequest || handledSearchFocusRef.current === searchFocusRequest.id) return;
+    const keyword = searchFocusRequest.query.trim();
+    if (!keyword) { handledSearchFocusRef.current = searchFocusRequest.id; onSearchFocused(); return; }
+    let text = "";
+    const positions: number[] = [];
+    editor.state.doc.descendants((node, position) => {
+      if (!node.isText || !node.text) return true;
+      text += node.text;
+      for (let offset = 0; offset < node.text.length; offset += 1) positions.push(position + offset);
+      return true;
+    });
+    const index = text.toLocaleLowerCase().indexOf(keyword.toLocaleLowerCase());
+    if (index >= 0 && positions[index] !== undefined) {
+      const from = positions[index];
+      const lastPosition = positions[Math.min(positions.length - 1, index + keyword.length - 1)];
+      const to = lastPosition + 1;
+      suppressFloatingMenuRef.current = true;
+      editor.chain().focus().setTextSelection(TextSelection.create(editor.state.doc, from, to)).run();
+      hideMenu();
+      window.setTimeout(() => { suppressFloatingMenuRef.current = false; }, 0);
+      window.requestAnimationFrame(() => {
+        const container = editorRootRef.current?.closest(".editor")?.querySelector<HTMLElement>(".page-wrap");
+        if (!container) return;
+        const coordinates = editor.view.coordsAtPos(from);
+        const bounds = container.getBoundingClientRect();
+        container.scrollTo({ top: container.scrollTop + coordinates.top - bounds.top - container.clientHeight / 2, behavior: "smooth" });
+      });
+    }
+    handledSearchFocusRef.current = searchFocusRequest.id;
+    onSearchFocused();
+  }, [editor, hideMenu, onSearchFocused, searchFocusRequest]);
   if (!editor) return null;
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();

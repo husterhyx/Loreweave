@@ -11,6 +11,10 @@ pub struct Project { pub id: String, pub name: String }
 #[serde(rename_all = "camelCase")]
 pub struct Document { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub sort_order: i64, pub updated_at: String }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Backlink { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String }
+
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
@@ -33,6 +37,11 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     if !aligned_defaults {
         connection.execute_batch(include_str!("../migrations/004_align_default_document_icons.sql")).map_err(|error| error.to_string())?;
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('004-default-icons')", []).map_err(|error| error.to_string())?;
+    }
+    let has_references: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = '005-document-references')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !has_references {
+        connection.execute_batch(include_str!("../migrations/005_document_references.sql")).map_err(|error| error.to_string())?;
+        connection.execute("INSERT INTO schema_migrations (version) VALUES ('005-document-references')", []).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -102,10 +111,38 @@ pub fn save_document(project_id: String, document: Document) -> Result<(), Strin
 
 #[tauri::command]
 pub fn delete_document(project_id: String, document_id: String) -> Result<(), String> {
-    let connection = open_database(&project_id)?;
-    let deleted = connection.execute("DELETE FROM documents WHERE id = ?1", [document_id]).map_err(|error| error.to_string())?;
+    let mut connection = open_database(&project_id)?;
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM document_references WHERE source_document_id = ?1 OR target_document_id = ?1", [&document_id]).map_err(|error| error.to_string())?;
+    let deleted = transaction.execute("DELETE FROM documents WHERE id = ?1", [&document_id]).map_err(|error| error.to_string())?;
     if deleted != 1 { return Err("Document not found".into()); }
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn sync_document_references(project_id: String, source_document_id: String, target_document_ids: Vec<String>) -> Result<(), String> {
+    let mut connection = open_database(&project_id)?;
+    let unique_targets = target_document_ids.iter().collect::<HashSet<_>>();
+    if unique_targets.len() != target_document_ids.len() { return Err("Invalid document references".into()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM document_references WHERE source_document_id = ?1", [&source_document_id]).map_err(|error| error.to_string())?;
+    for target_id in target_document_ids {
+        let is_setting: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind = 'setting')", [&target_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !is_setting { return Err("Reference target must be a setting document".into()); }
+        transaction.execute("INSERT INTO document_references (source_document_id, target_document_id) VALUES (?1, ?2)", params![source_document_id, target_id]).map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_backlinks(project_id: String, target_document_id: String) -> Result<Vec<Backlink>, String> {
+    let connection = open_database(&project_id)?;
+    let mut statement = connection.prepare("SELECT d.id, d.title, d.kind, d.icon, d.icon_color FROM document_references r JOIN documents d ON d.id = r.source_document_id WHERE r.target_document_id = ?1 ORDER BY d.kind, d.sort_order, d.created_at").map_err(|error| error.to_string())?;
+    let backlinks = statement.query_map([target_document_id], |row| Ok(Backlink { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)? }))
+        .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    Ok(backlinks)
 }
 
 #[tauri::command]

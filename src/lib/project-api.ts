@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type Project = { id: string; name: string };
+export type Backlink = { id: string; title: string; kind: DocumentKind; icon: string; iconColor: string };
 export type DocumentKind = "setting" | "body" | "note" | "flag";
 export type ProjectDocument = {
   id: string;
@@ -21,4 +22,6 @@ export const projectApi = {
   saveDocument: (projectId: string, document: ProjectDocument) => invoke<void>("save_document", { projectId, document }),
   deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
   reorderDocuments: (projectId: string, kind: DocumentKind, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, documentIds }),
+  syncDocumentReferences: (projectId: string, sourceDocumentId: string, targetDocumentIds: string[]) => invoke<void>("sync_document_references", { projectId, sourceDocumentId, targetDocumentIds }),
+  listBacklinks: (projectId: string, targetDocumentId: string) => invoke<Backlink[]>("list_backlinks", { projectId, targetDocumentId }),
 };

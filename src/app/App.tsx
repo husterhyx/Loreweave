@@ -57,8 +57,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import RichEditor from "../components/RichEditor";
+import { extractReferenceIds } from "../components/DocumentReference";
 import {
   projectApi,
+  type Backlink,
   type DocumentKind,
   type Project,
   type ProjectDocument,
@@ -170,6 +172,29 @@ function DocumentIcon({
     iconChoices.find((choice) => choice.value === fallback)!.Icon;
   return <Icon size={size} strokeWidth={1.7} color={color} />;
 }
+// Kept as a named setting so the future preferences panel can expose it
+// without changing how previews and automatic references are generated.
+const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
+
+function documentPreview(
+  content: string,
+  characterLimit = DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT,
+) {
+  try {
+    const textOf = (node: { text?: string; content?: unknown[] }): string => node.text ?? node.content?.map((child) => textOf(child as { text?: string; content?: unknown[] })).join("") ?? "";
+    const root = JSON.parse(content) as { content?: unknown[] };
+    const paragraphs = (root.content ?? []).map((node) => textOf(node as { text?: string; content?: unknown[] }).replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 3);
+    const preview = paragraphs.join("\n");
+    return preview.length > characterLimit
+      ? `${preview.slice(0, characterLimit).trimEnd()}…`
+      : preview;
+  } catch {
+    const preview = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 3).join("\n");
+    return preview.length > characterLimit
+      ? `${preview.slice(0, characterLimit).trimEnd()}…`
+      : preview;
+  }
+}
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -221,6 +246,8 @@ export default function App() {
   } | null>(null);
   const [renameDocumentId, setRenameDocumentId] = useState<string | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
+  const [backlinks, setBacklinks] = useState<Backlink[]>([]);
+  const [referenceRevision, setReferenceRevision] = useState(0);
   const active = documents.find((document) => document.id === activeId) ?? null;
   const visible = useMemo(
     () =>
@@ -240,6 +267,10 @@ export default function App() {
       ),
     [iconQuery],
   );
+  const referenceTargets = useMemo(
+    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => ({ id: document.id, title: document.title, preview: documentPreview(document.content) })),
+    [documents, activeId],
+  );
   useEffect(() => {
     void loadProjects().finally(() => {
       setEntering(true);
@@ -255,6 +286,10 @@ export default function App() {
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
+  useEffect(() => {
+    if (!project || active?.kind !== "setting") { setBacklinks([]); return; }
+    void projectApi.listBacklinks(project.id, active.id).then(setBacklinks).catch(() => setBacklinks([]));
+  }, [project, active?.id, active?.kind, referenceRevision]);
   useEffect(() => {
     const finishDocumentDrag = () => {
       const drag = dragRef.current;
@@ -358,6 +393,8 @@ export default function App() {
       setStatus("正在保存…");
       try {
         await projectApi.saveDocument(projectId, next);
+        await projectApi.syncDocumentReferences(projectId, next.id, extractReferenceIds(next.content));
+        setReferenceRevision((revision) => revision + 1);
         setStatus("所有更改已保存");
       } catch (error) {
         setStatus(`保存失败：${String(error)}`);
@@ -806,6 +843,8 @@ export default function App() {
                 preview={preview}
                 spacing={editorSpacing}
                 font={editorFont}
+                referenceTargets={referenceTargets}
+                onNavigate={(documentId) => { setActiveId(documentId); setPreview(false); }}
                 onChange={(content) => updateActive({ content })}
               />
             </article>
@@ -837,9 +876,9 @@ export default function App() {
                   最后修改 <b>{active.updatedAt || "刚刚"}</b>
                 </p>
               </div>
-              <section>
-                <h2>⌁　反向链接</h2>
-                <p className="empty-copy">保存设定关联后将在这里显示。</p>
+              <section className="backlinks-section">
+                <h2>⌁　反向链接 {active.kind === "setting" && <small>{backlinks.length}</small>}</h2>
+                {active.kind !== "setting" ? <p className="empty-copy">选择设定文档可查看被引用的位置。</p> : backlinks.length ? <div className="backlink-list">{backlinks.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span></button>)}</div> : <p className="empty-copy">尚未有文档引用此设定。</p>}
               </section>
               <section>
                 <h2>⚑　相关 Flag</h2>

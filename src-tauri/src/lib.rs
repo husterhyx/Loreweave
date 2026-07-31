@@ -11,6 +11,8 @@ pub fn run() {
             project_store::save_document,
             project_store::delete_document,
             project_store::reorder_documents,
+            project_store::sync_document_references,
+            project_store::list_backlinks,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Loreweave");

@@ -11,8 +11,9 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Mous
 import { Callout } from "./Callout";
 import { addDocumentReferences, DocumentReference, type ReferenceTarget } from "./DocumentReference";
 import { ManualLink, type ManualLinkTarget } from "./ManualLink";
+import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
 
-type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagInsertRequest: { id: number; target: FlagTarget; occurrenceCount: number } | null; onFlagInserted: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type HoverReference = { target: { title: string; preview: string; kind?: "setting" | "body" | "note" | "url" }; x: number; y: number };
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
@@ -26,7 +27,7 @@ function normalizeUrl(value: string) {
   } catch { return null; }
 }
 
-export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, onNavigate, onChange }: Props) {
+export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagInsertRequest, onFlagInserted, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
@@ -39,8 +40,12 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   const editorRootRef = useRef<HTMLDivElement | null>(null);
   const savedLinkSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const linkPickerOpenRef = useRef(false);
+  const cursorPositionRef = useRef(1);
+  const handledFlagInsertRef = useRef<number | null>(null);
+  const removeFlagSetupAndPayoffsRef = useRef(onRemoveFlagSetupAndPayoffs);
   useEffect(() => { referenceTargetsRef.current = referenceTargets; }, [referenceTargets]);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
+  useEffect(() => { removeFlagSetupAndPayoffsRef.current = onRemoveFlagSetupAndPayoffs; }, [onRemoveFlagSetupAndPayoffs]);
   useEffect(() => { if (!linkTargetId && linkTargets[0]) setLinkTargetId(linkTargets[0].id); }, [linkTargetId, linkTargets]);
   const hideMenu = useCallback(() => setMenu((current) => ({ ...current, visible: false })), []);
   const revealMenu = useCallback(() => {
@@ -68,8 +73,8 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     onChangeRef.current(JSON.stringify(normalized));
   }, []);
   const editor = useEditor({
-    extensions: [StarterKit, Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, DocumentReference, ManualLink],
-    content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: { mousedown: () => { hideMenu(); return false; }, keyup: () => { window.setTimeout(revealMenu, 0); return false; }, keydown: (_view, event) => { if (!event.isComposing && event.key === "Enter") normalizeAfterParagraphRef.current = true; return false; } } },
+    extensions: [StarterKit, Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, DocumentReference, ManualLink, FlagReference, FlagToken],
+    content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: { mousedown: () => { hideMenu(); return false; }, keyup: () => { window.setTimeout(revealMenu, 0); return false; }, keydown: (view, event) => { if (!event.isComposing && event.key === "Enter") normalizeAfterParagraphRef.current = true; if ((event.key === "Backspace" || event.key === "Delete") && view.state.selection.empty) { const node = event.key === "Backspace" ? view.state.selection.$from.nodeBefore : view.state.selection.$from.nodeAfter; const tokenId = typeof node?.attrs.tokenId === "string" ? node.attrs.tokenId : null; if (node?.type.name === "flagToken" && node.attrs.phase === "setup" && typeof node.attrs.targetId === "string") { event.preventDefault(); const nextContent = removeFlagSetupAndPayoffsRef.current(node.attrs.targetId, tokenId, documentId); if (nextContent) { const nextDocument = view.state.schema.nodeFromJSON(JSON.parse(nextContent)); view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, nextDocument.content)); } return true; } } return false; } } },
     onUpdate: ({ editor: instance }) => {
       onChangeRef.current(JSON.stringify(instance.getJSON()));
       if (normalizeAfterParagraphRef.current) {
@@ -78,12 +83,12 @@ export default function RichEditor({ documentId, content, preview, spacing, font
       }
     },
     onBlur: ({ editor: instance }) => { if (!linkPickerOpenRef.current) normalizeReferences(instance); },
-    onSelectionUpdate: ({ editor: instance }) => { if (instance.state.selection.empty) hideMenu(); },
+    onSelectionUpdate: ({ editor: instance }) => { if (instance.state.selection.empty) { cursorPositionRef.current = instance.state.selection.from; hideMenu(); } },
   });
   // Reference targets are updated whenever the parent saves a keystroke.
   // They must not themselves trigger normalization, or a pause while typing
   // would incorrectly turn a partial title into a link.
-  useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); hideMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu]);
+  useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); if (editor) cursorPositionRef.current = editor.state.selection.from; hideMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu]);
   useEffect(() => { editor?.setEditable(!preview); if (preview) { hideMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); } }, [editor, preview, hideMenu]);
   useEffect(() => { const finishSelection = () => window.setTimeout(revealMenu, 0); document.addEventListener("mouseup", finishSelection); return () => document.removeEventListener("mouseup", finishSelection); }, [revealMenu]);
   useEffect(() => {
@@ -96,6 +101,14 @@ export default function RichEditor({ documentId, content, preview, spacing, font
       window.removeEventListener("wheel", dismissReferencePreview);
     };
   }, []);
+  useEffect(() => {
+    if (!editor || !flagInsertRequest || handledFlagInsertRef.current === flagInsertRequest.id) return;
+    const position = Math.max(1, Math.min(cursorPositionRef.current, editor.state.doc.content.size));
+    const tokenId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    editor.chain().focus().setTextSelection(position).insertContent({ type: "flagToken", attrs: { targetId: flagInsertRequest.target.id, tokenId, title: flagInsertRequest.target.title, phase: flagInsertRequest.occurrenceCount === 0 ? "setup" : "payoff" } }).run();
+    handledFlagInsertRef.current = flagInsertRequest.id;
+    onFlagInserted();
+  }, [editor, flagInsertRequest, onFlagInserted]);
   if (!editor) return null;
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();
@@ -114,7 +127,8 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   const removeManualLink = () => { const range = savedLinkSelectionRef.current; if (!range) return; editor.chain().focus().setTextSelection(range).unsetMark("manualLink").run(); closeLinkPicker(); hideMenu(); };
   const findReference = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-document-reference]") : null;
   const findManualLink = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-manual-link]") : null;
-  return <div ref={editorRootRef} className={`rich-editor spacing-${spacing} font-${font} ${preview ? "is-preview" : ""}`} onClick={(event) => { if (preview) return; const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) setHoveredReference({ target, x: event.clientX, y: event.clientY }); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { setHoveredReference({ target: { title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, x: event.clientX, y: event.clientY }); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) setHoveredReference({ target: { ...target, kind: "setting" }, x: event.clientX, y: event.clientY }); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
+  const findFlagReference = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-flag-token], [data-flag-reference]") : null;
+  return <div ref={editorRootRef} className={`rich-editor spacing-${spacing} font-${font} ${preview ? "is-preview" : ""}`} onClick={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) setHoveredReference({ target, x: event.clientX, y: event.clientY }); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { setHoveredReference({ target: { title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, x: event.clientX, y: event.clientY }); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) setHoveredReference({ target: { ...target, kind: "setting" }, x: event.clientX, y: event.clientY }); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
     {!preview && menu.visible && <div className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
       <button className={editor.isActive("bold") ? "active" : ""} title="粗体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBold().run())}><b>B</b></button><button className={editor.isActive("italic") ? "active" : ""} title="斜体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleItalic().run())}><em>I</em></button><button className={editor.isActive("strike") ? "active" : ""} title="删除线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleStrike().run())}><s>S</s></button><button className={editor.isActive("underline") ? "active" : ""} title="下划线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleUnderline().run())}><u>U</u></button><button className={editor.isActive("manualLink") ? "active" : ""} title="添加链接" onMouseDown={keepSelection} onClick={openLinkPicker}>↗</button><i />
       <button title="一级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 1 }).run())}>H1</button><button title="二级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 2 }).run())}>H2</button><button className={editor.isActive("callout") ? "active callout-button" : "callout-button"} title="标注块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleNode("callout", "paragraph").run())}>▣</button><button className={editor.isActive("blockquote") ? "active quote-button" : "quote-button"} title="引用块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBlockquote().run())}>❝</button><i />

@@ -7,6 +7,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             project_store::list_projects,
             project_store::create_project,
+            project_store::rename_project,
+            project_store::delete_project,
             project_store::list_documents,
             project_store::create_document,
             project_store::save_document,

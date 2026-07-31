@@ -83,6 +83,23 @@ pub fn create_project(name: String) -> Result<Project, String> {
 }
 
 #[tauri::command]
+pub fn rename_project(project_id: String, name: String) -> Result<Project, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() { return Err("Project name is required".into()); }
+    let path = project_path(&project_id)?;
+    if !path.join("project.json").is_file() { return Err("Project not found".into()); }
+    fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
+    Ok(Project { id: project_id, name: trimmed.to_string() })
+}
+
+#[tauri::command]
+pub fn delete_project(project_id: String) -> Result<(), String> {
+    let path = project_path(&project_id)?;
+    if !path.join("project.json").is_file() { return Err("Project not found".into()); }
+    fs::remove_dir_all(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let connection = open_database(&project_id)?;
     let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, sort_order, updated_at FROM documents ORDER BY kind, sort_order, created_at").map_err(|error| error.to_string())?;
@@ -103,10 +120,10 @@ pub fn create_document(project_id: String, title: String, kind: String) -> Resul
 }
 
 #[tauri::command]
-pub fn save_document(project_id: String, document: Document) -> Result<(), String> {
+pub fn save_document(project_id: String, document: Document) -> Result<String, String> {
     let connection = open_database(&project_id)?;
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![document.title.trim(), document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
-    Ok(())
+    connection.query_row("SELECT updated_at FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

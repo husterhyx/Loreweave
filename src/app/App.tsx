@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
-import { GripVertical, Trash2 } from "lucide-react";
+import { GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
   BookOpen,
@@ -198,6 +198,14 @@ function documentPreview(
   }
 }
 
+function displayUpdatedAt(updatedAt: string) {
+  if (!updatedAt || updatedAt === "刚刚") return "刚刚";
+  const date = new Date(`${updatedAt.replace(" ", "T").replace(/Z$/, "")}Z`);
+  if (Number.isNaN(date.getTime())) return updatedAt.slice(0, 16);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function documentCharacterCount(content: string) {
   try {
     const countText = (node: unknown): number => {
@@ -220,6 +228,7 @@ export default function App() {
   const [preview, setPreview] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [flagPickerOpen, setFlagPickerOpen] = useState(false);
   const [selectedFlagTargetId, setSelectedFlagTargetId] = useState<string | null>(null);
   const [flagInsertRequest, setFlagInsertRequest] = useState<{ id: number; target: { id: string; title: string }; phase: "setup" | "payoff" } | null>(null);
@@ -229,9 +238,12 @@ export default function App() {
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [projectName, setProjectName] = useState("");
+  const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
   const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
   const [dialog, setDialog] = useState<"project" | "document" | null>(null);
+  const [renameProjectOpen, setRenameProjectOpen] = useState(false);
+  const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [entering, setEntering] = useState(false);
   const [status, setStatus] = useState("正在加载…");
@@ -252,6 +264,7 @@ export default function App() {
       "standard",
   );
   const saveTimer = useRef<number | null>(null);
+  const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const dragOverRef = useRef<string | null>(null);
@@ -346,7 +359,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); };
+    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
@@ -422,7 +435,7 @@ export default function App() {
     }
   }
   async function selectProject(next: Project) {
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    await flushPendingSave();
     setProject(next);
     setStatus("正在读取文档…");
     const items = await projectApi.listDocuments(next.id);
@@ -438,6 +451,42 @@ export default function App() {
     setDialog(null);
     await selectProject(created);
   }
+  async function renameProject() {
+    if (!project || !projectRenameName.trim()) return;
+    const renamed = await projectApi.renameProject(project.id, projectRenameName.trim());
+    setProjects((items) => items.map((item) => item.id === renamed.id ? renamed : item).sort((left, right) => left.name.localeCompare(right.name)));
+    setProject(renamed);
+    setProjectRenameName("");
+    setRenameProjectOpen(false);
+    setStatus("所有更改已保存");
+  }
+  async function deleteProject() {
+    if (!project) return;
+    const deletedId = project.id;
+    await flushPendingSave();
+    await projectApi.deleteProject(deletedId);
+    const remaining = projects.filter((item) => item.id !== deletedId);
+    setProjects(remaining);
+    setDeleteProjectOpen(false);
+    setProjectMenuOpen(false);
+    setDocuments([]);
+    setActiveId(null);
+    setProject(null);
+    setPreview(false);
+    if (remaining[0]) await selectProject(remaining[0]);
+    else setStatus("创建一个项目，开始编织故事世界");
+  }
+  async function returnToWelcome() {
+    await flushPendingSave();
+    setProjectMenuOpen(false);
+    setProjectPickerOpen(false);
+    setProject(null);
+    setDocuments([]);
+    setActiveId(null);
+    setPreview(false);
+    setQuery("");
+    setStatus(projects.length ? "选择一个项目继续创作，或创建新的故事世界" : "创建一个项目，开始编织故事世界");
+  }
   async function createDocument() {
     if (!project) return;
     const created = await projectApi.createDocument(
@@ -451,17 +500,37 @@ export default function App() {
     setDialog(null);
     setStatus("所有更改已保存");
   }
+  async function persistDocument(projectId: string, document: ProjectDocument) {
+    const updatedAt = await projectApi.saveDocument(projectId, document);
+    setDocuments((items) => items.map((item) => item.id === document.id ? { ...item, updatedAt } : item));
+    await projectApi.syncDocumentReferences(projectId, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+    setReferenceRevision((revision) => revision + 1);
+  }
+  async function flushPendingSave() {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    const pending = pendingSaveRef.current;
+    pendingSaveRef.current = null;
+    if (!pending) return;
+    try {
+      await persistDocument(pending.projectId, pending.document);
+    } catch (error) {
+      setStatus(`保存失败：${String(error)}`);
+    }
+  }
   function scheduleSave(next: ProjectDocument) {
     if (!project) return;
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     setStatus("等待保存…");
-    const projectId = project.id;
+    pendingSaveRef.current = { projectId: project.id, document: next };
     saveTimer.current = window.setTimeout(async () => {
+      const pending = pendingSaveRef.current;
+      pendingSaveRef.current = null;
+      saveTimer.current = null;
+      if (!pending) return;
       setStatus("正在保存…");
       try {
-        await projectApi.saveDocument(projectId, next);
-        await projectApi.syncDocumentReferences(projectId, next.id, [...new Set([...extractReferenceIds(next.content), ...extractManualDocumentLinkIds(next.content)])]);
-        setReferenceRevision((revision) => revision + 1);
+        await persistDocument(pending.projectId, pending.document);
         setStatus("所有更改已保存");
       } catch (error) {
         setStatus(`保存失败：${String(error)}`);
@@ -657,6 +726,7 @@ export default function App() {
           >
             ＋ 创建项目
           </button>
+          {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small>{projects.map((item) => <button key={item.id} onClick={() => void selectProject(item)}>{item.name}<i>›</i></button>)}</div>}
         </div>
         {dialog === "project" && (
           <Dialog title="创建项目" onClose={() => setDialog(null)}>
@@ -694,6 +764,14 @@ export default function App() {
             <b>Loreweave</b>
             <small>故事工作台</small>
           </div>
+          <button className="project-menu-trigger" title="项目管理" onClick={(event) => { event.stopPropagation(); setProjectMenuOpen((open) => !open); }}>⋯</button>
+          {projectMenuOpen && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
+            <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setDialog("project"); }}>＋　新建项目</button>
+            <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
+            <button onClick={() => void returnToWelcome()}>⌂　返回欢迎页</button>
+            <i />
+            <button className="danger" onClick={() => { setProjectMenuOpen(false); setDeleteProjectOpen(true); }}>♲　删除项目</button>
+          </div>}
         </header>
         <div className="project-switcher">
           <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => !open); }}><span>{project.name}</span><i>⌄</i></button>
@@ -703,7 +781,7 @@ export default function App() {
           <button onClick={() => setDialog("document")}>＋　新建文档</button>
         </div>
         <label className="search">
-          ⌕　
+          <Search className="search-icon" size={16} strokeWidth={1.8} />
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -786,7 +864,7 @@ export default function App() {
       <section className="editor">
         <header className="topbar">
           <p>
-            {project.name}　/　{active ? kindLabel(active.kind) : "文档"}
+            {project.name}　/　{active ? `${kindLabel(active.kind)}　/　${active.title}` : "文档"}
           </p>
           <div>
             <small
@@ -942,7 +1020,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <p className="meta">◷　{active.updatedAt || "刚刚"}</p>
+              <p className="meta">◷　{displayUpdatedAt(active.updatedAt)}</p>
               <RichEditor
                 documentId={active.id}
                 content={active.content}
@@ -985,7 +1063,7 @@ export default function App() {
                   字数 <b>{documentCharacterCount(active.content).toLocaleString()}</b>
                 </p>
                 <p>
-                  最后修改 <b>{active.updatedAt || "刚刚"}</b>
+                  最后修改 <b>{displayUpdatedAt(active.updatedAt)}</b>
                 </p>
               </div>
               {!preview && active.kind !== "flag" && <section className="backlinks-section">
@@ -1069,6 +1147,45 @@ export default function App() {
           >
             创建文档
           </button>
+        </Dialog>
+      )}
+      {dialog === "project" && (
+        <Dialog title="新建项目" onClose={() => setDialog(null)}>
+          <input
+            autoFocus
+            value={projectName}
+            onChange={(event) => setProjectName(event.target.value)}
+            placeholder="项目名称"
+            onKeyDown={(event) => { if (event.key === "Enter") void createProject(); }}
+          />
+          <div className="project-dialog-actions">
+            <button className="cancel-action" onClick={() => setDialog(null)}>取消</button>
+            <button className="primary-action" onClick={() => void createProject()}>创建项目</button>
+          </div>
+        </Dialog>
+      )}
+      {renameProjectOpen && project && (
+        <Dialog title="重命名项目" onClose={() => setRenameProjectOpen(false)}>
+          <input
+            autoFocus
+            value={projectRenameName}
+            onChange={(event) => setProjectRenameName(event.target.value)}
+            placeholder="项目名称"
+            onKeyDown={(event) => { if (event.key === "Enter") void renameProject(); }}
+          />
+          <div className="project-dialog-actions">
+            <button className="cancel-action" onClick={() => setRenameProjectOpen(false)}>取消</button>
+            <button className="primary-action" onClick={() => void renameProject()}>保存</button>
+          </div>
+        </Dialog>
+      )}
+      {deleteProjectOpen && project && (
+        <Dialog title="删除项目" onClose={() => setDeleteProjectOpen(false)}>
+          <p className="delete-copy">确定删除“{project.name}”吗？该项目中的全部文档、本地数据库和素材文件都会被永久删除，无法撤销。</p>
+          <div className="delete-dialog-actions">
+            <button onClick={() => setDeleteProjectOpen(false)}>取消</button>
+            <button className="danger-action" onClick={() => void deleteProject()}>删除项目</button>
+          </div>
         </Dialog>
       )}
       {renameDocumentId && (

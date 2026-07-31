@@ -45,3 +45,32 @@ export function extractReferenceIds(content: string): string[] {
     return [...ids];
   } catch { return []; }
 }
+
+export function countReferenceOccurrences(content: string, targetId: string): number {
+  try {
+    let count = 0;
+    const visit = (node: ContentNode) => {
+      node.marks?.forEach((mark) => {
+        if (mark.type === "documentReference" && mark.attrs?.targetId === targetId) count += 1;
+      });
+      node.content?.forEach(visit);
+    };
+    visit(JSON.parse(content));
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+export function removeDocumentReferences(content: string, targetId: string): string {
+  try {
+    const transform = (node: ContentNode): ContentNode => {
+      const marks = node.marks?.filter((mark) => !(mark.type === "documentReference" && mark.attrs?.targetId === targetId));
+      const children = node.content?.map(transform);
+      return { ...node, ...(marks ? { marks } : {}), ...(children ? { content: children } : {}) };
+    };
+    return JSON.stringify(transform(JSON.parse(content)));
+  } catch {
+    return content;
+  }
+}

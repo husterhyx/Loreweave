@@ -57,8 +57,8 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import RichEditor from "../components/RichEditor";
-import { extractReferenceIds } from "../components/DocumentReference";
-import { extractManualDocumentLinkIds } from "../components/ManualLink";
+import { countReferenceOccurrences, extractReferenceIds, removeDocumentReferences } from "../components/DocumentReference";
+import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds, removeManualDocumentLinks } from "../components/ManualLink";
 import { extractFlagReferenceContexts, extractFlagReferences, removeFlagReferences, removeFlagSetupAndPayoffs } from "../components/FlagReference";
 import {
   projectApi,
@@ -177,6 +177,7 @@ function DocumentIcon({
 // Kept as a named setting so the future preferences panel can expose it
 // without changing how previews and automatic references are generated.
 const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
+const MAX_DOCUMENT_TITLE_LENGTH = 20;
 
 function documentPreview(
   content: string,
@@ -204,6 +205,12 @@ function displayUpdatedAt(updatedAt: string) {
   if (Number.isNaN(date.getTime())) return updatedAt.slice(0, 16);
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function statusTone(status: string) {
+  if (status.includes("失败") || status.includes("无法")) return "is-error";
+  if (status.includes("不能") || status.includes("不能为空") || status.includes("最多")) return "is-warning";
+  return status === "所有更改已保存" ? "is-saved" : "";
 }
 
 function documentCharacterCount(content: string) {
@@ -234,12 +241,13 @@ export default function App() {
   const [flagInsertRequest, setFlagInsertRequest] = useState<{ id: number; target: { id: string; title: string }; phase: "setup" | "payoff" } | null>(null);
   const [flagInsertSequence, setFlagInsertSequence] = useState(0);
   const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string } | null>(null);
-  const [flagSourcePreview, setFlagSourcePreview] = useState<{ title: string; kind: DocumentKind; preview: string; x: number; y: number } | null>(null);
+  const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; x: number; y: number } | null>(null);
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
+  const [documentTitleError, setDocumentTitleError] = useState("");
   const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
   const [dialog, setDialog] = useState<"project" | "document" | null>(null);
   const [renameProjectOpen, setRenameProjectOpen] = useState(false);
@@ -283,6 +291,7 @@ export default function App() {
   } | null>(null);
   const [renameDocumentId, setRenameDocumentId] = useState<string | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
+  const [renameDocumentError, setRenameDocumentError] = useState("");
   const [backlinks, setBacklinks] = useState<Backlink[]>([]);
   const [referenceRevision, setReferenceRevision] = useState(0);
   const active = documents.find((document) => document.id === activeId) ?? null;
@@ -348,6 +357,19 @@ export default function App() {
     if (active?.kind !== "body") return [];
     return extractFlagReferences(active.content).map((occurrence) => ({ target: documents.find((document) => document.id === occurrence.targetId), occurrence })).filter((item): item is { target: ProjectDocument; occurrence: { targetId: string; phase: "setup" | "payoff"; tokenId: string | null } } => Boolean(item.target));
   }, [active, documents]);
+  const activeBodyLinks = useMemo(() => {
+    if (active?.kind !== "body") return [];
+    const linkedIds = new Set([...extractReferenceIds(active.content), ...extractManualDocumentLinkIds(active.content)]);
+    return [...linkedIds].map((id) => documents.find((document) => document.id === id)).filter((document): document is ProjectDocument => Boolean(document));
+  }, [active, documents]);
+  const backlinkItems = useMemo(() => {
+    if (!active || active.kind === "body" || active.kind === "flag") return [];
+    return backlinks.map((backlink) => {
+      const source = documents.find((document) => document.id === backlink.id);
+      const count = source ? countReferenceOccurrences(source.content, active.id) + countManualDocumentLinkOccurrences(source.content, active.id) : 1;
+      return { ...backlink, count };
+    }).sort((left, right) => right.count - left.count || left.title.localeCompare(right.title));
+  }, [active, backlinks, documents]);
   useEffect(() => {
     void loadProjects().finally(() => {
       setEntering(true);
@@ -364,7 +386,7 @@ export default function App() {
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
   useEffect(() => {
-    setFlagSourcePreview(null);
+    setInspectorPreview(null);
   }, [activeId, preview]);
   useEffect(() => {
     if (!project || !active) { setBacklinks([]); return; }
@@ -489,16 +511,20 @@ export default function App() {
   }
   async function createDocument() {
     if (!project) return;
-    const created = await projectApi.createDocument(
-      project.id,
-      documentName.trim() || "未命名文档",
-      documentKind,
-    );
-    setDocuments((items) => [...items, created]);
-    setActiveId(created.id);
-    setDocumentName("");
-    setDialog(null);
-    setStatus("所有更改已保存");
+    const title = documentName.trim() || "未命名文档";
+    if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setDocumentTitleError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`); return; }
+    if (documents.some((document) => document.kind === documentKind && document.title === title)) { setDocumentTitleError("同一文档类型下不能使用重复标题"); return; }
+    try {
+      const created = await projectApi.createDocument(project.id, title, documentKind);
+      setDocuments((items) => [...items, created]);
+      setActiveId(created.id);
+      setDocumentName("");
+      setDocumentTitleError("");
+      setDialog(null);
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setDocumentTitleError(String(error));
+    }
   }
   async function persistDocument(projectId: string, document: ProjectDocument) {
     const updatedAt = await projectApi.saveDocument(projectId, document);
@@ -540,6 +566,13 @@ export default function App() {
   function updateActive(patch: Partial<ProjectDocument>) {
     if (!active) return;
     const next = { ...active, ...patch };
+    if (patch.title !== undefined) {
+      const title = patch.title.trim();
+      if (!title || title.length > MAX_DOCUMENT_TITLE_LENGTH || documents.some((document) => document.id !== active.id && document.kind === active.kind && document.title === title)) {
+        setStatus(!title ? "文档标题不能为空" : title.length > MAX_DOCUMENT_TITLE_LENGTH ? `文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。` : "同一文档类型下不能使用重复标题。");
+        return;
+      }
+    }
     setDocuments((items) =>
       items.map((item) => (item.id === next.id ? next : item)),
     );
@@ -568,21 +601,21 @@ export default function App() {
     return updated.find((document) => document.id === sourceDocumentId)?.content ?? null;
   }
   function navigateToFlag(documentId: string, tokenId: string | null) {
-    setFlagSourcePreview(null);
+    setInspectorPreview(null);
     setActiveId(documentId);
     setPreview(false);
     if (!tokenId) return;
     flagFocusSequenceRef.current += 1;
     setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId });
   }
-  function showFlagSourcePreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, previewText: string) {
+  function showInspectorPreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, previewText: string) {
     const bounds = event.currentTarget.getBoundingClientRect();
     const previewWidth = Math.min(270, window.innerWidth - 24);
     const gap = 12;
     const left = bounds.right + gap + previewWidth <= window.innerWidth - 12
       ? bounds.right + gap
       : Math.max(12, bounds.left - gap - previewWidth);
-    setFlagSourcePreview({
+    setInspectorPreview({
       title: document.title,
       kind: document.kind,
       preview: previewText,
@@ -594,11 +627,22 @@ export default function App() {
     if (!project || !active) return;
     const deletedId = active.id;
     try {
-      const cleanedDocuments = active.kind === "flag" ? documents.map((document) => { if (document.id === deletedId) return document; const content = removeFlagReferences(document.content, deletedId); return content === document.content ? document : { ...document, content }; }) : documents;
+      const cleanedDocuments = documents.map((document) => {
+        if (document.id === deletedId) return document;
+        let content = document.content;
+        if (active.kind === "flag") content = removeFlagReferences(content, deletedId);
+        content = removeDocumentReferences(content, deletedId);
+        content = removeManualDocumentLinks(content, deletedId);
+        return content === document.content ? document : { ...document, content };
+      });
       const cleanedChanges = cleanedDocuments.filter((document, index) => document !== documents[index]);
       if (cleanedChanges.length) {
         setDocuments(cleanedDocuments);
-        await Promise.all(cleanedChanges.map((document) => projectApi.saveDocument(project.id, document)));
+        await Promise.all(cleanedChanges.map(async (document) => {
+          await projectApi.saveDocument(project.id, document);
+          await projectApi.syncDocumentReferences(project.id, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+        }));
+        setReferenceRevision((revision) => revision + 1);
       }
       await projectApi.deleteDocument(project.id, deletedId);
       const remaining = cleanedDocuments.filter(
@@ -622,19 +666,24 @@ export default function App() {
     setActiveId(documentId);
     setRenameDocumentId(documentId);
     setRenameTitle(document.title);
+    setRenameDocumentError("");
     setContextMenu(null);
   }
   function renameDocument() {
     if (!renameDocumentId || !renameTitle.trim()) return;
     const document = documents.find((item) => item.id === renameDocumentId);
     if (!document) return;
-    const next = { ...document, title: renameTitle.trim() };
+    const title = renameTitle.trim();
+    if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setRenameDocumentError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。`); return; }
+    if (documents.some((item) => item.id !== document.id && item.kind === document.kind && item.title === title)) { setRenameDocumentError("同一文档类型下不能使用重复标题。"); return; }
+    const next = { ...document, title };
     setDocuments((items) =>
       items.map((item) => (item.id === next.id ? next : item)),
     );
     scheduleSave(next);
     setRenameDocumentId(null);
     setRenameTitle("");
+    setRenameDocumentError("");
   }
   function startDocumentDrag(event: React.PointerEvent, item: ProjectDocument) {
     if (preview || query || event.button !== 0) return;
@@ -778,7 +827,7 @@ export default function App() {
           {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}>{projects.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); void selectProject(item); }}>{item.name}</button>)}</div>}
         </div>
         <div className="create">
-          <button onClick={() => setDialog("document")}>＋　新建文档</button>
+          <button onClick={() => { setDocumentTitleError(""); setDialog("document"); }}>＋　新建文档</button>
         </div>
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -863,16 +912,12 @@ export default function App() {
       </aside>
       <section className="editor">
         <header className="topbar">
-          <p>
-            {project.name}　/　{active ? `${kindLabel(active.kind)}　/　${active.title}` : "文档"}
+          <p className="breadcrumb" title={active ? `${project.name} / ${kindLabel(active.kind)} / ${active.title}` : project.name}>
+            <span>{project.name}</span><i>/</i>{active ? <><span>{kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
           </p>
           <div>
             <small
-              className={
-                status === "所有更改已保存"
-                  ? "save-state is-saved"
-                  : "save-state"
-              }
+              className={`save-state ${statusTone(status)}`}
             >
               {status}
             </small>
@@ -957,6 +1002,7 @@ export default function App() {
                 <input
                   className="document-title"
                   value={active.title}
+                  maxLength={MAX_DOCUMENT_TITLE_LENGTH}
                   onChange={(event) =>
                     updateActive({ title: event.target.value })
                   }
@@ -1066,22 +1112,24 @@ export default function App() {
                   最后修改 <b>{displayUpdatedAt(active.updatedAt)}</b>
                 </p>
               </div>
-              {!preview && active.kind !== "flag" && <section className="backlinks-section">
-                <h2>⌁　反向链接 <small>{backlinks.length}</small></h2>
-                {backlinks.length ? <div className="backlink-list">{backlinks.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
-              </section>}
+              {!preview && active.kind === "body" ? <section className="backlinks-section">
+                <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreview(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+              </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
+                <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
+                {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
+              </section> : null}
               {!preview && active.kind === "flag" ? <section className="flag-status-section">
                 <h2>⚑　Flag 状态</h2>
                 <div className={`flag-status-card ${activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "is-recovered" : "is-pending"}`}><b>{activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "已回收" : "未回收"}</b><p>{activeFlagUsage!.setupCount === 0 ? "尚未插入铺垫；至少需要一个铺垫与一个回收。" : activeFlagUsage!.payoffCount === 0 ? `已有 ${activeFlagUsage!.setupCount} 个铺垫；还需要至少一个回收。` : `已有 ${activeFlagUsage!.setupCount} 个铺垫、${activeFlagUsage!.payoffCount} 个回收。`}</p></div>
-                {activeFlagUsage!.sources.length > 0 && <div className="flag-source-list">{activeFlagUsage!.sources.flatMap(({ document, occurrences }) => occurrences.map((occurrence, index) => <button key={`${document.id}-${occurrence.tokenId ?? index}`} className="backlink-item flag-source-item" onClick={() => navigateToFlag(document.id, occurrence.tokenId)} onMouseEnter={(event) => showFlagSourcePreview(event, document, occurrence.context)} onMouseLeave={() => setFlagSourcePreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span><b>{document.title}</b><small><em className={`flag-phase is-${occurrence.phase}`}>{occurrence.phase === "setup" ? "铺垫" : "回收"}</em>{occurrence.context}</small></span></button>))}</div>}
-                {flagSourcePreview && <div className="reference-preview flag-source-preview" style={{ left: flagSourcePreview.x, top: flagSourcePreview.y }}><b><i className={`reference-kind kind-${flagSourcePreview.kind}`}>{kindLabel(flagSourcePreview.kind)}</i>{flagSourcePreview.title}</b><p>{flagSourcePreview.preview}</p></div>}
+                {activeFlagUsage!.sources.length > 0 && <div className="flag-source-list">{activeFlagUsage!.sources.flatMap(({ document, occurrences }) => occurrences.map((occurrence, index) => <button key={`${document.id}-${occurrence.tokenId ?? index}`} className="backlink-item flag-source-item" onClick={() => navigateToFlag(document.id, occurrence.tokenId)} onMouseEnter={(event) => showInspectorPreview(event, document, occurrence.context)} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span><b>{document.title}</b><small><em className={`flag-phase is-${occurrence.phase}`}>{occurrence.phase === "setup" ? "铺垫" : "回收"}</em>{occurrence.context}</small></span></button>))}</div>}
               </section> : !preview && active.kind === "body" ? <section className="flag-insert-section">
                 <h2>⚑　Flag</h2>
-                <p className="empty-copy">在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。</p>
-                <button className="flag-insert-trigger" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
+                <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
                 {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} onClick={() => { setActiveId(target.id); setPreview(false); }}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreview(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
+              {inspectorPreview && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b><p>{inspectorPreview.preview}</p></div>}
               <section className="document-actions">
                 <button onClick={() => setDeleteDialogOpen(true)}>
                   <Trash2 size={14} strokeWidth={1.8} /> 删除文档
@@ -1126,7 +1174,8 @@ export default function App() {
           <input
             autoFocus
             value={documentName}
-            onChange={(event) => setDocumentName(event.target.value)}
+            maxLength={MAX_DOCUMENT_TITLE_LENGTH}
+            onChange={(event) => { setDocumentName(event.target.value); setDocumentTitleError(""); }}
             placeholder="文档标题"
           />
           <select
@@ -1141,6 +1190,7 @@ export default function App() {
               </option>
             ))}
           </select>
+          {documentTitleError && <p className="form-error">{documentTitleError}</p>}
           <button
             className="primary-action"
             onClick={() => void createDocument()}
@@ -1193,12 +1243,14 @@ export default function App() {
           <input
             autoFocus
             value={renameTitle}
-            onChange={(event) => setRenameTitle(event.target.value)}
+            maxLength={MAX_DOCUMENT_TITLE_LENGTH}
+            onChange={(event) => { setRenameTitle(event.target.value); setRenameDocumentError(""); }}
             placeholder="文档标题"
             onKeyDown={(event) => {
               if (event.key === "Enter") renameDocument();
             }}
           />
+          {renameDocumentError && <p className="form-error">{renameDocumentError}</p>}
           <div className="delete-dialog-actions">
             <button onClick={() => setRenameDocumentId(null)}>取消</button>
             <button className="primary-action" onClick={renameDocument}>

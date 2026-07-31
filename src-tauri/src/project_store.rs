@@ -53,6 +53,13 @@ fn open_database(id: &str) -> Result<Connection, String> {
     Ok(connection)
 }
 fn default_icon(kind: &str) -> &'static str { match kind { "setting" => "notebook-pen", "note" => "scroll-text", "flag" => "flag", _ => "file-text" } }
+const MAX_DOCUMENT_TITLE_LENGTH: usize = 20;
+fn normalized_document_title(title: &str) -> Result<String, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() { return Err("Document title is required".into()); }
+    if trimmed.chars().count() > MAX_DOCUMENT_TITLE_LENGTH { return Err(format!("Document titles may not exceed {} characters", MAX_DOCUMENT_TITLE_LENGTH)); }
+    Ok(trimmed.to_string())
+}
 
 #[tauri::command]
 pub fn list_projects() -> Result<Vec<Project>, String> {
@@ -112,17 +119,23 @@ pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
 pub fn create_document(project_id: String, title: String, kind: String) -> Result<Document, String> {
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let connection = open_database(&project_id)?;
+    let title = normalized_document_title(&title)?;
+    let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE kind = ?1 AND title = ?2)", params![&kind, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if duplicate { return Err("A document with this title already exists in this type".into()); }
     let id = Uuid::new_v4().to_string();
     let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
     let icon = default_icon(&kind).to_string();
-    connection.execute("INSERT INTO documents (id, title, kind, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, title.trim(), kind, icon, order]).map_err(|error| error.to_string())?;
-    Ok(Document { id, title: title.trim().to_string(), kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), sort_order: order, updated_at: "刚刚".into() })
+    connection.execute("INSERT INTO documents (id, title, kind, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", params![&id, &title, &kind, &icon, order]).map_err(|error| error.to_string())?;
+    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), sort_order: order, updated_at: "刚刚".into() })
 }
 
 #[tauri::command]
 pub fn save_document(project_id: String, document: Document) -> Result<String, String> {
     let connection = open_database(&project_id)?;
-    connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![document.title.trim(), document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
+    let title = normalized_document_title(&document.title)?;
+    let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if duplicate { return Err("A document with this title already exists in this type".into()); }
+    connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![title, document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
     connection.query_row("SELECT updated_at FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|error| error.to_string())
 }
 

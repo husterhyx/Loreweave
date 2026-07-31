@@ -16,6 +16,7 @@ export type ProjectDocument = {
 export type ImageAsset = { id: string; path: string };
 
 export const projectApi = {
+  projectsRootPath: () => invoke<string>("projects_root_path"),
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string) => invoke<Project>("create_project", { name }),
   importLocalImage: (projectId: string, sourcePath: string) => invoke<ImageAsset>("import_local_image", { projectId, sourcePath }),

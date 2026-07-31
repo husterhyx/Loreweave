@@ -184,6 +184,15 @@ type PreviewPart = { type: "text" | "image"; value: string };
 type PreviewPayload = { text: string; parts: PreviewPart[] };
 type SearchResult = { document: ProjectDocument; snippet: string };
 type OutlineItem = { index: number; level: 1 | 2; title: string };
+type SettingsTab = "appearance" | "writing" | "storage" | "ai";
+type ThemeMode = "dark" | "light" | "auto";
+const previewLimitOptions = [100, 180, 240, 360];
+const autoSaveDelayOptions = [
+  { value: 300, label: "快速（0.3 秒）" },
+  { value: 550, label: "标准（0.5 秒）" },
+  { value: 1000, label: "舒缓（1 秒）" },
+  { value: 2000, label: "节省写入（2 秒）" },
+];
 
 function documentPreviewPayload(
   content: string,
@@ -325,7 +334,9 @@ export default function App() {
   const [documents, setDocuments] = useState<ProjectDocument[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(
+    () => localStorage.getItem("loreweave.inspector-open") !== "false",
+  );
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [flagPickerOpen, setFlagPickerOpen] = useState(false);
@@ -364,6 +375,8 @@ export default function App() {
     () => new Set(),
   );
   const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [iconQuery, setIconQuery] = useState("");
   const [editorFont, setEditorFont] = useState<EditorFont>(
@@ -376,6 +389,23 @@ export default function App() {
       (localStorage.getItem("loreweave.editor-spacing") as EditorSpacing) ||
       "standard",
   );
+  const [referencePreviewCharacterLimit, setReferencePreviewCharacterLimit] = useState(() => {
+    const saved = Number(localStorage.getItem("loreweave.reference-preview-limit"));
+    return previewLimitOptions.includes(saved) ? saved : DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT;
+  });
+  const [autoSaveDelay, setAutoSaveDelay] = useState(() => {
+    const saved = Number(localStorage.getItem("loreweave.auto-save-delay"));
+    return autoSaveDelayOptions.some((option) => option.value === saved) ? saved : 550;
+  });
+  const [reducedMotion, setReducedMotion] = useState(
+    () => localStorage.getItem("loreweave.reduced-motion") === "true",
+  );
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem("loreweave.theme-mode");
+    return saved === "dark" || saved === "light" || saved === "auto" ? saved : "dark";
+  });
+  const [themeClock, setThemeClock] = useState(() => Date.now());
+  const [projectsRootPath, setProjectsRootPath] = useState("");
   const saveTimer = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -399,6 +429,7 @@ export default function App() {
   const [renameDocumentError, setRenameDocumentError] = useState("");
   const [backlinks, setBacklinks] = useState<Backlink[]>([]);
   const [referenceRevision, setReferenceRevision] = useState(0);
+  const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
   const active = documents.find((document) => document.id === activeId) ?? null;
   const visible = useMemo(
     () =>
@@ -434,21 +465,21 @@ export default function App() {
     [iconQuery],
   );
   const referenceTargets = useMemo(
-    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId],
+    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
+    [documents, activeId, referencePreviewCharacterLimit],
   );
   const manualLinkTargets = useMemo(
-    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId],
+    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: preview.text, previewParts: preview.parts }; }),
+    [documents, activeId, referencePreviewCharacterLimit],
   );
   const flagTargets = useMemo(
-    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId],
+    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
+    [documents, activeId, referencePreviewCharacterLimit],
   );
   const flagUsage = useMemo(() => {
     const usage = new Map<string, { count: number; setupCount: number; payoffCount: number; sources: { document: ProjectDocument; occurrences: ({ targetId: string; phase: "setup" | "payoff"; tokenId: string | null; context: string })[] }[] }>();
     documents.filter((document) => document.kind !== "flag").forEach((document) => {
-      const contexts = new Map(extractFlagReferenceContexts(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT).filter((occurrence) => occurrence.tokenId).map((occurrence) => [occurrence.tokenId!, occurrence.context]));
+      const contexts = new Map(extractFlagReferenceContexts(document.content, referencePreviewCharacterLimit).filter((occurrence) => occurrence.tokenId).map((occurrence) => [occurrence.tokenId!, occurrence.context]));
       const byFlag = new Map<string, { targetId: string; phase: "setup" | "payoff"; tokenId: string | null; context: string }[]>();
       extractFlagReferences(document.content).forEach((reference) => {
         const occurrence = { ...reference, context: reference.tokenId ? contexts.get(reference.tokenId) ?? "所在段落" : "所在段落" };
@@ -466,7 +497,7 @@ export default function App() {
       });
     });
     return usage;
-  }, [documents]);
+  }, [documents, referencePreviewCharacterLimit]);
   const activeFlagUsage = active?.kind === "flag" ? flagUsage.get(active.id) ?? { count: 0, setupCount: 0, payoffCount: 0, sources: [] } : null;
   const flagPickerTargets = useMemo(
     () => flagTargets.map((target) => { const usage = flagUsage.get(target.id); return { ...target, setupCount: usage?.setupCount ?? 0, payoffCount: usage?.payoffCount ?? 0, isComplete: Boolean(usage?.setupCount && usage?.payoffCount) }; }).sort((left, right) => Number(left.isComplete) - Number(right.isComplete)),
@@ -505,6 +536,21 @@ export default function App() {
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle("reduced-motion", reducedMotion);
+  }, [reducedMotion]);
+  useEffect(() => {
+    document.documentElement.classList.toggle("light-theme", isDayTheme);
+  }, [isDayTheme]);
+  useEffect(() => {
+    if (themeMode !== "auto") return;
+    const timer = window.setInterval(() => setThemeClock(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [themeMode]);
+  useEffect(() => {
+    if (!settingsOpen || projectsRootPath) return;
+    void projectApi.projectsRootPath().then(setProjectsRootPath).catch(() => setProjectsRootPath("无法读取本地项目目录"));
+  }, [projectsRootPath, settingsOpen]);
   useEffect(() => {
     setInspectorPreview(null);
     setImagePickerOpen(false);
@@ -684,7 +730,7 @@ export default function App() {
       } catch (error) {
         setStatus(`保存失败：${String(error)}`);
       }
-    }, 550);
+    }, autoSaveDelay);
   }
   function updateActive(patch: Partial<ProjectDocument>) {
     if (!active) return;
@@ -935,6 +981,27 @@ export default function App() {
     setEditorSpacing(spacing);
     localStorage.setItem("loreweave.editor-spacing", spacing);
   }
+  function updateReferencePreviewLimit(limit: number) {
+    setReferencePreviewCharacterLimit(limit);
+    localStorage.setItem("loreweave.reference-preview-limit", String(limit));
+  }
+  function updateAutoSaveDelay(delay: number) {
+    setAutoSaveDelay(delay);
+    localStorage.setItem("loreweave.auto-save-delay", String(delay));
+  }
+  function updateInspectorPreference(open: boolean) {
+    setInspectorOpen(open);
+    localStorage.setItem("loreweave.inspector-open", String(open));
+  }
+  function updateReducedMotion(value: boolean) {
+    setReducedMotion(value);
+    localStorage.setItem("loreweave.reduced-motion", String(value));
+  }
+  function updateThemeMode(mode: ThemeMode) {
+    setThemeMode(mode);
+    setThemeClock(Date.now());
+    localStorage.setItem("loreweave.theme-mode", mode);
+  }
   if (loading)
     return (
       <main className={`startup-screen ${entering ? "is-leaving" : ""}`}>
@@ -986,7 +1053,7 @@ export default function App() {
       <button
         className="inspector-toggle"
         title={inspectorOpen ? "收起信息栏" : "显示信息栏"}
-        onClick={() => setInspectorOpen((open) => !open)}
+        onClick={() => updateInspectorPreference(!inspectorOpen)}
       >
         ▤
       </button>
@@ -1002,6 +1069,7 @@ export default function App() {
             <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setDialog("project"); }}>＋　新建项目</button>
             <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
             <button onClick={() => void returnToWelcome()}>⌂　返回欢迎页</button>
+            <button onClick={() => { setProjectMenuOpen(false); setSettingsTab("appearance"); setSettingsOpen(true); }}>⚙　应用设置</button>
             <i />
             <button className="danger" onClick={() => { setProjectMenuOpen(false); setDeleteProjectOpen(true); }}>♲　删除项目</button>
           </div>}
@@ -1313,7 +1381,7 @@ export default function App() {
               </section>}
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
-                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
               </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
@@ -1326,7 +1394,7 @@ export default function App() {
                 <h2>⚑　Flag</h2>
                 <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
                 {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>
@@ -1348,6 +1416,46 @@ export default function App() {
             <p className="empty-copy">选择一篇文档查看信息。</p>
           )}
         </aside>
+      )}
+      {settingsOpen && (
+        <div className="overlay application-settings-overlay" onMouseDown={() => setSettingsOpen(false)}>
+          <section className="application-settings" onMouseDown={(event) => event.stopPropagation()}>
+            <header>
+              <div><b>应用设置</b><small>全局偏好会自动保存在本机</small></div>
+              <button title="关闭设置" onClick={() => setSettingsOpen(false)}>×</button>
+            </header>
+            <div className="application-settings-body">
+              <nav className="settings-tabs">
+                <button className={settingsTab === "appearance" ? "active" : ""} onClick={() => setSettingsTab("appearance")}>外观与界面</button>
+                <button className={settingsTab === "writing" ? "active" : ""} onClick={() => setSettingsTab("writing")}>写作与预览</button>
+                <button className={settingsTab === "storage" ? "active" : ""} onClick={() => setSettingsTab("storage")}>本地存储</button>
+                <button className={settingsTab === "ai" ? "active" : ""} onClick={() => setSettingsTab("ai")}>AI 功能</button>
+              </nav>
+              <div className="settings-panel">
+                {settingsTab === "appearance" && <>
+                  <div className="settings-panel-heading"><b>外观与界面</b><p>字体与行距仍可通过顶部的 Aa 快捷按钮随时调整</p></div>
+                  <label className="settings-row"><span><b>颜色主题</b><small>{themeMode === "auto" ? `根据本地时间自动切换，当前为${isDayTheme ? "日间模式" : "夜间模式"}` : "日间模式以白色为主，夜间模式沿用当前深色外观"}</small></span><select value={themeMode} onChange={(event) => updateThemeMode(event.target.value as ThemeMode)}><option value="dark">夜间模式</option><option value="light">日间模式</option><option value="auto">跟随时间</option></select></label>
+                  <label className="settings-row"><span><b>启动时显示信息栏</b><small>记住右侧文档信息栏当前的显示偏好</small></span><input type="checkbox" checked={inspectorOpen} onChange={(event) => updateInspectorPreference(event.target.checked)} /></label>
+                  <label className="settings-row"><span><b>减少界面动效</b><small>减弱页面进入与控件过渡动画</small></span><input type="checkbox" checked={reducedMotion} onChange={(event) => updateReducedMotion(event.target.checked)} /></label>
+                </>}
+                {settingsTab === "writing" && <>
+                  <div className="settings-panel-heading"><b>写作与预览</b><p>这些偏好会立即作用于当前项目与之后打开的项目</p></div>
+                  <label className="settings-row"><span><b>悬浮预览字数</b><small>用于链接、Flag 和关联卡片中的内容摘要</small></span><select value={referencePreviewCharacterLimit} onChange={(event) => updateReferencePreviewLimit(Number(event.target.value))}>{previewLimitOptions.map((limit) => <option key={limit} value={limit}>{limit} 字</option>)}</select></label>
+                  <label className="settings-row"><span><b>自动保存节奏</b><small>停止输入后等待多久写入本地数据库</small></span><select value={autoSaveDelay} onChange={(event) => updateAutoSaveDelay(Number(event.target.value))}>{autoSaveDelayOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+                </>}
+                {settingsTab === "storage" && <>
+                  <div className="settings-panel-heading"><b>本地存储</b><p>每个项目独立保存数据库与图片素材，不会上传到网络</p></div>
+                  <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
+                  <div className="settings-info-card is-planned"><b>备份与导入导出</b><small>将在下一阶段加入项目备份包、恢复与自动备份设置</small></div>
+                </>}
+                {settingsTab === "ai" && <>
+                  <div className="settings-panel-heading"><b>AI 功能</b><p>AI 写作助手将在后续版本中按项目上下文进行检查</p></div>
+                  <div className="settings-info-card is-planned"><b>尚未启用</b><small>届时可在此配置服务地址、模型和 API 密钥；密钥将不会写入项目文档或同步到远程仓库</small></div>
+                </>}
+              </div>
+            </div>
+          </section>
+        </div>
       )}
       {contextMenu && (
         <div

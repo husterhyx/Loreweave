@@ -28,6 +28,11 @@ fn projects_root() -> Result<PathBuf, String> {
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     Ok(root)
 }
+
+#[tauri::command]
+pub fn projects_root_path() -> Result<String, String> {
+    Ok(projects_root()?.to_string_lossy().to_string())
+}
 fn project_path(id: &str) -> Result<PathBuf, String> { if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
 fn database_path(id: &str) -> Result<PathBuf, String> { Ok(project_path(id)?.join("loreweave.sqlite")) }
 fn assets_path(id: &str) -> Result<PathBuf, String> {

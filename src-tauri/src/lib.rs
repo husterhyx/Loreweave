@@ -6,6 +6,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            project_store::projects_root_path,
             project_store::list_projects,
             project_store::create_project,
             project_store::import_local_image,

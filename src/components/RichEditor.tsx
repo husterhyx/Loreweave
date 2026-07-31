@@ -13,7 +13,7 @@ import { addDocumentReferences, DocumentReference, type ReferenceTarget } from "
 import { ManualLink, type ManualLinkTarget } from "./ManualLink";
 import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
 
-type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagInsertRequest: { id: number; target: FlagTarget; occurrenceCount: number } | null; onFlagInserted: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type HoverReference = { target: { title: string; preview: string; kind?: "setting" | "body" | "note" | "url" }; x: number; y: number };
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
@@ -27,7 +27,7 @@ function normalizeUrl(value: string) {
   } catch { return null; }
 }
 
-export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagInsertRequest, onFlagInserted, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
+export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagInsertRequest, onFlagInserted, flagFocusRequest, onFlagFocused, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
@@ -42,6 +42,7 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   const linkPickerOpenRef = useRef(false);
   const cursorPositionRef = useRef(1);
   const handledFlagInsertRef = useRef<number | null>(null);
+  const handledFlagFocusRef = useRef<number | null>(null);
   const removeFlagSetupAndPayoffsRef = useRef(onRemoveFlagSetupAndPayoffs);
   useEffect(() => { referenceTargetsRef.current = referenceTargets; }, [referenceTargets]);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
@@ -105,10 +106,30 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     if (!editor || !flagInsertRequest || handledFlagInsertRef.current === flagInsertRequest.id) return;
     const position = Math.max(1, Math.min(cursorPositionRef.current, editor.state.doc.content.size));
     const tokenId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    editor.chain().focus().setTextSelection(position).insertContent({ type: "flagToken", attrs: { targetId: flagInsertRequest.target.id, tokenId, title: flagInsertRequest.target.title, phase: flagInsertRequest.occurrenceCount === 0 ? "setup" : "payoff" } }).run();
+    editor.chain().focus().setTextSelection(position).insertContent({ type: "flagToken", attrs: { targetId: flagInsertRequest.target.id, tokenId, title: flagInsertRequest.target.title, phase: flagInsertRequest.phase } }).run();
     handledFlagInsertRef.current = flagInsertRequest.id;
     onFlagInserted();
   }, [editor, flagInsertRequest, onFlagInserted]);
+  useEffect(() => {
+    if (!editor || !flagFocusRequest || handledFlagFocusRef.current === flagFocusRequest.id) return;
+    let position: number | null = null;
+    editor.state.doc.descendants((node, offset) => {
+      if (node.type.name === "flagToken" && node.attrs.tokenId === flagFocusRequest.tokenId) {
+        position = offset;
+        return false;
+      }
+      return true;
+    });
+    if (position !== null) {
+      editor.chain().focus().setTextSelection(position).run();
+      window.requestAnimationFrame(() => {
+        const token = Array.from(editorRootRef.current?.querySelectorAll<HTMLElement>("[data-flag-token-id]") ?? []).find((element) => element.dataset.flagTokenId === flagFocusRequest.tokenId);
+        token?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+      });
+    }
+    handledFlagFocusRef.current = flagFocusRequest.id;
+    onFlagFocused();
+  }, [editor, flagFocusRequest, onFlagFocused]);
   if (!editor) return null;
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();

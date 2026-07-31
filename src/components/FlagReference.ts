@@ -7,6 +7,7 @@ export type FlagTarget = {
 
 type ContentNode = {
   type?: string;
+  text?: string;
   attrs?: Record<string, unknown>;
   marks?: { type: string; attrs?: Record<string, unknown> }[];
   content?: ContentNode[];
@@ -16,6 +17,11 @@ type ContentNode = {
 export type FlagReferenceOccurrence = {
   targetId: string;
   phase: "setup" | "payoff";
+  tokenId: string | null;
+};
+
+export type FlagReferenceContext = FlagReferenceOccurrence & {
+  context: string;
 };
 
 // Retained so documents created by the first Flag prototype remain readable.
@@ -97,11 +103,11 @@ export function extractFlagReferences(content: string): FlagReferenceOccurrence[
       if (node.type === "flagToken") {
         const targetId = node.attrs?.targetId;
         const phase = node.attrs?.phase === "payoff" ? "payoff" : "setup";
-        if (typeof targetId === "string") occurrences.push({ targetId, phase });
+        if (typeof targetId === "string") occurrences.push({ targetId, phase, tokenId: typeof node.attrs?.tokenId === "string" ? node.attrs.tokenId : null });
       }
       node.marks?.forEach((mark) => {
         if (mark.type === "flagReference" && typeof mark.attrs?.targetId === "string") {
-          occurrences.push({ targetId: mark.attrs.targetId, phase: "setup" });
+          occurrences.push({ targetId: mark.attrs.targetId, phase: "setup", tokenId: null });
         }
       });
       node.content?.forEach(visit);
@@ -111,6 +117,45 @@ export function extractFlagReferences(content: string): FlagReferenceOccurrence[
     // Invalid legacy plain text has no structured Flag references.
   }
   return occurrences;
+}
+
+function textOf(node: ContentNode): string {
+  if (node.type === "flagToken") return "⚑";
+  if (typeof node.text === "string") return node.text;
+  return node.content?.map(textOf).join("") ?? "";
+}
+
+function paragraphPreview(text: string, characterLimit: number): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (!compact) return "所在段落";
+  return compact.length > characterLimit ? `${compact.slice(0, characterLimit)}…` : compact;
+}
+
+export function extractFlagReferenceContexts(content: string, characterLimit = 180): FlagReferenceContext[] {
+  const references: FlagReferenceContext[] = [];
+  try {
+    const visit = (node: ContentNode) => {
+      const children = node.content ?? [];
+      if (children.some((child) => child.type === "flagToken")) {
+        const paragraphText = children.map(textOf).join("");
+        children.forEach((child) => {
+          if (child.type === "flagToken" && typeof child.attrs?.targetId === "string") {
+            references.push({
+              targetId: child.attrs.targetId,
+              phase: child.attrs?.phase === "payoff" ? "payoff" : "setup",
+              tokenId: typeof child.attrs?.tokenId === "string" ? child.attrs.tokenId : null,
+              context: paragraphPreview(paragraphText, characterLimit),
+            });
+          }
+        });
+      }
+      children.forEach(visit);
+    };
+    visit(JSON.parse(content));
+  } catch {
+    // Invalid legacy plain text has no structured Flag references.
+  }
+  return references;
 }
 
 export function removeFlagReferences(content: string, flagId: string): string {
@@ -127,14 +172,15 @@ export function removeFlagReferences(content: string, flagId: string): string {
   }
 }
 
-export function removeFlagSetupAndPayoffs(content: string, flagId: string, setupTokenId: string | null, removeFirstLegacySetup = false): string {
+export function removeFlagSetupAndPayoffs(content: string, flagId: string, setupTokenId: string | null, removeFirstLegacySetup = false, removePayoffs = false): string {
   try {
     let removedLegacySetup = false;
     const transform = (node: ContentNode): ContentNode | null => {
       const isMatchingToken = node.type === "flagToken" && node.attrs?.targetId === flagId;
       const removeLegacySetup = isMatchingToken && !setupTokenId && removeFirstLegacySetup && !removedLegacySetup && node.attrs?.phase !== "payoff";
       if (removeLegacySetup) removedLegacySetup = true;
-      if (isMatchingToken && (node.attrs?.phase === "payoff" || node.attrs?.tokenId === setupTokenId || removeLegacySetup)) return null;
+      const matchesSpecificSetup = setupTokenId !== null && node.attrs?.tokenId === setupTokenId;
+      if (isMatchingToken && ((removePayoffs && node.attrs?.phase === "payoff") || matchesSpecificSetup || removeLegacySetup)) return null;
       const children = node.content?.map(transform).filter((child): child is ContentNode => child !== null);
       return { ...node, ...(children ? { content: children } : {}) };
     };

@@ -58,6 +58,7 @@ import {
 } from "lucide-react";
 import RichEditor from "../components/RichEditor";
 import { extractReferenceIds } from "../components/DocumentReference";
+import { extractManualDocumentLinkIds } from "../components/ManualLink";
 import {
   projectApi,
   type Backlink,
@@ -196,6 +197,20 @@ function documentPreview(
   }
 }
 
+function documentCharacterCount(content: string) {
+  try {
+    const countText = (node: unknown): number => {
+      if (!node || typeof node !== "object") return 0;
+      const current = node as { text?: unknown; content?: unknown[] };
+      const ownText = typeof current.text === "string" ? current.text.replace(/\s/g, "").length : 0;
+      return ownText + (Array.isArray(current.content) ? current.content.reduce<number>((total, child) => total + countText(child), 0) : 0);
+    };
+    return countText(JSON.parse(content));
+  } catch {
+    return content.replace(/\s/g, "").length;
+  }
+}
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -203,6 +218,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [projectName, setProjectName] = useState("");
   const [documentName, setDocumentName] = useState("");
@@ -271,6 +287,10 @@ export default function App() {
     () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => ({ id: document.id, title: document.title, preview: documentPreview(document.content) })),
     [documents, activeId],
   );
+  const manualLinkTargets = useMemo(
+    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => ({ id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: documentPreview(document.content) })),
+    [documents, activeId],
+  );
   useEffect(() => {
     void loadProjects().finally(() => {
       setEntering(true);
@@ -282,12 +302,12 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => setContextMenu(null);
+    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
   useEffect(() => {
-    if (!project || active?.kind !== "setting") { setBacklinks([]); return; }
+    if (!project || !active) { setBacklinks([]); return; }
     void projectApi.listBacklinks(project.id, active.id).then(setBacklinks).catch(() => setBacklinks([]));
   }, [project, active?.id, active?.kind, referenceRevision]);
   useEffect(() => {
@@ -393,7 +413,7 @@ export default function App() {
       setStatus("正在保存…");
       try {
         await projectApi.saveDocument(projectId, next);
-        await projectApi.syncDocumentReferences(projectId, next.id, extractReferenceIds(next.content));
+        await projectApi.syncDocumentReferences(projectId, next.id, [...new Set([...extractReferenceIds(next.content), ...extractManualDocumentLinkIds(next.content)])]);
         setReferenceRevision((revision) => revision + 1);
         setStatus("所有更改已保存");
       } catch (error) {
@@ -577,22 +597,10 @@ export default function App() {
             <small>故事工作台</small>
           </div>
         </header>
-        <select
-          className="project-select"
-          value={project.id}
-          onChange={(event) => {
-            const next = projects.find(
-              (item) => item.id === event.target.value,
-            );
-            if (next) void selectProject(next);
-          }}
-        >
-          {projects.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.name}
-            </option>
-          ))}
-        </select>
+        <div className="project-switcher">
+          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => !open); }}><span>{project.name}</span><i>⌄</i></button>
+          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}>{projects.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); void selectProject(item); }}>{item.name}</button>)}</div>}
+        </div>
         <div className="create">
           <button onClick={() => setDialog("document")}>＋　新建文档</button>
         </div>
@@ -844,6 +852,7 @@ export default function App() {
                 spacing={editorSpacing}
                 font={editorFont}
                 referenceTargets={referenceTargets}
+                linkTargets={manualLinkTargets}
                 onNavigate={(documentId) => { setActiveId(documentId); setPreview(false); }}
                 onChange={(content) => updateActive({ content })}
               />
@@ -870,15 +879,15 @@ export default function App() {
                   文档类型 <b>{kindLabel(active.kind)}</b>
                 </p>
                 <p>
-                  字数 <b>{active.content.length}</b>
+                  字数 <b>{documentCharacterCount(active.content).toLocaleString()}</b>
                 </p>
                 <p>
                   最后修改 <b>{active.updatedAt || "刚刚"}</b>
                 </p>
               </div>
               <section className="backlinks-section">
-                <h2>⌁　反向链接 {active.kind === "setting" && <small>{backlinks.length}</small>}</h2>
-                {active.kind !== "setting" ? <p className="empty-copy">选择设定文档可查看被引用的位置。</p> : backlinks.length ? <div className="backlink-list">{backlinks.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span></button>)}</div> : <p className="empty-copy">尚未有文档引用此设定。</p>}
+                <h2>⌁　反向链接 <small>{backlinks.length}</small></h2>
+                {backlinks.length ? <div className="backlink-list">{backlinks.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
               </section>
               <section>
                 <h2>⚑　相关 Flag</h2>

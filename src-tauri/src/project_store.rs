@@ -128,8 +128,8 @@ pub fn sync_document_references(project_id: String, source_document_id: String, 
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM document_references WHERE source_document_id = ?1", [&source_document_id]).map_err(|error| error.to_string())?;
     for target_id in target_document_ids {
-        let is_setting: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1 AND kind = 'setting')", [&target_id], |row| row.get(0)).map_err(|error| error.to_string())?;
-        if !is_setting { return Err("Reference target must be a setting document".into()); }
+        let target_exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?1)", [&target_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !target_exists { return Err("Reference target document not found".into()); }
         transaction.execute("INSERT INTO document_references (source_document_id, target_document_id) VALUES (?1, ?2)", params![source_document_id, target_id]).map_err(|error| error.to_string())?;
     }
     transaction.commit().map_err(|error| error.to_string())?;

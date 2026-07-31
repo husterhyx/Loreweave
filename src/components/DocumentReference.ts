@@ -19,7 +19,7 @@ export function addDocumentReferences(content: ContentNode, targets: ReferenceTa
   const targetByTitle = new Map(usableTargets.map((target) => [target.title, target]));
   const expression = new RegExp(usableTargets.map((target) => escapeExpression(target.title)).join("|"), "g");
   const transform = (node: ContentNode): ContentNode[] => {
-    if (node.type === "text" && node.text && !node.marks?.some((mark) => mark.type === "documentReference")) {
+    if (node.type === "text" && node.text && !node.marks?.some((mark) => mark.type === "documentReference" || mark.type === "manualLink")) {
       const parts: ContentNode[] = []; let cursor = 0; let match: RegExpExecArray | null;
       while ((match = expression.exec(node.text)) !== null) {
         if (match.index > cursor) parts.push({ ...node, text: node.text.slice(cursor, match.index) });

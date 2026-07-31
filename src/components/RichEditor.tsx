@@ -15,7 +15,7 @@ import { ManualLink, type ManualLinkTarget } from "./ManualLink";
 import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
 import { StoryImage } from "./StoryImage";
 
-type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -30,7 +30,7 @@ function normalizeUrl(value: string) {
   } catch { return null; }
 }
 
-export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
+export default function RichEditor({ documentId, content, preview, spacing, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
@@ -51,12 +51,28 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   const imagePointerSelectionRef = useRef(false);
   const handledFlagFocusRef = useRef<number | null>(null);
   const handledSearchFocusRef = useRef<number | null>(null);
+  const handledOutlineFocusRef = useRef<number | null>(null);
   const suppressFloatingMenuRef = useRef(false);
   const removeFlagSetupAndPayoffsRef = useRef(onRemoveFlagSetupAndPayoffs);
+  const onOutlineActiveRef = useRef(onOutlineActive);
   useEffect(() => { referenceTargetsRef.current = referenceTargets; }, [referenceTargets]);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
   useEffect(() => { removeFlagSetupAndPayoffsRef.current = onRemoveFlagSetupAndPayoffs; }, [onRemoveFlagSetupAndPayoffs]);
+  useEffect(() => { onOutlineActiveRef.current = onOutlineActive; }, [onOutlineActive]);
   useEffect(() => { if (!linkTargetId && linkTargets[0]) setLinkTargetId(linkTargets[0].id); }, [linkTargetId, linkTargets]);
+  const updateOutlineFromCursor = useCallback((instance: Editor) => {
+    const cursor = instance.state.selection.from;
+    let headingIndex = -1;
+    let currentIndex = 0;
+    instance.state.doc.descendants((node, position) => {
+      if (node.type.name === "heading" && (node.attrs.level === 1 || node.attrs.level === 2)) {
+        if (position <= cursor) headingIndex = currentIndex;
+        currentIndex += 1;
+      }
+      return true;
+    });
+    onOutlineActiveRef.current(headingIndex >= 0 ? headingIndex : null);
+  }, []);
   const hideMenu = useCallback(() => setMenu((current) => ({ ...current, visible: false })), []);
   const hideImageMenu = useCallback(() => setImageMenu((current) => ({ ...current, visible: false })), []);
   const showHoveredReference = (target: HoverReference["target"], x: number, y: number) => setHoveredReference((current) => ({ target, x, y, placement: current && current.target.id === target.id ? current.placement : "below" }));
@@ -97,6 +113,7 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     onBlur: ({ editor: instance }) => { if (!linkPickerOpenRef.current) normalizeReferences(instance); },
     onSelectionUpdate: ({ editor: instance }) => {
       const currentSelection = instance.state.selection;
+      updateOutlineFromCursor(instance);
       if (currentSelection.empty) { cursorPositionRef.current = currentSelection.from; hideMenu(); hideImageMenu(); return; }
       if (currentSelection instanceof NodeSelection && currentSelection.node.type.name === "image" && imagePointerSelectionRef.current) {
         hideMenu();
@@ -117,8 +134,24 @@ export default function RichEditor({ documentId, content, preview, spacing, font
   // Reference targets are updated whenever the parent saves a keystroke.
   // They must not themselves trigger normalization, or a pause while typing
   // would incorrectly turn a partial title into a link.
-  useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); if (editor) cursorPositionRef.current = editor.state.selection.from; hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu, hideImageMenu]);
+  useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); if (editor) cursorPositionRef.current = editor.state.selection.from; onOutlineActiveRef.current(null); hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu, hideImageMenu]);
   useEffect(() => { editor?.setEditable(!preview); if (preview) { hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); } }, [editor, preview, hideMenu, hideImageMenu]);
+  useLayoutEffect(() => {
+    const container = editorRootRef.current?.closest(".editor")?.querySelector<HTMLElement>(".page-wrap");
+    if (!container) return;
+    const updateLongContentState = () => {
+      // Measure with the normal bottom padding first. Extra end spacing is only
+      // useful when the document already needs scrolling on its own.
+      container.classList.remove("has-long-content");
+      container.classList.toggle("has-long-content", container.scrollHeight > container.clientHeight + 1);
+    };
+    const frame = window.requestAnimationFrame(updateLongContentState);
+    window.addEventListener("resize", updateLongContentState);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", updateLongContentState);
+    };
+  }, [content, documentId, editor, preview]);
   useEffect(() => { const finishSelection = () => window.setTimeout(() => { if (suppressFloatingMenuRef.current) { suppressFloatingMenuRef.current = false; hideMenu(); return; } revealMenu(); }, 0); document.addEventListener("mouseup", finishSelection); return () => document.removeEventListener("mouseup", finishSelection); }, [hideMenu, revealMenu]);
   useEffect(() => {
     const dismissReferencePreview = () => { setHoveredReference(null); hideImageMenu(); };
@@ -204,6 +237,50 @@ export default function RichEditor({ documentId, content, preview, spacing, font
     handledSearchFocusRef.current = searchFocusRequest.id;
     onSearchFocused();
   }, [editor, hideMenu, onSearchFocused, searchFocusRequest]);
+  useEffect(() => {
+    if (!editor || !outlineFocusRequest || handledOutlineFocusRef.current === outlineFocusRequest.id) return;
+    let headingPosition: number | null = null;
+    let currentIndex = 0;
+    editor.state.doc.descendants((node, position) => {
+      if (node.type.name !== "heading" || (node.attrs.level !== 1 && node.attrs.level !== 2)) return true;
+      if (currentIndex === outlineFocusRequest.index) { headingPosition = position; return false; }
+      currentIndex += 1;
+      return true;
+    });
+    if (headingPosition !== null) editor.chain().focus().setTextSelection(headingPosition + 1).run();
+    const headings = Array.from(editorRootRef.current?.querySelectorAll<HTMLElement>("h1, h2") ?? []);
+    headings[outlineFocusRequest.index]?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+    handledOutlineFocusRef.current = outlineFocusRequest.id;
+    onOutlineFocused();
+  }, [editor, onOutlineFocused, outlineFocusRequest]);
+  useEffect(() => {
+    if (!editor || !preview) return;
+    const container = editorRootRef.current?.closest(".editor")?.querySelector<HTMLElement>(".page-wrap");
+    if (!container) return;
+    let frame: number | null = null;
+    const updateActiveHeading = () => {
+      frame = null;
+      const headings = Array.from(editorRootRef.current?.querySelectorAll<HTMLElement>("h1, h2") ?? []);
+      if (!headings.length) { onOutlineActiveRef.current(null); return; }
+      const threshold = container.getBoundingClientRect().top + Math.min(136, container.clientHeight * 0.28);
+      let activeIndex = 0;
+      headings.forEach((heading, index) => {
+        if (heading.getBoundingClientRect().top <= threshold) activeIndex = index;
+      });
+      onOutlineActiveRef.current(activeIndex);
+    };
+    const scheduleUpdate = () => {
+      if (frame === null) frame = window.requestAnimationFrame(updateActiveHeading);
+    };
+    container.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate);
+    scheduleUpdate();
+    return () => {
+      container.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [content, documentId, editor, preview]);
   if (!editor) return null;
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();

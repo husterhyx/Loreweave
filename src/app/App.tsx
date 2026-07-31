@@ -183,6 +183,7 @@ const MAX_DOCUMENT_TITLE_LENGTH = 20;
 type PreviewPart = { type: "text" | "image"; value: string };
 type PreviewPayload = { text: string; parts: PreviewPart[] };
 type SearchResult = { document: ProjectDocument; snippet: string };
+type OutlineItem = { index: number; level: 1 | 2; title: string };
 
 function documentPreviewPayload(
   content: string,
@@ -231,6 +232,38 @@ function documentSearchText(content: string) {
   }
 }
 
+function documentOutline(content: string): OutlineItem[] {
+  try {
+    const outline: OutlineItem[] = [];
+    const textOf = (node: { text?: unknown; content?: unknown[] }): string =>
+      typeof node.text === "string"
+        ? node.text
+        : (node.content ?? [])
+            .map((child) => textOf(child as { text?: unknown; content?: unknown[] }))
+            .join("");
+    const visit = (node: { type?: unknown; attrs?: { level?: unknown }; content?: unknown[]; text?: unknown }) => {
+      if (
+        node.type === "heading" &&
+        (node.attrs?.level === 1 || node.attrs?.level === 2)
+      ) {
+        const title = textOf(node).replace(/\s+/g, " ").trim();
+        outline.push({
+          index: outline.length,
+          level: node.attrs.level,
+          title: title || "未命名标题",
+        });
+      }
+      node.content?.forEach((child) =>
+        visit(child as { type?: unknown; attrs?: { level?: unknown }; content?: unknown[]; text?: unknown }),
+      );
+    };
+    visit(JSON.parse(content));
+    return outline;
+  } catch {
+    return [];
+  }
+}
+
 function searchSnippet(text: string, index: number, length: number) {
   const start = Math.max(0, index - 26);
   const end = Math.min(text.length, index + length + 54);
@@ -253,6 +286,10 @@ function SearchHighlight({ text, query }: { text: string; query: string }) {
   }
   if (cursor < text.length) parts.push(text.slice(cursor));
   return <>{parts}</>;
+}
+
+function FlagUsageCounts({ setup, payoff }: { setup: number; payoff: number }) {
+  return <small className="flag-usage-counts"><i className="is-setup">铺垫 {setup}</i><span>·</span><i className="is-payoff">回收 {payoff}</i></small>;
 }
 function displayUpdatedAt(updatedAt: string) {
   if (!updatedAt || updatedAt === "刚刚") return "刚刚";
@@ -309,6 +346,9 @@ export default function App() {
   const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
   const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string } | null>(null);
   const searchFocusSequenceRef = useRef(0);
+  const [outlineFocusRequest, setOutlineFocusRequest] = useState<{ id: number; index: number } | null>(null);
+  const outlineFocusSequenceRef = useRef(0);
+  const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
@@ -380,6 +420,10 @@ export default function App() {
       return [{ document, snippet: contentIndex >= 0 ? searchSnippet(content, contentIndex, keyword.length) : "" }];
     });
   }, [documents, preview, query, searchKind]);
+  const outlineItems = useMemo(
+    () => (active ? documentOutline(active.content) : []),
+    [active?.content, active?.id],
+  );
   const matchingIcons = useMemo(
     () =>
       iconChoices.filter(
@@ -465,6 +509,7 @@ export default function App() {
     setInspectorPreview(null);
     setImagePickerOpen(false);
     setImageError("");
+    setActiveOutlineIndex(null);
   }, [activeId, preview]);
   useEffect(() => {
     if (!project || !active) { setBacklinks([]); return; }
@@ -729,6 +774,10 @@ export default function App() {
     setPreview(false);
     searchFocusSequenceRef.current += 1;
     setSearchFocusRequest({ id: searchFocusSequenceRef.current, query: query.trim() });
+  }
+  function focusOutline(index: number) {
+    outlineFocusSequenceRef.current += 1;
+    setOutlineFocusRequest({ id: outlineFocusSequenceRef.current, index });
   }
   function navigateToFlag(documentId: string, tokenId: string | null) {
     setInspectorPreview(null);
@@ -1229,6 +1278,9 @@ export default function App() {
                 onFlagFocused={() => setFlagFocusRequest(null)}
                 searchFocusRequest={searchFocusRequest}
                 onSearchFocused={() => setSearchFocusRequest(null)}
+                outlineFocusRequest={outlineFocusRequest}
+                onOutlineFocused={() => setOutlineFocusRequest(null)}
+                onOutlineActive={setActiveOutlineIndex}
                 onRemoveFlagSetupAndPayoffs={removeFlagSetupAndPayoffsEverywhere}
                 onNavigate={(documentId) => { setActiveId(documentId); setPreview(false); }}
                 onChange={(content) => updateActive({ content })}
@@ -1251,6 +1303,14 @@ export default function App() {
           </header>
           {active ? (
             <>
+              {outlineItems.length > 0 && <section className="document-outline">
+                <h2>☷　文档大纲 <small>{outlineItems.length}</small></h2>
+                <div className="outline-list">
+                  {outlineItems.map((item) => <button key={item.index} className={`level-${item.level}${activeOutlineIndex === item.index ? " active" : ""}`} onClick={() => focusOutline(item.index)}>
+                    <span>H{item.level}</span><b title={item.title}>{item.title}</b>
+                  </button>)}
+                </div>
+              </section>}
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
                 {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
@@ -1265,8 +1325,8 @@ export default function App() {
               </section> : !preview && active.kind === "body" ? <section className="flag-insert-section">
                 <h2>⚑　Flag</h2>
                 <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
-                {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><small>铺垫 {target.setupCount} · 回收 {target.payoffCount}</small></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}</>}</div>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>

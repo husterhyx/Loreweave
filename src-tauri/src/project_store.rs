@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
+use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -31,6 +31,8 @@ struct BackupManifest { format: String, version: u8, project_name: String }
 const BACKUP_MANIFEST_ENTRY: &str = "loreweave-backup.json";
 const BACKUP_FORMAT: &str = "loreweave-project";
 const BACKUP_VERSION: u8 = 1;
+const AUTO_BACKUP_DIRECTORY: &str = "backups";
+const MAX_AUTO_BACKUP_COUNT: usize = 30;
 
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -180,14 +182,12 @@ pub fn delete_project(project_id: String) -> Result<(), String> {
     fs::remove_dir_all(&path).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub fn export_project(project_id: String, destination: String) -> Result<(), String> {
-    let source = project_path(&project_id)?;
+fn write_project_backup(project_id: &str, destination: &Path) -> Result<(), String> {
+    let source = project_path(project_id)?;
     if !source.join("project.json").is_file() || !source.join("loreweave.sqlite").is_file() { return Err("Project not found".into()); }
-    let destination = PathBuf::from(destination);
     if destination.as_os_str().is_empty() { return Err("Choose a backup destination".into()); }
     let project_name = fs::read_to_string(source.join("project.json")).map_err(|error| error.to_string())?;
-    let backup_file = fs::File::create(&destination).map_err(|error| error.to_string())?;
+    let backup_file = fs::File::create(destination).map_err(|error| error.to_string())?;
     let mut archive = ZipWriter::new(backup_file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let write_entry = |archive: &mut ZipWriter<fs::File>, entry_name: &str, source_path: &Path| -> Result<(), String> {
@@ -212,6 +212,32 @@ pub fn export_project(project_id: String, destination: String) -> Result<(), Str
     }
     archive.finish().map_err(|error| error.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn export_project(project_id: String, destination: String) -> Result<(), String> {
+    write_project_backup(&project_id, &PathBuf::from(destination))
+}
+
+#[tauri::command]
+pub fn create_auto_backup(project_id: String, keep_count: usize) -> Result<String, String> {
+    let keep_count = keep_count.clamp(1, MAX_AUTO_BACKUP_COUNT);
+    let backup_directory = project_path(&project_id)?.join(AUTO_BACKUP_DIRECTORY);
+    fs::create_dir_all(&backup_directory).map_err(|error| error.to_string())?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_millis();
+    let backup_path = backup_directory.join(format!("auto-{timestamp}.loreweave"));
+    write_project_backup(&project_id, &backup_path)?;
+    let mut backups = fs::read_dir(&backup_directory).map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("loreweave")))
+        .collect::<Vec<_>>();
+    backups.sort();
+    let overflow = backups.len().saturating_sub(keep_count);
+    for path in backups.into_iter().take(overflow) {
+        fs::remove_file(path).map_err(|error| error.to_string())?;
+    }
+    Ok(backup_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]

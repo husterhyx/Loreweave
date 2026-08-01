@@ -10,6 +10,7 @@ pub fn run() {
             project_store::list_projects,
             project_store::create_project,
             project_store::export_project,
+            project_store::create_auto_backup,
             project_store::import_project,
             project_store::import_local_image,
             project_store::import_remote_image,

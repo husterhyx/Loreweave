@@ -224,6 +224,14 @@ const autoSaveDelayOptions = [
   { value: 1000, label: "舒缓（1 秒）" },
   { value: 2000, label: "节省写入（2 秒）" },
 ];
+const autoBackupIntervalOptions = [
+  { value: 0, label: "关闭" },
+  { value: 15 * 60 * 1000, label: "每 15 分钟" },
+  { value: 30 * 60 * 1000, label: "每 30 分钟" },
+  { value: 60 * 60 * 1000, label: "每 1 小时" },
+];
+const autoBackupRetentionOptions = [3, 5, 10, 20];
+const AUTO_BACKUP_LAST_RUN_KEY = "loreweave.auto-backup-last-run";
 
 function documentPreviewPayload(
   content: string,
@@ -442,6 +450,14 @@ export default function App() {
     const saved = Number(localStorage.getItem("loreweave.auto-save-delay"));
     return autoSaveDelayOptions.some((option) => option.value === saved) ? saved : 550;
   });
+  const [autoBackupInterval, setAutoBackupInterval] = useState(() => {
+    const saved = Number(localStorage.getItem("loreweave.auto-backup-interval"));
+    return autoBackupIntervalOptions.some((option) => option.value === saved) ? saved : 30 * 60 * 1000;
+  });
+  const [autoBackupRetention, setAutoBackupRetention] = useState(() => {
+    const saved = Number(localStorage.getItem("loreweave.auto-backup-retention"));
+    return autoBackupRetentionOptions.includes(saved) ? saved : 10;
+  });
   const [reducedMotion, setReducedMotion] = useState(
     () => localStorage.getItem("loreweave.reduced-motion") === "true",
   );
@@ -460,6 +476,15 @@ export default function App() {
   const [previewReadingHintVisible, setPreviewReadingHintVisible] = useState(false);
   const notificationTimer = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
+  const autoBackupInProgressRef = useRef(false);
+  const autoBackupLastRunRef = useRef<Record<string, number>>((() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(AUTO_BACKUP_LAST_RUN_KEY) ?? "{}");
+      return stored && typeof stored === "object" ? stored as Record<string, number> : {};
+    } catch {
+      return {};
+    }
+  })());
   const pageWrapRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollRestoreRef = useRef<number | "end" | null>(null);
   const previewBoundaryNavigationRef = useRef<string | null>(null);
@@ -1139,6 +1164,28 @@ export default function App() {
     setDocuments((items) => items.map((item) => item.id === document.id ? { ...item, updatedAt } : item));
     await projectApi.syncDocumentReferences(projectId, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
     setReferenceRevision((revision) => revision + 1);
+    void createAutomaticBackup(projectId);
+  }
+  async function createAutomaticBackup(projectId: string, force = false) {
+    if (autoBackupInProgressRef.current || (!force && !autoBackupInterval)) return;
+    const lastRun = autoBackupLastRunRef.current[projectId] ?? 0;
+    if (!force && Date.now() - lastRun < autoBackupInterval) return;
+    autoBackupInProgressRef.current = true;
+    try {
+      await projectApi.createAutoBackup(projectId, autoBackupRetention);
+      autoBackupLastRunRef.current = { ...autoBackupLastRunRef.current, [projectId]: Date.now() };
+      localStorage.setItem(AUTO_BACKUP_LAST_RUN_KEY, JSON.stringify(autoBackupLastRunRef.current));
+      if (force) {
+        setStatus("本地安全备份已创建");
+        if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+        setNotification("已在项目 backups 文件夹中创建安全备份");
+        notificationTimer.current = window.setTimeout(() => setNotification(null), 3600);
+      }
+    } catch (error) {
+      if (force) setStatus(`创建本地备份失败：${String(error)}`);
+    } finally {
+      autoBackupInProgressRef.current = false;
+    }
   }
   async function flushPendingSave() {
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
@@ -1580,6 +1627,14 @@ export default function App() {
   function updateAutoSaveDelay(delay: number) {
     setAutoSaveDelay(delay);
     localStorage.setItem("loreweave.auto-save-delay", String(delay));
+  }
+  function updateAutoBackupInterval(interval: number) {
+    setAutoBackupInterval(interval);
+    localStorage.setItem("loreweave.auto-backup-interval", String(interval));
+  }
+  function updateAutoBackupRetention(retention: number) {
+    setAutoBackupRetention(retention);
+    localStorage.setItem("loreweave.auto-backup-retention", String(retention));
   }
   function updateInspectorPreference(open: boolean) {
     setInspectorOpen(open);
@@ -2155,7 +2210,10 @@ export default function App() {
                 {settingsTab === "storage" && <>
                   <div className="settings-panel-heading"><b>本地存储</b><p>每个项目独立保存数据库与图片素材，不会上传到网络</p></div>
                   <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
+                  <label className="settings-row"><span><b>自动安全备份</b><small>文档保存后按设定间隔创建完整项目备份，保存在项目的 backups 文件夹中</small></span><select value={autoBackupInterval} onChange={(event) => updateAutoBackupInterval(Number(event.target.value))}>{autoBackupIntervalOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+                  <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
                   <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>
+                  <button className="create-local-backup" disabled={!project} onClick={() => project && void createAutomaticBackup(project.id, true)}>立即创建本地安全备份</button>
                 </>}
                 {settingsTab === "ai" && <>
                   <div className="settings-panel-heading"><b>AI 功能</b><p>AI 写作助手将在后续版本中按项目上下文进行检查</p></div>

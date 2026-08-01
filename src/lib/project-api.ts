@@ -28,6 +28,7 @@ export const projectApi = {
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string) => invoke<Project>("create_project", { name }),
   exportProject: (projectId: string, destination: string) => invoke<void>("export_project", { projectId, destination }),
+  createAutoBackup: (projectId: string, keepCount: number) => invoke<string>("create_auto_backup", { projectId, keepCount }),
   importProject: (sourcePath: string) => invoke<Project>("import_project", { sourcePath }),
   importLocalImage: (projectId: string, sourcePath: string) => invoke<ImageAsset>("import_local_image", { projectId, sourcePath }),
   importRemoteImage: (projectId: string, url: string) => invoke<ImageAsset>("import_remote_image", { projectId, url }),

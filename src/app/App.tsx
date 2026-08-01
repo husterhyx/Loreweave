@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { GripVertical, Search, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
   BookOpen,
@@ -186,6 +186,24 @@ type SearchResult = { document: ProjectDocument; snippet: string };
 type OutlineItem = { index: number; level: 1 | 2; title: string };
 type SettingsTab = "appearance" | "writing" | "storage" | "ai";
 type ThemeMode = "dark" | "light" | "auto";
+type NavigationEntry = { documentId: string; scrollTop: number; preview: boolean };
+type NavigationHistory = { entries: NavigationEntry[]; index: number };
+type WorkspaceState = { projectId: string; documentId: string; scrollTop: number; preview: boolean };
+const WORKSPACE_STATE_KEY = "loreweave.workspace-state";
+const DOCUMENT_POSITIONS_KEY = "loreweave.document-positions";
+function readWorkspaceState(): WorkspaceState | null {
+  try {
+    const state = JSON.parse(localStorage.getItem(WORKSPACE_STATE_KEY) ?? "null");
+    return state && typeof state.projectId === "string" && typeof state.documentId === "string"
+      ? state as WorkspaceState
+      : null;
+  } catch {
+    return null;
+  }
+}
+function documentPositionKey(projectId: string, documentId: string) {
+  return `${projectId}:${documentId}`;
+}
 const previewLimitOptions = [100, 180, 240, 360];
 const autoSaveDelayOptions = [
   { value: 300, label: "快速（0.3 秒）" },
@@ -406,9 +424,21 @@ export default function App() {
   });
   const [themeClock, setThemeClock] = useState(() => Date.now());
   const [projectsRootPath, setProjectsRootPath] = useState("");
+  const [navigationHistory, setNavigationHistory] = useState<NavigationHistory>({ entries: [], index: -1 });
   const [notification, setNotification] = useState<string | null>(null);
   const notificationTimer = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
+  const pageWrapRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const scrollSaveTimer = useRef<number | null>(null);
+  const documentPositionsRef = useRef<Record<string, number>>((() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(DOCUMENT_POSITIONS_KEY) ?? "{}");
+      return stored && typeof stored === "object" ? stored as Record<string, number> : {};
+    } catch {
+      return {};
+    }
+  })());
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -561,9 +591,25 @@ export default function App() {
     setActiveOutlineIndex(null);
   }, [activeId, preview]);
   useEffect(() => {
+    const target = pendingScrollRestoreRef.current;
+    if (target === null) return;
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => {
+        pageWrapRef.current?.scrollTo({ top: target, behavior: "auto" });
+        pendingScrollRestoreRef.current = null;
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeId]);
+  useEffect(() => {
     if (!project || !active) { setBacklinks([]); return; }
     void projectApi.listBacklinks(project.id, active.id).then(setBacklinks).catch(() => setBacklinks([]));
   }, [project, active?.id, active?.kind, referenceRevision]);
+  useEffect(() => {
+    const saveWorkspaceBeforeExit = () => persistCurrentWorkspace();
+    window.addEventListener("pagehide", saveWorkspaceBeforeExit);
+    return () => window.removeEventListener("pagehide", saveWorkspaceBeforeExit);
+  }, [project, activeId, preview]);
   useEffect(() => {
     const finishDocumentDrag = () => {
       const drag = dragRef.current;
@@ -618,23 +664,123 @@ export default function App() {
       document.body.classList.remove("is-document-dragging");
     };
   }, [documents, project, preview, query]);
+  function currentScrollTop() {
+    return Math.max(0, pageWrapRef.current?.scrollTop ?? 0);
+  }
+  function storedScrollTop(projectId: string, documentId: string) {
+    return Math.max(0, documentPositionsRef.current[documentPositionKey(projectId, documentId)] ?? 0);
+  }
+  function persistCurrentWorkspace(scrollTop = currentScrollTop(), mode = preview) {
+    if (!project || !activeId) return scrollTop;
+    documentPositionsRef.current[documentPositionKey(project.id, activeId)] = scrollTop;
+    localStorage.setItem(DOCUMENT_POSITIONS_KEY, JSON.stringify(documentPositionsRef.current));
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({
+      projectId: project.id,
+      documentId: activeId,
+      scrollTop,
+      preview: mode,
+    } satisfies WorkspaceState));
+    return scrollTop;
+  }
+  function onPageScroll() {
+    if (!project || !activeId) return;
+    if (scrollSaveTimer.current) window.clearTimeout(scrollSaveTimer.current);
+    scrollSaveTimer.current = window.setTimeout(() => {
+      scrollSaveTimer.current = null;
+      persistCurrentWorkspace();
+    }, 120);
+  }
+  function resetNavigation(documentId: string | null, mode = false, scrollTop = 0) {
+    if (!documentId) {
+      setNavigationHistory({ entries: [], index: -1 });
+      return;
+    }
+    setNavigationHistory({ entries: [{ documentId, scrollTop, preview: mode }], index: 0 });
+  }
+  function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean } = {}) {
+    if (!project || !documents.some((document) => document.id === documentId)) return;
+    const nextPreview = options.preview ?? preview;
+    const currentScroll = persistCurrentWorkspace();
+    const targetScroll = storedScrollTop(project.id, documentId);
+    if (documentId !== activeId && options.record !== false) {
+      setNavigationHistory((history) => {
+        const entries = history.entries.slice(0, history.index + 1);
+        if (activeId) {
+          const currentEntry: NavigationEntry = { documentId: activeId, scrollTop: currentScroll, preview };
+          if (entries[history.index]?.documentId === activeId) entries[history.index] = currentEntry;
+          else entries.push(currentEntry);
+        }
+        entries.push({ documentId, scrollTop: targetScroll, preview: nextPreview });
+        return { entries, index: entries.length - 1 };
+      });
+    }
+    setActiveId(documentId);
+    setPreview(nextPreview);
+    pendingScrollRestoreRef.current = targetScroll;
+    documentPositionsRef.current[documentPositionKey(project.id, documentId)] = targetScroll;
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId, scrollTop: targetScroll, preview: nextPreview } satisfies WorkspaceState));
+  }
+  function setDocumentMode(nextPreview: boolean) {
+    if (!activeId) return;
+    const scrollTop = persistCurrentWorkspace(currentScrollTop(), nextPreview);
+    setPreview(nextPreview);
+    setNavigationHistory((history) => {
+      if (history.index < 0 || history.entries[history.index]?.documentId !== activeId) return history;
+      const entries = [...history.entries];
+      entries[history.index] = { documentId: activeId, scrollTop, preview: nextPreview };
+      return { ...history, entries };
+    });
+  }
+  function navigateHistory(direction: -1 | 1) {
+    if (!project) return;
+    const targetIndex = navigationHistory.index + direction;
+    if (targetIndex < 0 || targetIndex >= navigationHistory.entries.length) return;
+    const target = navigationHistory.entries[targetIndex];
+    if (!documents.some((document) => document.id === target.documentId)) return;
+    const currentScroll = persistCurrentWorkspace();
+    setNavigationHistory((history) => {
+      const entries = [...history.entries];
+      if (activeId && entries[history.index]?.documentId === activeId)
+        entries[history.index] = { documentId: activeId, scrollTop: currentScroll, preview };
+      return { entries, index: targetIndex };
+    });
+    setActiveId(target.documentId);
+    setPreview(target.preview);
+    pendingScrollRestoreRef.current = target.scrollTop;
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: target.documentId, scrollTop: target.scrollTop, preview: target.preview } satisfies WorkspaceState));
+  }
   async function loadProjects() {
     try {
       const items = await projectApi.listProjects();
       setProjects(items);
-      if (items[0]) await selectProject(items[0]);
+      const workspace = readWorkspaceState();
+      const restoredProject = items.find((item) => item.id === workspace?.projectId) ?? items[0];
+      if (restoredProject) await selectProject(restoredProject, workspace?.projectId === restoredProject.id ? workspace : null);
       else setStatus("创建一个项目，开始编织故事世界");
     } catch (error) {
       setStatus(`无法读取本地项目：${String(error)}`);
     }
   }
-  async function selectProject(next: Project) {
+  async function selectProject(next: Project, workspace: WorkspaceState | null = null) {
+    persistCurrentWorkspace();
     await flushPendingSave();
     setProject(next);
     setStatus("正在读取文档…");
     const items = await projectApi.listDocuments(next.id);
     setDocuments(items);
-    setActiveId(items[0]?.id ?? null);
+    const restoredDocument = items.find((item) => item.id === workspace?.documentId) ?? items[0] ?? null;
+    const restoredPreview = Boolean(workspace?.preview) && restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag";
+    const restoredScroll = restoredDocument
+      ? workspace?.documentId === restoredDocument.id ? Math.max(0, workspace.scrollTop) : storedScrollTop(next.id, restoredDocument.id)
+      : 0;
+    setActiveId(restoredDocument?.id ?? null);
+    setPreview(restoredPreview);
+    pendingScrollRestoreRef.current = restoredScroll;
+    resetNavigation(restoredDocument?.id ?? null, restoredPreview, restoredScroll);
+    if (restoredDocument) {
+      documentPositionsRef.current[documentPositionKey(next.id, restoredDocument.id)] = restoredScroll;
+      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: next.id, documentId: restoredDocument.id, scrollTop: restoredScroll, preview: restoredPreview } satisfies WorkspaceState));
+    }
     setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
   }
   async function createProject() {
@@ -667,6 +813,7 @@ export default function App() {
     setActiveId(null);
     setProject(null);
     setPreview(false);
+    resetNavigation(null);
     if (remaining[0]) await selectProject(remaining[0]);
     else setStatus("创建一个项目，开始编织故事世界");
   }
@@ -711,12 +858,14 @@ export default function App() {
   }
   async function returnToWelcome() {
     await flushPendingSave();
+    persistCurrentWorkspace();
     setProjectMenuOpen(false);
     setProjectPickerOpen(false);
     setProject(null);
     setDocuments([]);
     setActiveId(null);
     setPreview(false);
+    resetNavigation(null);
     setQuery("");
     setStatus(projects.length ? "选择一个项目继续创作，或创建新的故事世界" : "创建一个项目，开始编织故事世界");
   }
@@ -729,6 +878,10 @@ export default function App() {
       const created = await projectApi.createDocument(project.id, title, documentKind);
       setDocuments((items) => [...items, created]);
       setActiveId(created.id);
+      setPreview(false);
+      pendingScrollRestoreRef.current = 0;
+      resetNavigation(created.id);
+      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: created.id, scrollTop: 0, preview: false } satisfies WorkspaceState));
       setDocumentName("");
       setDocumentTitleError("");
       setDialog(null);
@@ -858,8 +1011,7 @@ export default function App() {
     return updated.find((document) => document.id === sourceDocumentId)?.content ?? null;
   }
   function openSearchResult(result: SearchResult) {
-    setActiveId(result.document.id);
-    setPreview(false);
+    navigateToDocument(result.document.id, { preview: false });
     searchFocusSequenceRef.current += 1;
     setSearchFocusRequest({ id: searchFocusSequenceRef.current, query: query.trim() });
   }
@@ -869,8 +1021,7 @@ export default function App() {
   }
   function navigateToFlag(documentId: string, tokenId: string | null) {
     setInspectorPreview(null);
-    setActiveId(documentId);
-    setPreview(false);
+    navigateToDocument(documentId, { preview: false });
     if (!tokenId) return;
     flagFocusSequenceRef.current += 1;
     setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId });
@@ -921,11 +1072,10 @@ export default function App() {
         (document) => document.id !== deletedId,
       );
       setDocuments(remaining);
-      setActiveId(
-        remaining.find((document) => document.kind === active.kind)?.id ??
-          remaining[0]?.id ??
-          null,
-      );
+      const nextActiveId = remaining.find((document) => document.kind === active.kind)?.id ?? remaining[0]?.id ?? null;
+      setActiveId(nextActiveId);
+      pendingScrollRestoreRef.current = nextActiveId ? storedScrollTop(project.id, nextActiveId) : 0;
+      resetNavigation(nextActiveId, false, pendingScrollRestoreRef.current);
       setDeleteDialogOpen(false);
       setStatus("文档已删除");
     } catch (error) {
@@ -935,7 +1085,7 @@ export default function App() {
   function beginRename(documentId: string) {
     const document = documents.find((item) => item.id === documentId);
     if (!document) return;
-    setActiveId(documentId);
+    navigateToDocument(documentId);
     setRenameDocumentId(documentId);
     setRenameTitle(document.title);
     setRenameDocumentError("");
@@ -1011,9 +1161,12 @@ export default function App() {
     }
   }
   function enterPreview() {
-    if (active && ["note", "flag"].includes(active.kind))
-      setActiveId(documents.find((item) => item.kind === "body")?.id ?? null);
-    setPreview(true);
+    if (active && ["note", "flag"].includes(active.kind)) {
+      const bodyDocument = documents.find((item) => item.kind === "body");
+      if (bodyDocument) navigateToDocument(bodyDocument.id, { preview: true });
+      return;
+    }
+    setDocumentMode(true);
   }
   function updateFont(font: EditorFont) {
     setEditorFont(font);
@@ -1198,9 +1351,9 @@ export default function App() {
                         }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ")
-                            setActiveId(item.id);
+                            navigateToDocument(item.id);
                         }}
-                        onClick={() => setActiveId(item.id)}
+                        onClick={() => navigateToDocument(item.id)}
                       >
                         <DocumentIcon
                           icon={item.icon}
@@ -1222,15 +1375,31 @@ export default function App() {
       </aside>
       <section className="editor">
         <header className="topbar">
-          <p className="breadcrumb" title={active ? `${project.name} / ${kindLabel(active.kind)} / ${active.title}` : project.name}>
-            <span>{project.name}</span><i>/</i>{active ? <><span>{kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
-          </p>
-          <div>
-            <small
-              className={`save-state ${statusTone(status)}`}
-            >
-              {status}
-            </small>
+          <div className="topbar-navigation">
+            <div className="navigation-history" aria-label="文档导航">
+              <button
+                title="后退"
+                aria-label="后退"
+                disabled={navigationHistory.index <= 0}
+                onClick={() => navigateHistory(-1)}
+              >
+                <ChevronLeft size={16} strokeWidth={1.9} />
+              </button>
+              <button
+                title="前进"
+                aria-label="前进"
+                disabled={navigationHistory.index >= navigationHistory.entries.length - 1}
+                onClick={() => navigateHistory(1)}
+              >
+                <ChevronRight size={16} strokeWidth={1.9} />
+              </button>
+            </div>
+            <p className="breadcrumb" title={active ? `${project.name} / ${kindLabel(active.kind)} / ${active.title}` : project.name}>
+              <span>{project.name}</span><i>/</i>{active ? <><span>{kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
+            </p>
+          </div>
+          <div className="topbar-actions">
+            <small className={`save-state ${statusTone(status)}`}>{status}</small>
             <div className="preferences">
               <button
                 className={
@@ -1278,7 +1447,7 @@ export default function App() {
             <span>
               <button
                 className={!preview ? "selected" : ""}
-                onClick={() => setPreview(false)}
+                onClick={() => setDocumentMode(false)}
               >
                 ✎ 编辑
               </button>
@@ -1292,7 +1461,7 @@ export default function App() {
           </div>
         </header>
         {active ? (
-          <div className="page-wrap">
+          <div className="page-wrap" ref={pageWrapRef} onScroll={onPageScroll}>
             <article>
               <div className="tag">{kindLabel(active.kind)}</div>
               <div className="document-heading">
@@ -1398,7 +1567,7 @@ export default function App() {
                 onOutlineFocused={() => setOutlineFocusRequest(null)}
                 onOutlineActive={setActiveOutlineIndex}
                 onRemoveFlagSetupAndPayoffs={removeFlagSetupAndPayoffsEverywhere}
-                onNavigate={(documentId) => { setActiveId(documentId); setPreview(false); }}
+                onNavigate={(documentId) => navigateToDocument(documentId, { preview: false })}
                 onChange={(content) => updateActive({ content })}
               />
             </article>
@@ -1429,20 +1598,20 @@ export default function App() {
               </section>}
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
-                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); setActiveId(document.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
               </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
-                {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => { setActiveId(backlink.id); setPreview(false); }}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
+                {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
               </section> : null}
               {!preview && active.kind === "flag" ? <section className="flag-status-section">
                 <h2>⚑　Flag 状态</h2>
                 <div className={`flag-status-card ${activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "is-recovered" : "is-pending"}`}><b>{activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "已回收" : "未回收"}</b><p>{activeFlagUsage!.setupCount === 0 ? "尚未插入铺垫；至少需要一个铺垫与一个回收。" : activeFlagUsage!.payoffCount === 0 ? `已有 ${activeFlagUsage!.setupCount} 个铺垫；还需要至少一个回收。` : `已有 ${activeFlagUsage!.setupCount} 个铺垫、${activeFlagUsage!.payoffCount} 个回收。`}</p></div>
                 {activeFlagUsage!.sources.length > 0 && <div className="flag-source-list">{activeFlagUsage!.sources.flatMap(({ document, occurrences }) => occurrences.map((occurrence, index) => <button key={`${document.id}-${occurrence.tokenId ?? index}`} className="backlink-item flag-source-item" onClick={() => navigateToFlag(document.id, occurrence.tokenId)} onMouseEnter={(event) => showInspectorPreview(event, document, occurrence.context)} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span><b>{document.title}</b><small><em className={`flag-phase is-${occurrence.phase}`}>{occurrence.phase === "setup" ? "铺垫" : "回收"}</em>{occurrence.context}</small></span></button>))}</div>}
               </section> : !preview && active.kind === "body" ? <section className="flag-insert-section">
-                <h2>⚑　Flag</h2>
+                <h2>⚑　Flag <small>{activeBodyFlags.length}</small></h2>
                 <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
                 {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); setActiveId(target.id); setPreview(false); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); navigateToDocument(target.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>
@@ -1513,7 +1682,7 @@ export default function App() {
         >
           <button
             onClick={() => {
-              setActiveId(contextMenu.documentId);
+              navigateToDocument(contextMenu.documentId);
               setContextMenu(null);
             }}
           >
@@ -1524,7 +1693,7 @@ export default function App() {
           </button>
           <button
             onClick={() => {
-              setActiveId(contextMenu.documentId);
+              navigateToDocument(contextMenu.documentId);
               setContextMenu(null);
               setDeleteDialogOpen(true);
             }}

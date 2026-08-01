@@ -60,12 +60,56 @@ fn image_extension(path: &Path) -> Result<String, String> {
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
     if ["png", "jpg", "jpeg", "gif", "webp", "avif"].contains(&extension.as_str()) { Ok(extension) } else { Err("Unsupported image type".into()) }
 }
+fn find_existing_image_asset(project_id: &str, bytes: &[u8]) -> Result<Option<ImageAsset>, String> {
+    let assets = assets_path(project_id)?;
+    for entry in fs::read_dir(&assets).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if !path.is_file() || fs::metadata(&path).map_err(|error| error.to_string())?.len() != bytes.len() as u64 { continue; }
+        if fs::read(&path).map_err(|error| error.to_string())? != bytes { continue; }
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()).filter(|value| !value.is_empty()) else { continue; };
+        return Ok(Some(ImageAsset { id: id.to_string(), path: path.to_string_lossy().to_string() }));
+    }
+    Ok(None)
+}
 fn save_image_bytes(project_id: &str, bytes: &[u8], extension: &str) -> Result<ImageAsset, String> {
     if bytes.len() as u64 > MAX_IMAGE_SIZE { return Err("Image files may not exceed 20 MB".into()); }
+    if let Some(existing) = find_existing_image_asset(project_id, bytes)? { return Ok(existing); }
     let id = Uuid::new_v4().to_string();
     let path = assets_path(project_id)?.join(format!("{}.{}", id, extension));
     fs::write(&path, bytes).map_err(|error| error.to_string())?;
     Ok(ImageAsset { id, path: path.to_string_lossy().to_string() })
+}
+fn collect_image_asset_ids(value: &serde_json::Value, asset_ids: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(serde_json::Value::String(asset_id)) = object.get("assetId") { asset_ids.insert(asset_id.clone()); }
+            for value in object.values() { collect_image_asset_ids(value, asset_ids); }
+        }
+        serde_json::Value::Array(values) => for value in values { collect_image_asset_ids(value, asset_ids); },
+        _ => {}
+    }
+}
+fn image_asset_ids_from_content(content: &str) -> HashSet<String> {
+    let mut asset_ids = HashSet::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) { collect_image_asset_ids(&value, &mut asset_ids); }
+    asset_ids
+}
+fn cleanup_unused_image_assets(project_id: &str, connection: &Connection) -> Result<(), String> {
+    let mut statement = connection.prepare("SELECT content FROM documents").map_err(|error| error.to_string())?;
+    let contents = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    let mut referenced_asset_ids = HashSet::new();
+    for content in contents {
+        referenced_asset_ids.extend(image_asset_ids_from_content(&content));
+    }
+    let assets = assets_path(project_id)?;
+    for entry in fs::read_dir(assets).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if !path.is_file() { continue; }
+        let Some(asset_id) = path.file_stem().and_then(|value| value.to_str()) else { continue; };
+        if !referenced_asset_ids.contains(asset_id) { fs::remove_file(path).map_err(|error| error.to_string())?; }
+    }
+    Ok(())
 }
 fn migrate(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
@@ -338,6 +382,7 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
     transaction.execute("DELETE FROM documents WHERE directory_id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM directories WHERE id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
+    cleanup_unused_image_assets(&project_id, &connection)?;
     Ok(())
 }
 
@@ -361,7 +406,10 @@ pub fn save_document(project_id: String, document: Document) -> Result<String, S
     let title = normalized_document_title(&document.title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
     if duplicate { return Err("A document with this title already exists in this type".into()); }
+    let previous_content: String = connection.query_row("SELECT content FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
+    let image_references_changed = image_asset_ids_from_content(&previous_content) != image_asset_ids_from_content(&document.content);
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![title, document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
+    if image_references_changed { cleanup_unused_image_assets(&project_id, &connection)?; }
     connection.query_row("SELECT updated_at FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|error| error.to_string())
 }
 
@@ -373,6 +421,7 @@ pub fn delete_document(project_id: String, document_id: String) -> Result<(), St
     let deleted = transaction.execute("DELETE FROM documents WHERE id = ?1", [&document_id]).map_err(|error| error.to_string())?;
     if deleted != 1 { return Err("Document not found".into()); }
     transaction.commit().map_err(|error| error.to_string())?;
+    cleanup_unused_image_assets(&project_id, &connection)?;
     Ok(())
 }
 

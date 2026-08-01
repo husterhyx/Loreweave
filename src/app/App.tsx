@@ -151,6 +151,7 @@ const iconColors = [
 ];
 type EditorFont = (typeof fonts)[number]["value"];
 type EditorSpacing = "compact" | "standard" | "relaxed";
+type EditorTextScale = "small" | "standard" | "large";
 const kindLabel = (kind: DocumentKind) =>
   kinds.find((item) => item.value === kind)?.label ?? kind;
 function DocumentIcon({
@@ -175,7 +176,15 @@ function DocumentIcon({
   const Icon =
     iconChoices.find((choice) => choice.value === icon)?.Icon ??
     iconChoices.find((choice) => choice.value === fallback)!.Icon;
-  return <Icon size={size} strokeWidth={1.7} color={color} />;
+  const isDefaultColor = !color || color.toLowerCase() === "#d7d4dc";
+  return (
+    <Icon
+      className={`document-icon${isDefaultColor ? " is-default" : ""}`}
+      size={size}
+      strokeWidth={1.7}
+      style={{ color: isDefaultColor ? "var(--document-icon-default-color)" : color }}
+    />
+  );
 }
 // Kept as a named setting so the future preferences panel can expose it
 // without changing how previews and automatic references are generated.
@@ -418,6 +427,10 @@ export default function App() {
       (localStorage.getItem("loreweave.editor-spacing") as EditorSpacing) ||
       "standard",
   );
+  const [editorTextScale, setEditorTextScale] = useState<EditorTextScale>(() => {
+    const saved = localStorage.getItem("loreweave.editor-text-scale");
+    return saved === "small" || saved === "large" || saved === "standard" ? saved : "standard";
+  });
   const [collapsedDirectories, setCollapsedDirectories] = useState<Set<string>>(() => new Set());
   const [directories, setDirectories] = useState<ProjectDirectory[]>([]);
   const [deleteDirectoryId, setDeleteDirectoryId] = useState<string | null>(null);
@@ -610,7 +623,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
+    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setPreferencesOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
@@ -1556,6 +1569,10 @@ export default function App() {
     setEditorSpacing(spacing);
     localStorage.setItem("loreweave.editor-spacing", spacing);
   }
+  function updateTextScale(scale: EditorTextScale) {
+    setEditorTextScale(scale);
+    localStorage.setItem("loreweave.editor-text-scale", scale);
+  }
   function updateReferencePreviewLimit(limit: number) {
     setReferencePreviewCharacterLimit(limit);
     localStorage.setItem("loreweave.reference-preview-limit", String(limit));
@@ -1844,12 +1861,12 @@ export default function App() {
                     : "preferences-button"
                 }
                 title="全局版式偏好"
-                onClick={() => setPreferencesOpen((open) => !open)}
+                onClick={(event) => { event.stopPropagation(); setPreferencesOpen((open) => !open); }}
               >
                 Aa
               </button>
               {preferencesOpen && (
-                <div className="preferences-popover">
+                <div className="preferences-popover" onClick={(event) => event.stopPropagation()}>
                   <b>全局版式</b>
                   <label>字体</label>
                   <div className="font-options">
@@ -1860,6 +1877,18 @@ export default function App() {
                         onClick={() => updateFont(font.value)}
                       >
                         {font.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label>正文字号</label>
+                  <div className="text-scale-options">
+                    {(["small", "standard", "large"] as EditorTextScale[]).map((scale, index) => (
+                      <button
+                        key={scale}
+                        className={editorTextScale === scale ? "active" : ""}
+                        onClick={() => updateTextScale(scale)}
+                      >
+                        {["小", "中", "大"][index]}
                       </button>
                     ))}
                   </div>
@@ -1997,6 +2026,7 @@ export default function App() {
                 content={active.content}
                 preview={preview}
                 spacing={editorSpacing}
+                textScale={editorTextScale}
                 font={editorFont}
                 referenceTargets={referenceTargets}
                 linkTargets={manualLinkTargets}

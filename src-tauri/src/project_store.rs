@@ -10,7 +10,11 @@ pub struct Project { pub id: String, pub name: String }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct Document { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub sort_order: i64, pub updated_at: String }
+pub struct Document { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub directory_id: Option<String>, pub sort_order: i64, pub updated_at: String }
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Directory { pub id: String, pub title: String, pub kind: String, pub sort_order: i64, pub document_count: i64 }
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +81,11 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     if !has_references {
         connection.execute_batch(include_str!("../migrations/005_document_references.sql")).map_err(|error| error.to_string())?;
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('005-document-references')", []).map_err(|error| error.to_string())?;
+    }
+    let has_directories: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = '006-directories')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !has_directories {
+        connection.execute_batch(include_str!("../migrations/006_directories.sql")).map_err(|error| error.to_string())?;
+        connection.execute("INSERT INTO schema_migrations (version) VALUES ('006-directories')", []).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -253,10 +262,57 @@ pub fn import_project(source_path: String) -> Result<Project, String> {
 #[tauri::command]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let connection = open_database(&project_id)?;
-    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, sort_order, updated_at FROM documents ORDER BY kind, sort_order, created_at").map_err(|error| error.to_string())?;
-    let documents = statement.query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, sort_order: row.get(6)?, updated_at: row.get(7)? }))
+    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, created_at").map_err(|error| error.to_string())?;
+    let documents = statement.query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?, sort_order: row.get(7)?, updated_at: row.get(8)? }))
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     Ok(documents)
+}
+
+#[tauri::command]
+pub fn list_directories(project_id: String) -> Result<Vec<Directory>, String> {
+    let connection = open_database(&project_id)?;
+    let mut statement = connection.prepare("SELECT f.id, f.title, f.kind, f.sort_order, COUNT(d.id) FROM directories f LEFT JOIN documents d ON d.directory_id = f.id GROUP BY f.id ORDER BY f.kind, f.sort_order, f.created_at").map_err(|error| error.to_string())?;
+    let directories = statement.query_map([], |row| Ok(Directory { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, sort_order: row.get(3)?, document_count: row.get(4)? }))
+        .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    Ok(directories)
+}
+
+#[tauri::command]
+pub fn create_directory(project_id: String, title: String, kind: String) -> Result<Directory, String> {
+    if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid directory kind".into()); }
+    let connection = open_database(&project_id)?;
+    let title = normalized_document_title(&title)?;
+    let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE kind = ?1 AND title = ?2)", params![&kind, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if duplicate { return Err("A directory with this title already exists in this type".into()); }
+    let id = Uuid::new_v4().to_string();
+    let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM directories WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+    connection.execute("INSERT INTO directories (id, title, kind, sort_order) VALUES (?1, ?2, ?3, ?4)", params![&id, &title, &kind, order]).map_err(|error| error.to_string())?;
+    Ok(Directory { id, title, kind, sort_order: order, document_count: 0 })
+}
+
+#[tauri::command]
+pub fn rename_directory(project_id: String, directory_id: String, title: String) -> Result<Directory, String> {
+    let connection = open_database(&project_id)?;
+    let title = normalized_document_title(&title)?;
+    let kind: String = connection.query_row("SELECT kind FROM directories WHERE id = ?1", [&directory_id], |row| row.get(0)).map_err(|_| "Directory not found".to_string())?;
+    let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id != ?1 AND kind = ?2 AND title = ?3)", params![&directory_id, &kind, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if duplicate { return Err("A directory with this title already exists in this type".into()); }
+    connection.execute("UPDATE directories SET title = ?1 WHERE id = ?2", params![&title, &directory_id]).map_err(|error| error.to_string())?;
+    let (sort_order, document_count): (i64, i64) = connection.query_row("SELECT f.sort_order, COUNT(d.id) FROM directories f LEFT JOIN documents d ON d.directory_id = f.id WHERE f.id = ?1 GROUP BY f.id", [&directory_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| error.to_string())?;
+    Ok(Directory { id: directory_id, title, kind, sort_order, document_count })
+}
+
+#[tauri::command]
+pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), String> {
+    let mut connection = open_database(&project_id)?;
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1)", [&directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if !exists { return Err("Directory not found".into()); }
+    transaction.execute("DELETE FROM document_references WHERE source_document_id IN (SELECT id FROM documents WHERE directory_id = ?1) OR target_document_id IN (SELECT id FROM documents WHERE directory_id = ?1)", [&directory_id]).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM documents WHERE directory_id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM directories WHERE id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -270,7 +326,7 @@ pub fn create_document(project_id: String, title: String, kind: String) -> Resul
     let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
     let icon = default_icon(&kind).to_string();
     connection.execute("INSERT INTO documents (id, title, kind, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", params![&id, &title, &kind, &icon, order]).map_err(|error| error.to_string())?;
-    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), sort_order: order, updated_at: "刚刚".into() })
+    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id: None, sort_order: order, updated_at: "刚刚".into() })
 }
 
 #[tauri::command]
@@ -320,16 +376,50 @@ pub fn list_backlinks(project_id: String, target_document_id: String) -> Result<
 }
 
 #[tauri::command]
-pub fn reorder_documents(project_id: String, kind: String, document_ids: Vec<String>) -> Result<(), String> {
+pub fn reorder_documents(project_id: String, kind: String, directory_id: Option<String>, document_ids: Vec<String>) -> Result<(), String> {
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let mut connection = open_database(&project_id)?;
-    let count: i64 = connection.query_row("SELECT COUNT(*) FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if let Some(ref id) = directory_id {
+        let matches_kind: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1 AND kind = ?2)", params![id, &kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !matches_kind { return Err("Invalid directory".into()); }
+    }
     let unique_count = document_ids.iter().collect::<HashSet<_>>().len();
-    if count < 0 || count as usize != document_ids.len() || unique_count != document_ids.len() { return Err("Invalid document order".into()); }
+    if unique_count != document_ids.len() { return Err("Invalid document order".into()); }
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     for (index, id) in document_ids.iter().enumerate() {
-        let updated = transaction.execute("UPDATE documents SET sort_order = ?1 WHERE id = ?2 AND kind = ?3", params![index as i64, id, kind]).map_err(|error| error.to_string())?;
+        let updated = transaction.execute("UPDATE documents SET directory_id = ?1, sort_order = ?2 WHERE id = ?3 AND kind = ?4", params![directory_id, index as i64, id, kind]).map_err(|error| error.to_string())?;
         if updated != 1 { return Err("Invalid document order".into()); }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn move_document(project_id: String, document_id: String, directory_id: Option<String>) -> Result<(), String> {
+    let mut connection = open_database(&project_id)?;
+    let kind: String = connection.query_row("SELECT kind FROM documents WHERE id = ?1", [&document_id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
+    if let Some(ref id) = directory_id {
+        let matches_kind: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1 AND kind = ?2)", params![id, &kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !matches_kind { return Err("Invalid directory".into()); }
+    }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    let order: i64 = transaction.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1 AND directory_id IS ?2 AND id != ?3", params![&kind, &directory_id, &document_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+    transaction.execute("UPDATE documents SET directory_id = ?1, sort_order = ?2 WHERE id = ?3", params![directory_id, order, &document_id]).map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_directories(project_id: String, kind: String, directory_ids: Vec<String>) -> Result<(), String> {
+    if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid directory kind".into()); }
+    let mut connection = open_database(&project_id)?;
+    let count: i64 = connection.query_row("SELECT COUNT(*) FROM directories WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+    let unique_count = directory_ids.iter().collect::<HashSet<_>>().len();
+    if count as usize != directory_ids.len() || unique_count != directory_ids.len() { return Err("Invalid directory order".into()); }
+    let transaction = connection.transaction().map_err(|error| error.to_string())?;
+    for (index, id) in directory_ids.iter().enumerate() {
+        let updated = transaction.execute("UPDATE directories SET sort_order = ?1 WHERE id = ?2 AND kind = ?3", params![index as i64, id, &kind]).map_err(|error| error.to_string())?;
+        if updated != 1 { return Err("Invalid directory order".into()); }
     }
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(())

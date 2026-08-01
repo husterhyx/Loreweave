@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { ChevronLeft, ChevronRight, GripVertical, Search, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Folder, FolderOpen, GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
   BookOpen,
@@ -66,6 +66,7 @@ import {
   projectApi,
   type Backlink,
   type DocumentKind,
+  type ProjectDirectory,
   type Project,
   type ProjectDocument,
 } from "../lib/project-api";
@@ -377,13 +378,20 @@ export default function App() {
   const searchFocusSequenceRef = useRef(0);
   const [outlineFocusRequest, setOutlineFocusRequest] = useState<{ id: number; index: number } | null>(null);
   const outlineFocusSequenceRef = useRef(0);
+  const sidebarNavRef = useRef<HTMLElement | null>(null);
+  const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
+  const [directoryName, setDirectoryName] = useState("");
+  const [directoryTitleError, setDirectoryTitleError] = useState("");
+  const [renameDirectoryId, setRenameDirectoryId] = useState<string | null>(null);
+  const [renameDirectoryTitle, setRenameDirectoryTitle] = useState("");
+  const [renameDirectoryError, setRenameDirectoryError] = useState("");
   const [documentTitleError, setDocumentTitleError] = useState("");
   const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
-  const [dialog, setDialog] = useState<"project" | "document" | null>(null);
+  const [dialog, setDialog] = useState<"project" | "document" | "directory" | null>(null);
   const [renameProjectOpen, setRenameProjectOpen] = useState(false);
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -407,6 +415,9 @@ export default function App() {
       (localStorage.getItem("loreweave.editor-spacing") as EditorSpacing) ||
       "standard",
   );
+  const [collapsedDirectories, setCollapsedDirectories] = useState<Set<string>>(() => new Set());
+  const [directories, setDirectories] = useState<ProjectDirectory[]>([]);
+  const [deleteDirectoryId, setDeleteDirectoryId] = useState<string | null>(null);
   const [referencePreviewCharacterLimit, setReferencePreviewCharacterLimit] = useState(() => {
     const saved = Number(localStorage.getItem("loreweave.reference-preview-limit"));
     return previewLimitOptions.includes(saved) ? saved : DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT;
@@ -442,7 +453,13 @@ export default function App() {
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
-  const dragOverRef = useRef<string | null>(null);
+  const [dragOverDirectoryId, setDragOverDirectoryId] = useState<string | null>(null);
+  const [dragOverRootKind, setDragOverRootKind] = useState<DocumentKind | null>(null);
+  const [draggedDirectoryId, setDraggedDirectoryId] = useState<string | null>(null);
+  const [dragOverDirectorySortId, setDragOverDirectorySortId] = useState<string | null>(null);
+  const directoryDragOverRef = useRef<string | null>(null);
+  const directoryDragRef = useRef<{ directoryId: string; kind: DocumentKind; startX: number; startY: number; dragging: boolean } | null>(null);
+  const dragOverRef = useRef<{ documentId?: string; directoryId?: string | null } | null>(null);
   const dragRef = useRef<{
     documentId: string;
     kind: DocumentKind;
@@ -456,6 +473,8 @@ export default function App() {
     x: number;
     y: number;
   } | null>(null);
+  const [kindContextMenu, setKindContextMenu] = useState<{ kind: DocumentKind; x: number; y: number } | null>(null);
+  const [directoryContextMenu, setDirectoryContextMenu] = useState<{ directoryId: string; x: number; y: number } | null>(null);
   const [renameDocumentId, setRenameDocumentId] = useState<string | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const [renameDocumentError, setRenameDocumentError] = useState("");
@@ -565,7 +584,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
+    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
@@ -591,6 +610,42 @@ export default function App() {
     setActiveOutlineIndex(null);
   }, [activeId, preview]);
   useEffect(() => {
+    const targetDocument = documents.find((document) => document.id === activeId);
+    if (!targetDocument) return;
+    setCollapsedKinds((current) => {
+      if (!current.has(targetDocument.kind)) return current;
+      const next = new Set(current);
+      next.delete(targetDocument.kind);
+      return next;
+    });
+    if (targetDocument.directoryId) {
+      setCollapsedDirectories((current) => {
+        if (!current.has(targetDocument.directoryId!)) return current;
+        const next = new Set(current);
+        next.delete(targetDocument.directoryId!);
+        return next;
+      });
+    }
+  }, [activeId, documents]);
+  useEffect(() => {
+    if (!activeId || !sidebarNavigationRequestRef.current) return;
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => {
+        const navigation = sidebarNavRef.current;
+        const target = navigation?.querySelector<HTMLElement>(`[data-document-id="${activeId}"]`);
+        if (!navigation || !target) return;
+        const navigationBounds = navigation.getBoundingClientRect();
+        const targetBounds = target.getBoundingClientRect();
+        navigation.scrollTo({
+          top: Math.max(0, navigation.scrollTop + targetBounds.top - navigationBounds.top - 12),
+          behavior: "smooth",
+        });
+        sidebarNavigationRequestRef.current = false;
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeId, documents, collapsedDirectories, collapsedKinds]);
+  useEffect(() => {
     const target = pendingScrollRestoreRef.current;
     if (target === null) return;
     let frame = window.requestAnimationFrame(() => {
@@ -614,13 +669,16 @@ export default function App() {
     const finishDocumentDrag = () => {
       const drag = dragRef.current;
       if (!drag) return;
-      const targetId = dragOverRef.current;
+      const target = dragOverRef.current;
       dragRef.current = null;
       dragOverRef.current = null;
       setDraggedId(null);
       setDragOverId(null);
-      if (drag.dragging && targetId)
-        void reorderDocuments(drag.kind, drag.documentId, targetId);
+      setDragOverDirectoryId(null);
+      setDragOverRootKind(null);
+      if (!drag.dragging || !target) return;
+      if (target.documentId) void reorderDocuments(drag.kind, drag.documentId, target.documentId);
+      else if (target.directoryId !== undefined) void moveDocumentToDirectory(drag.documentId, target.directoryId);
     };
     const moveDocumentDrag = (event: PointerEvent) => {
       const drag = dragRef.current;
@@ -635,12 +693,31 @@ export default function App() {
         setDraggedId(drag.documentId);
         document.body.classList.add("is-document-dragging");
       }
-      const target = document
+      const documentTarget = document
         .elementFromPoint(event.clientX, event.clientY)
         ?.closest<HTMLElement>("[data-document-id]");
-      const targetId = target?.dataset.documentKind === drag.kind && target.dataset.documentId !== drag.documentId ? (target.dataset.documentId ?? null) : null;
-      dragOverRef.current = targetId;
-      setDragOverId(targetId);
+      const targetId = documentTarget?.dataset.documentKind === drag.kind && documentTarget.dataset.documentId !== drag.documentId ? (documentTarget.dataset.documentId ?? null) : null;
+      if (targetId) {
+        dragOverRef.current = { documentId: targetId };
+        setDragOverId(targetId);
+        setDragOverDirectoryId(null);
+        setDragOverRootKind(null);
+        return;
+      }
+      const directoryTarget = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-directory-dropzone]");
+      const kind = directoryTarget?.dataset.directoryKind as DocumentKind | undefined;
+      if (directoryTarget && kind === drag.kind) {
+        const directoryId = directoryTarget.dataset.directoryId || null;
+        dragOverRef.current = { directoryId };
+        setDragOverId(null);
+        setDragOverDirectoryId(directoryId);
+        setDragOverRootKind(directoryId === null ? kind : null);
+        return;
+      }
+      dragOverRef.current = null;
+      setDragOverId(null);
+      setDragOverDirectoryId(null);
+      setDragOverRootKind(null);
     };
     const cancelDocumentDrag = () => {
       if (!dragRef.current) return;
@@ -648,6 +725,8 @@ export default function App() {
       dragOverRef.current = null;
       setDraggedId(null);
       setDragOverId(null);
+      setDragOverDirectoryId(null);
+      setDragOverRootKind(null);
       document.body.classList.remove("is-document-dragging");
     };
     const endDocumentDrag = () => {
@@ -664,6 +743,48 @@ export default function App() {
       document.body.classList.remove("is-document-dragging");
     };
   }, [documents, project, preview, query]);
+  useEffect(() => {
+    const finishDirectoryDrag = () => {
+      const drag = directoryDragRef.current;
+      const targetId = directoryDragOverRef.current;
+      directoryDragRef.current = null;
+      directoryDragOverRef.current = null;
+      document.body.classList.remove("is-directory-dragging");
+      setDraggedDirectoryId(null);
+      setDragOverDirectorySortId(null);
+      if (drag?.dragging && targetId) void reorderDirectories(drag.kind, drag.directoryId, targetId);
+    };
+    const moveDirectoryDrag = (event: PointerEvent) => {
+      const drag = directoryDragRef.current;
+      if (!drag) return;
+      if (!drag.dragging) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
+        drag.dragging = true;
+        setDraggedDirectoryId(drag.directoryId);
+        document.body.classList.add("is-directory-dragging");
+      }
+      const target = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-directory-sort-id]");
+      const targetId = target?.dataset.directoryKind === drag.kind && target.dataset.directorySortId !== drag.directoryId ? (target.dataset.directorySortId ?? null) : null;
+      directoryDragOverRef.current = targetId;
+      setDragOverDirectorySortId(targetId);
+    };
+    const cancelDirectoryDrag = () => {
+      directoryDragRef.current = null;
+      directoryDragOverRef.current = null;
+      document.body.classList.remove("is-directory-dragging");
+      setDraggedDirectoryId(null);
+      setDragOverDirectorySortId(null);
+    };
+    window.addEventListener("pointermove", moveDirectoryDrag);
+    window.addEventListener("pointerup", finishDirectoryDrag);
+    window.addEventListener("blur", cancelDirectoryDrag);
+    return () => {
+      window.removeEventListener("pointermove", moveDirectoryDrag);
+      window.removeEventListener("pointerup", finishDirectoryDrag);
+      window.removeEventListener("blur", cancelDirectoryDrag);
+      document.body.classList.remove("is-directory-dragging");
+    };
+  }, [directories, project, preview, query]);
   function currentScrollTop() {
     return Math.max(0, pageWrapRef.current?.scrollTop ?? 0);
   }
@@ -697,7 +818,7 @@ export default function App() {
     }
     setNavigationHistory({ entries: [{ documentId, scrollTop, preview: mode }], index: 0 });
   }
-  function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean } = {}) {
+  function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean } = {}) {
     if (!project || !documents.some((document) => document.id === documentId)) return;
     const nextPreview = options.preview ?? preview;
     const currentScroll = persistCurrentWorkspace();
@@ -714,6 +835,7 @@ export default function App() {
         return { entries, index: entries.length - 1 };
       });
     }
+    sidebarNavigationRequestRef.current = documentId !== activeId && (options.scrollSidebar ?? true);
     setActiveId(documentId);
     setPreview(nextPreview);
     pendingScrollRestoreRef.current = targetScroll;
@@ -744,6 +866,7 @@ export default function App() {
         entries[history.index] = { documentId: activeId, scrollTop: currentScroll, preview };
       return { entries, index: targetIndex };
     });
+    sidebarNavigationRequestRef.current = true;
     setActiveId(target.documentId);
     setPreview(target.preview);
     pendingScrollRestoreRef.current = target.scrollTop;
@@ -766,8 +889,12 @@ export default function App() {
     await flushPendingSave();
     setProject(next);
     setStatus("正在读取文档…");
-    const items = await projectApi.listDocuments(next.id);
+    const [items, directoryItems] = await Promise.all([
+      projectApi.listDocuments(next.id),
+      projectApi.listDirectories(next.id),
+    ]);
     setDocuments(items);
+    setDirectories(directoryItems);
     const restoredDocument = items.find((item) => item.id === workspace?.documentId) ?? items[0] ?? null;
     const restoredPreview = Boolean(workspace?.preview) && restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag";
     const restoredScroll = restoredDocument
@@ -810,6 +937,7 @@ export default function App() {
     setDeleteProjectOpen(false);
     setProjectMenuOpen(false);
     setDocuments([]);
+    setDirectories([]);
     setActiveId(null);
     setProject(null);
     setPreview(false);
@@ -863,6 +991,7 @@ export default function App() {
     setProjectPickerOpen(false);
     setProject(null);
     setDocuments([]);
+    setDirectories([]);
     setActiveId(null);
     setPreview(false);
     resetNavigation(null);
@@ -972,6 +1101,118 @@ export default function App() {
       setImageError(`导入图片失败 ${String(error)}`);
     }
   }
+  async function createDirectory() {
+    if (!project) return;
+    const title = directoryName.trim();
+    if (!title) return;
+    if (title.length > MAX_DOCUMENT_TITLE_LENGTH) {
+      setDirectoryTitleError(`目录标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`);
+      return;
+    }
+    if (directories.some((directory) => directory.kind === documentKind && directory.title === title)) {
+      setDirectoryTitleError("同一文档类型下不能使用重复目录标题");
+      return;
+    }
+    try {
+      const created = await projectApi.createDirectory(project.id, title, documentKind);
+      setDirectories((items) => [...items, created]);
+      setDirectoryName("");
+      setDirectoryTitleError("");
+      setDialog(null);
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setDirectoryTitleError(String(error));
+    }
+  }
+  async function deleteDirectory() {
+    if (!project || !deleteDirectoryId) return;
+    const directory = directories.find((item) => item.id === deleteDirectoryId);
+    if (!directory) return;
+    const removedIds = new Set(documents.filter((document) => document.directoryId === directory.id).map((document) => document.id));
+    try {
+      const cleanedDocuments = documents.map((document) => {
+        if (removedIds.has(document.id)) return document;
+        let content = document.content;
+        for (const deletedId of removedIds) {
+          const deleted = documents.find((item) => item.id === deletedId);
+          if (deleted?.kind === "flag") content = removeFlagReferences(content, deletedId);
+          content = removeDocumentReferences(content, deletedId);
+          content = removeManualDocumentLinks(content, deletedId);
+        }
+        return content === document.content ? document : { ...document, content };
+      });
+      const cleanedChanges = cleanedDocuments.filter((document, index) => document !== documents[index]);
+      if (cleanedChanges.length) {
+        setDocuments(cleanedDocuments);
+        await Promise.all(cleanedChanges.map(async (document) => {
+          await projectApi.saveDocument(project.id, document);
+          await projectApi.syncDocumentReferences(project.id, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+        }));
+        setReferenceRevision((revision) => revision + 1);
+      }
+      await projectApi.deleteDirectory(project.id, directory.id);
+      const remaining = cleanedDocuments.filter((document) => !removedIds.has(document.id));
+      setDocuments(remaining);
+      setDirectories((items) => items.filter((item) => item.id !== directory.id));
+      if (activeId && removedIds.has(activeId)) {
+        const nextActiveId = remaining.find((document) => document.kind === directory.kind)?.id ?? remaining[0]?.id ?? null;
+        setActiveId(nextActiveId);
+        pendingScrollRestoreRef.current = nextActiveId ? storedScrollTop(project.id, nextActiveId) : 0;
+        resetNavigation(nextActiveId, false, pendingScrollRestoreRef.current);
+      }
+      setDeleteDirectoryId(null);
+      setStatus("目录及其中的文档已删除");
+    } catch (error) {
+      setStatus(`删除目录失败：${String(error)}`);
+    }
+  }
+  function beginRenameDirectory(directoryId: string) {
+    const directory = directories.find((item) => item.id === directoryId);
+    if (!directory) return;
+    setRenameDirectoryId(directory.id);
+    setRenameDirectoryTitle(directory.title);
+    setRenameDirectoryError("");
+    setDirectoryContextMenu(null);
+  }
+  async function renameDirectory() {
+    if (!project || !renameDirectoryId) return;
+    const title = renameDirectoryTitle.trim();
+    if (!title) return;
+    if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setRenameDirectoryError(`目录标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`); return; }
+    const directory = directories.find((item) => item.id === renameDirectoryId);
+    if (!directory) return;
+    if (directories.some((item) => item.id !== directory.id && item.kind === directory.kind && item.title === title)) { setRenameDirectoryError("同一文档类型下不能使用重复目录标题"); return; }
+    try {
+      const renamed = await projectApi.renameDirectory(project.id, directory.id, title);
+      setDirectories((items) => items.map((item) => item.id === renamed.id ? renamed : item));
+      setRenameDirectoryId(null);
+      setRenameDirectoryTitle("");
+      setRenameDirectoryError("");
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setRenameDirectoryError(String(error));
+    }
+  }
+  async function reorderDirectories(kind: DocumentKind, sourceId: string, targetId: string) {
+    if (!project || sourceId === targetId || preview || query) return;
+    const group = directories.filter((directory) => directory.kind === kind).sort((left, right) => left.sortOrder - right.sortOrder);
+    const sourceIndex = group.findIndex((directory) => directory.id === sourceId);
+    const targetIndex = group.findIndex((directory) => directory.id === targetId);
+    if (sourceIndex < 0 || targetIndex < 0) return;
+    const reordered = [...group];
+    const [moved] = reordered.splice(sourceIndex, 1);
+    reordered.splice(targetIndex, 0, moved);
+    const order = Object.fromEntries(reordered.map((directory, index) => [directory.id, index]));
+    setDirectories((items) => items.map((directory) => directory.kind === kind ? { ...directory, sortOrder: order[directory.id] ?? directory.sortOrder } : directory));
+    setStatus("正在保存目录排序…");
+    try {
+      await projectApi.reorderDirectories(project.id, kind, reordered.map((directory) => directory.id));
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setStatus(`目录排序失败：${String(error)}`);
+      setDirectories(await projectApi.listDirectories(project.id));
+    }
+  }
   async function insertOnlineImage() {
     if (!project) return;
     let parsed: URL;
@@ -1068,6 +1309,7 @@ export default function App() {
         setReferenceRevision((revision) => revision + 1);
       }
       await projectApi.deleteDocument(project.id, deletedId);
+      setDirectories(await projectApi.listDirectories(project.id));
       const remaining = cleanedDocuments.filter(
         (document) => document.id !== deletedId,
       );
@@ -1119,6 +1361,18 @@ export default function App() {
       dragging: false,
     };
   }
+  function startDirectoryDrag(event: React.PointerEvent, directory: ProjectDirectory) {
+    if (preview || query || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    directoryDragRef.current = {
+      directoryId: directory.id,
+      kind: directory.kind,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragging: false,
+    };
+  }
   async function reorderDocuments(
     kind: DocumentKind,
     sourceId: string | null,
@@ -1126,8 +1380,11 @@ export default function App() {
   ) {
     if (!project || !sourceId || sourceId === targetId || preview || query)
       return;
+    const target = documents.find((document) => document.id === targetId);
+    if (!target) return;
+    const destinationDirectoryId = target.directoryId;
     const group = documents
-      .filter((document) => document.kind === kind)
+      .filter((document) => document.kind === kind && (document.directoryId === destinationDirectoryId || document.id === sourceId))
       .sort((left, right) => left.sortOrder - right.sortOrder);
     const sourceIndex = group.findIndex((document) => document.id === sourceId);
     const targetIndex = group.findIndex((document) => document.id === targetId);
@@ -1140,8 +1397,8 @@ export default function App() {
     );
     setDocuments((items) =>
       items.map((document) =>
-        document.kind === kind
-          ? { ...document, sortOrder: order[document.id] ?? document.sortOrder }
+        document.kind === kind && order[document.id] !== undefined
+          ? { ...document, directoryId: destinationDirectoryId, sortOrder: order[document.id] }
           : document,
       ),
     );
@@ -1151,11 +1408,32 @@ export default function App() {
       await projectApi.reorderDocuments(
         project.id,
         kind,
+        destinationDirectoryId,
         reordered.map((document) => document.id),
       );
+      setDirectories(await projectApi.listDirectories(project.id));
       setStatus("所有更改已保存");
     } catch (error) {
       setStatus(`排序失败：${String(error)}`);
+      const refreshed = await projectApi.listDocuments(project.id);
+      setDocuments(refreshed);
+    }
+  }
+  async function moveDocumentToDirectory(documentId: string, directoryId: string | null) {
+    if (!project || preview || query) return;
+    const source = documents.find((document) => document.id === documentId);
+    if (!source || source.directoryId === directoryId) return;
+    const currentDestination = documents.filter((document) => document.kind === source.kind && document.directoryId === directoryId);
+    const nextOrder = currentDestination.length;
+    setDocuments((items) => items.map((document) => document.id === documentId ? { ...document, directoryId, sortOrder: nextOrder } : document));
+    setStatus("正在移动文档…");
+    try {
+      await projectApi.moveDocument(project.id, documentId, directoryId);
+      const directoryItems = await projectApi.listDirectories(project.id);
+      setDirectories(directoryItems);
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setStatus(`移动文档失败：${String(error)}`);
       const refreshed = await projectApi.listDocuments(project.id);
       setDocuments(refreshed);
     }
@@ -1197,6 +1475,30 @@ export default function App() {
     setThemeClock(Date.now());
     localStorage.setItem("loreweave.theme-mode", mode);
   }
+  const renderSidebarDocument = (item: ProjectDocument) => (
+    <div
+      key={item.id}
+      role="button"
+      tabIndex={0}
+      data-document-id={item.id}
+      data-document-kind={item.kind}
+      className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        setKindContextMenu(null);
+        setDirectoryContextMenu(null);
+        setContextMenu({ documentId: item.id, x: Math.min(event.clientX, window.innerWidth - 176), y: Math.min(event.clientY, window.innerHeight - 150) });
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") navigateToDocument(item.id, { scrollSidebar: false });
+      }}
+      onClick={() => navigateToDocument(item.id, { scrollSidebar: false })}
+    >
+      <DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} />
+      <span>{item.title}</span>
+      {!preview && !query && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
+    </div>
+  );
   if (loading)
     return (
       <main className={`startup-screen ${entering ? "is-leaving" : ""}`}>
@@ -1290,7 +1592,7 @@ export default function App() {
             placeholder="搜索文档"
           />
         </label>
-        <nav>
+        <nav ref={sidebarNavRef}>
           {query.trim() ? <>
             <div className="search-kind-filters">
               <button className={searchKind === "all" ? "active" : ""} onClick={() => setSearchKind("all")}>全部</button>
@@ -1309,11 +1611,21 @@ export default function App() {
               const entries = visible
                 .filter((item) => item.kind === kind.value)
                 .sort((left, right) => left.sortOrder - right.sortOrder);
+              const kindDirectories = directories
+                .filter((directory) => directory.kind === kind.value)
+                .sort((left, right) => left.sortOrder - right.sortOrder);
               const collapsed = collapsedKinds.has(kind.value);
               return (
-                <section key={kind.value}>
+                <section key={kind.value} data-directory-dropzone data-directory-kind={kind.value} data-directory-id="" className={dragOverRootKind === kind.value ? "is-directory-drop-target" : ""}>
                   <button
                     className="section-heading"
+                    onContextMenu={(event) => {
+                      if (preview) return;
+                      event.preventDefault();
+                      setContextMenu(null);
+                      setDirectoryContextMenu(null);
+                      setKindContextMenu({ kind: kind.value, x: Math.min(event.clientX, window.innerWidth - 172), y: Math.min(event.clientY, window.innerHeight - 74) });
+                    }}
                     onClick={() =>
                       setCollapsedKinds((current) => {
                         const next = new Set(current);
@@ -1329,8 +1641,8 @@ export default function App() {
                     </span>
                     <small>{entries.length}</small>
                   </button>
-                  {!collapsed &&
-                    entries.map((item) => (
+                  {!collapsed && <>
+                    {entries.filter((item) => !item.directoryId).map((item) => (
                       <div
                         key={item.id}
                         role="button"
@@ -1340,6 +1652,8 @@ export default function App() {
                         className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
                         onContextMenu={(event) => {
                           event.preventDefault();
+                          setKindContextMenu(null);
+                          setDirectoryContextMenu(null);
                           setContextMenu({
                             documentId: item.id,
                             x: Math.min(event.clientX, window.innerWidth - 176),
@@ -1351,9 +1665,9 @@ export default function App() {
                         }}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ")
-                            navigateToDocument(item.id);
+                            navigateToDocument(item.id, { scrollSidebar: false });
                         }}
-                        onClick={() => navigateToDocument(item.id)}
+                        onClick={() => navigateToDocument(item.id, { scrollSidebar: false })}
                       >
                         <DocumentIcon
                           icon={item.icon}
@@ -1368,6 +1682,19 @@ export default function App() {
                         )}
                       </div>
                     ))}
+                  {kindDirectories.map((directory) => {
+                    const directoryEntries = entries.filter((item) => item.directoryId === directory.id);
+                    const directoryCollapsed = collapsedDirectories.has(directory.id);
+                    return <div key={directory.id} data-directory-dropzone data-directory-sort-id={directory.id} data-directory-kind={kind.value} data-directory-id={directory.id} className={`directory-node ${dragOverDirectoryId === directory.id ? "is-directory-drop-target" : ""} ${draggedDirectoryId === directory.id ? "is-directory-dragging" : ""} ${dragOverDirectorySortId === directory.id ? "is-directory-sort-target" : ""}`}>
+                      <div className="directory-heading">
+                        <button onContextMenu={(event) => { if (preview) return; event.preventDefault(); setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu({ directoryId: directory.id, x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 74) }); }} onClick={() => setCollapsedDirectories((current) => { const next = new Set(current); next.has(directory.id) ? next.delete(directory.id) : next.add(directory.id); return next; })}>
+                          {directoryCollapsed ? <Folder size={15} /> : <FolderOpen size={15} />}<span>{directory.title}</span><small>{directoryEntries.length}</small>{!preview && !query && <i className="directory-drag-handle" title="拖动以调整目录顺序" onPointerDown={(event) => startDirectoryDrag(event, directory)}><GripVertical size={14} strokeWidth={1.7} /></i>}
+                        </button>
+                      </div>
+                      {!directoryCollapsed && directoryEntries.map(renderSidebarDocument)}
+                    </div>;
+                  })}
+                  </>}
                 </section>
               );
             })}
@@ -1674,6 +2001,17 @@ export default function App() {
           </section>
         </div>
       )}
+      {kindContextMenu && (
+        <div className="document-context-menu kind-context-menu" style={{ left: kindContextMenu.x, top: kindContextMenu.y }} onClick={(event) => event.stopPropagation()}>
+          <button onClick={() => { setDocumentKind(kindContextMenu.kind); setDirectoryName(""); setDirectoryTitleError(""); setKindContextMenu(null); setDialog("directory"); }}>＋　新建目录</button>
+        </div>
+      )}
+      {directoryContextMenu && (
+        <div className="document-context-menu directory-context-menu" style={{ left: directoryContextMenu.x, top: directoryContextMenu.y }} onClick={(event) => event.stopPropagation()}>
+          <button onClick={() => beginRenameDirectory(directoryContextMenu.directoryId)}>重命名目录</button>
+          <button className="danger" onClick={() => { setDeleteDirectoryId(directoryContextMenu.directoryId); setDirectoryContextMenu(null); }}>删除目录及文档</button>
+        </div>
+      )}
       {contextMenu && (
         <div
           className="document-context-menu"
@@ -1730,6 +2068,23 @@ export default function App() {
           >
             创建文档
           </button>
+        </Dialog>
+      )}
+      {dialog === "directory" && (
+        <Dialog title="新建目录" onClose={() => setDialog(null)}>
+          <input
+            autoFocus
+            value={directoryName}
+            maxLength={MAX_DOCUMENT_TITLE_LENGTH}
+            onChange={(event) => { setDirectoryName(event.target.value); setDirectoryTitleError(""); }}
+            placeholder="目录标题"
+            onKeyDown={(event) => { if (event.key === "Enter") void createDirectory(); }}
+          />
+          <select value={documentKind} onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}>
+            {kinds.map((kind) => <option key={kind.value} value={kind.value}>{kind.label}</option>)}
+          </select>
+          {directoryTitleError && <p className="form-error">{directoryTitleError}</p>}
+          <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
       {dialog === "project" && (
@@ -1792,6 +2147,28 @@ export default function App() {
           </div>
         </Dialog>
       )}
+      {renameDirectoryId && (
+        <Dialog title="重命名目录" onClose={() => setRenameDirectoryId(null)}>
+          <input autoFocus value={renameDirectoryTitle} maxLength={MAX_DOCUMENT_TITLE_LENGTH} onChange={(event) => { setRenameDirectoryTitle(event.target.value); setRenameDirectoryError(""); }} placeholder="目录标题" onKeyDown={(event) => { if (event.key === "Enter") void renameDirectory(); }} />
+          {renameDirectoryError && <p className="form-error">{renameDirectoryError}</p>}
+          <div className="delete-dialog-actions">
+            <button onClick={() => setRenameDirectoryId(null)}>取消</button>
+            <button className="primary-action" onClick={() => void renameDirectory()}>保存</button>
+          </div>
+        </Dialog>
+      )}
+      {deleteDirectoryId && (() => {
+        const directory = directories.find((item) => item.id === deleteDirectoryId);
+        if (!directory) return null;
+        const documentCount = documents.filter((document) => document.directoryId === directory.id).length;
+        return <Dialog title="删除目录" onClose={() => setDeleteDirectoryId(null)}>
+          <p className="delete-copy">确定删除“{directory.title}”吗？目录中的 {documentCount} 篇文档也会被一并永久删除，此操作无法撤销</p>
+          <div className="delete-dialog-actions">
+            <button onClick={() => setDeleteDirectoryId(null)}>取消</button>
+            <button className="danger-action" onClick={() => void deleteDirectory()}>删除目录及文档</button>
+          </div>
+        </Dialog>;
+      })()}
       {deleteDialogOpen && active && (
         <Dialog title="删除文档" onClose={() => setDeleteDialogOpen(false)}>
           <p className="delete-copy">

@@ -10,8 +10,16 @@ export type ProjectDocument = {
   icon: string;
   iconColor: string;
   content: string;
+  directoryId: string | null;
   sortOrder: number;
   updatedAt: string;
+};
+export type ProjectDirectory = {
+  id: string;
+  title: string;
+  kind: DocumentKind;
+  sortOrder: number;
+  documentCount: number;
 };
 export type ImageAsset = { id: string; path: string };
 
@@ -26,10 +34,16 @@ export const projectApi = {
   renameProject: (projectId: string, name: string) => invoke<Project>("rename_project", { projectId, name }),
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
+  listDirectories: (projectId: string) => invoke<ProjectDirectory[]>("list_directories", { projectId }),
   createDocument: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDocument>("create_document", { projectId, title, kind }),
+  createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
+  renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
   saveDocument: (projectId: string, document: ProjectDocument) => invoke<string>("save_document", { projectId, document }),
   deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
-  reorderDocuments: (projectId: string, kind: DocumentKind, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, documentIds }),
+  deleteDirectory: (projectId: string, directoryId: string) => invoke<void>("delete_directory", { projectId, directoryId }),
+  reorderDocuments: (projectId: string, kind: DocumentKind, directoryId: string | null, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, directoryId, documentIds }),
+  moveDocument: (projectId: string, documentId: string, directoryId: string | null) => invoke<void>("move_document", { projectId, documentId, directoryId }),
+  reorderDirectories: (projectId: string, kind: DocumentKind, directoryIds: string[]) => invoke<void>("reorder_directories", { projectId, kind, directoryIds }),
   syncDocumentReferences: (projectId: string, sourceDocumentId: string, targetDocumentIds: string[]) => invoke<void>("sync_document_references", { projectId, sourceDocumentId, targetDocumentIds }),
   listBacklinks: (projectId: string, targetDocumentId: string) => invoke<Backlink[]>("list_backlinks", { projectId, targetDocumentId }),
 };

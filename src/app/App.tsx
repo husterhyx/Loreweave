@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { ChevronLeft, ChevronRight, Folder, FolderOpen, GripVertical, Search, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Folder, FolderOpen, GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
   BookOpen,
@@ -181,6 +181,9 @@ function DocumentIcon({
 // without changing how previews and automatic references are generated.
 const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
 const MAX_DOCUMENT_TITLE_LENGTH = 20;
+const PREVIEW_BOUNDARY_WHEEL_DISTANCE = 1000;
+const PREVIEW_BOUNDARY_KEY_ATTEMPTS = 2;
+const PREVIEW_BOUNDARY_IDLE_MS = 520;
 type PreviewPart = { type: "text" | "image"; value: string };
 type PreviewPayload = { text: string; parts: PreviewPart[] };
 type SearchResult = { document: ProjectDocument; snippet: string };
@@ -429,6 +432,9 @@ export default function App() {
   const [reducedMotion, setReducedMotion] = useState(
     () => localStorage.getItem("loreweave.reduced-motion") === "true",
   );
+  const [previewAutoPaging, setPreviewAutoPaging] = useState(
+    () => localStorage.getItem("loreweave.preview-auto-paging") !== "false",
+  );
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("loreweave.theme-mode");
     return saved === "dark" || saved === "light" || saved === "auto" ? saved : "dark";
@@ -437,10 +443,16 @@ export default function App() {
   const [projectsRootPath, setProjectsRootPath] = useState("");
   const [navigationHistory, setNavigationHistory] = useState<NavigationHistory>({ entries: [], index: -1 });
   const [notification, setNotification] = useState<string | null>(null);
+  const [previewReadingHint, setPreviewReadingHint] = useState<string | null>(null);
+  const [previewReadingHintVisible, setPreviewReadingHintVisible] = useState(false);
   const notificationTimer = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
   const pageWrapRef = useRef<HTMLDivElement | null>(null);
-  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const pendingScrollRestoreRef = useRef<number | "end" | null>(null);
+  const previewBoundaryNavigationRef = useRef<string | null>(null);
+  const previewBoundaryWheelRef = useRef<{ direction: -1 | 1 | null; distance: number }>({ direction: null, distance: 0 });
+  const previewBoundaryKeyRef = useRef<{ direction: -1 | 1 | null; attempts: number }>({ direction: null, attempts: 0 });
+  const previewBoundaryIdleTimer = useRef<number | null>(null);
   const scrollSaveTimer = useRef<number | null>(null);
   const documentPositionsRef = useRef<Record<string, number>>((() => {
     try {
@@ -482,6 +494,19 @@ export default function App() {
   const [referenceRevision, setReferenceRevision] = useState(0);
   const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
   const active = documents.find((document) => document.id === activeId) ?? null;
+  const readingBodyDocuments = useMemo(() => {
+    const bodyDocuments = documents.filter((document) => document.kind === "body");
+    const orderedDirectories = directories
+      .filter((directory) => directory.kind === "body")
+      .sort((left, right) => left.sortOrder - right.sortOrder);
+    return [
+      ...orderedDirectories.flatMap((directory) => bodyDocuments.filter((document) => document.directoryId === directory.id).sort((left, right) => left.sortOrder - right.sortOrder)),
+      ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
+    ];
+  }, [directories, documents]);
+  const activeBodyReadingIndex = active?.kind === "body" ? readingBodyDocuments.findIndex((document) => document.id === active.id) : -1;
+  const previousBodyDocument = activeBodyReadingIndex > 0 ? readingBodyDocuments[activeBodyReadingIndex - 1] : null;
+  const nextBodyDocument = activeBodyReadingIndex >= 0 && activeBodyReadingIndex < readingBodyDocuments.length - 1 ? readingBodyDocuments[activeBodyReadingIndex + 1] : null;
   const visible = useMemo(
     () =>
       documents.filter(
@@ -581,6 +606,7 @@ export default function App() {
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
       if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+      if (previewBoundaryIdleTimer.current) window.clearTimeout(previewBoundaryIdleTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -650,11 +676,18 @@ export default function App() {
     if (target === null) return;
     let frame = window.requestAnimationFrame(() => {
       frame = window.requestAnimationFrame(() => {
-        pageWrapRef.current?.scrollTo({ top: target, behavior: "auto" });
+        pageWrapRef.current?.scrollTo({ top: target === "end" ? pageWrapRef.current.scrollHeight : target, behavior: "auto" });
         pendingScrollRestoreRef.current = null;
       });
     });
     return () => window.cancelAnimationFrame(frame);
+  }, [activeId]);
+  useEffect(() => {
+    previewBoundaryNavigationRef.current = null;
+    previewBoundaryWheelRef.current = { direction: null, distance: 0 };
+    previewBoundaryKeyRef.current = { direction: null, attempts: 0 };
+    if (previewBoundaryIdleTimer.current) window.clearTimeout(previewBoundaryIdleTimer.current);
+    setPreviewReadingHintVisible(false);
   }, [activeId]);
   useEffect(() => {
     if (!project || !active) { setBacklinks([]); return; }
@@ -818,11 +851,11 @@ export default function App() {
     }
     setNavigationHistory({ entries: [{ documentId, scrollTop, preview: mode }], index: 0 });
   }
-  function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean } = {}) {
+  function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean; readingPosition?: "start" | "end" } = {}) {
     if (!project || !documents.some((document) => document.id === documentId)) return;
     const nextPreview = options.preview ?? preview;
     const currentScroll = persistCurrentWorkspace();
-    const targetScroll = storedScrollTop(project.id, documentId);
+    const targetScroll = options.readingPosition === "start" ? 0 : storedScrollTop(project.id, documentId);
     if (documentId !== activeId && options.record !== false) {
       setNavigationHistory((history) => {
         const entries = history.entries.slice(0, history.index + 1);
@@ -838,7 +871,7 @@ export default function App() {
     sidebarNavigationRequestRef.current = documentId !== activeId && (options.scrollSidebar ?? true);
     setActiveId(documentId);
     setPreview(nextPreview);
-    pendingScrollRestoreRef.current = targetScroll;
+    pendingScrollRestoreRef.current = options.readingPosition === "end" ? "end" : targetScroll;
     documentPositionsRef.current[documentPositionKey(project.id, documentId)] = targetScroll;
     localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId, scrollTop: targetScroll, preview: nextPreview } satisfies WorkspaceState));
   }
@@ -871,6 +904,75 @@ export default function App() {
     setPreview(target.preview);
     pendingScrollRestoreRef.current = target.scrollTop;
     localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: target.documentId, scrollTop: target.scrollTop, preview: target.preview } satisfies WorkspaceState));
+  }
+  function navigatePreviewBody(direction: -1 | 1) {
+    if (!preview || active?.kind !== "body" || previewBoundaryNavigationRef.current === active.id) return;
+    const target = direction === -1 ? previousBodyDocument : nextBodyDocument;
+    if (!target) return;
+    previewBoundaryNavigationRef.current = active.id;
+    navigateToDocument(target.id, {
+      preview: true,
+      readingPosition: direction === -1 ? "end" : "start",
+    });
+  }
+  function resetPreviewBoundaryBuffer() {
+    if (previewBoundaryIdleTimer.current) window.clearTimeout(previewBoundaryIdleTimer.current);
+    previewBoundaryIdleTimer.current = null;
+    previewBoundaryWheelRef.current = { direction: null, distance: 0 };
+    previewBoundaryKeyRef.current = { direction: null, attempts: 0 };
+    setPreviewReadingHintVisible(false);
+  }
+  function continuePreviewBoundaryBuffer(direction: -1 | 1, title: string) {
+    if (previewBoundaryIdleTimer.current) window.clearTimeout(previewBoundaryIdleTimer.current);
+    previewBoundaryIdleTimer.current = window.setTimeout(() => resetPreviewBoundaryBuffer(), PREVIEW_BOUNDARY_IDLE_MS);
+    const verb = direction === 1 ? "向下" : "向上";
+    setPreviewReadingHint(`继续${verb}滚动以进入《${title}》`);
+    setPreviewReadingHintVisible(true);
+  }
+  function handlePreviewReadingWheel(event: React.WheelEvent<HTMLDivElement>) {
+    if (!previewAutoPaging || !preview || active?.kind !== "body" || event.deltaY === 0) return;
+    const container = event.currentTarget;
+    const atTop = container.scrollTop <= 2;
+    const atBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 2;
+    const direction = event.deltaY < 0 ? -1 : 1;
+    const atBoundary = direction === -1 ? atTop : atBottom;
+    const target = direction === -1 ? previousBodyDocument : nextBodyDocument;
+    if (!atBoundary || !target) {
+      resetPreviewBoundaryBuffer();
+      return;
+    }
+    const current = previewBoundaryWheelRef.current;
+    const distance = (current.direction === direction ? current.distance : 0) + Math.abs(event.deltaY);
+    previewBoundaryWheelRef.current = { direction, distance };
+    continuePreviewBoundaryBuffer(direction, target.title);
+    if (distance < PREVIEW_BOUNDARY_WHEEL_DISTANCE) return;
+    event.preventDefault();
+    resetPreviewBoundaryBuffer();
+    navigatePreviewBody(direction);
+  }
+  function handlePreviewReadingKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (!previewAutoPaging || !preview || active?.kind !== "body" || event.altKey || event.ctrlKey || event.metaKey) return;
+    const container = event.currentTarget;
+    const atTop = container.scrollTop <= 2;
+    const atBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 2;
+    const towardPrevious = event.key === "ArrowUp" || event.key === "PageUp";
+    const towardNext = event.key === "ArrowDown" || event.key === "PageDown" || event.key === " ";
+    const direction = towardPrevious ? -1 : towardNext ? 1 : null;
+    if (!direction) return;
+    const atBoundary = direction === -1 ? atTop : atBottom;
+    const target = direction === -1 ? previousBodyDocument : nextBodyDocument;
+    if (!atBoundary || !target) {
+      previewBoundaryKeyRef.current = { direction: null, attempts: 0 };
+      return;
+    }
+    const current = previewBoundaryKeyRef.current;
+    const attempts = (current.direction === direction ? current.attempts : 0) + 1;
+    previewBoundaryKeyRef.current = { direction, attempts };
+    continuePreviewBoundaryBuffer(direction, target.title);
+    if (attempts < PREVIEW_BOUNDARY_KEY_ATTEMPTS) return;
+    event.preventDefault();
+    resetPreviewBoundaryBuffer();
+    navigatePreviewBody(direction);
   }
   async function loadProjects() {
     try {
@@ -1470,6 +1572,11 @@ export default function App() {
     setReducedMotion(value);
     localStorage.setItem("loreweave.reduced-motion", String(value));
   }
+  function updatePreviewAutoPaging(value: boolean) {
+    setPreviewAutoPaging(value);
+    localStorage.setItem("loreweave.preview-auto-paging", String(value));
+    if (!value) resetPreviewBoundaryBuffer();
+  }
   function updateThemeMode(mode: ThemeMode) {
     setThemeMode(mode);
     setThemeClock(Date.now());
@@ -1551,6 +1658,7 @@ export default function App() {
       className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
     >
       {notification && <div className="app-notification" role="status">✓　{notification}</div>}
+      {previewReadingHint && <div className={`preview-reading-hint ${previewReadingHintVisible ? "is-visible" : ""}`} role="status" onTransitionEnd={(event) => { if (event.propertyName === "opacity" && !previewReadingHintVisible) setPreviewReadingHint(null); }}>{previewReadingHint}</div>}
       <button
         className="inspector-toggle"
         title={inspectorOpen ? "收起信息栏" : "显示信息栏"}
@@ -1578,7 +1686,7 @@ export default function App() {
           </div>}
         </header>
         <div className="project-switcher">
-          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => !open); }}><span>{project.name}</span><i>⌄</i></button>
+          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => !open); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
           {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}>{projects.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); void selectProject(item); }}>{item.name}</button>)}</div>}
         </div>
         <div className="create">
@@ -1637,7 +1745,8 @@ export default function App() {
                     }
                   >
                     <span>
-                      {collapsed ? "›" : "⌄"}　{kind.label}
+                      {collapsed ? <ChevronRight size={14} strokeWidth={2} /> : <ChevronDown size={14} strokeWidth={2} />}
+                      {kind.label}
                     </span>
                     <small>{entries.length}</small>
                   </button>
@@ -1788,7 +1897,17 @@ export default function App() {
           </div>
         </header>
         {active ? (
-          <div className="page-wrap" ref={pageWrapRef} onScroll={onPageScroll}>
+          <div
+            className="page-wrap"
+            ref={pageWrapRef}
+            tabIndex={preview && active.kind === "body" ? 0 : -1}
+            onScroll={onPageScroll}
+            onWheel={handlePreviewReadingWheel}
+            onKeyDown={handlePreviewReadingKeyDown}
+            onMouseDown={(event) => {
+              if (preview && active.kind === "body" && !(event.target instanceof Element && event.target.closest("button, input"))) event.currentTarget.focus({ preventScroll: true });
+            }}
+          >
             <article>
               <div className="tag">{kindLabel(active.kind)}</div>
               <div className="document-heading">
@@ -1950,11 +2069,26 @@ export default function App() {
                 </div>}
               </section>}
               {inspectorPreview && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
-              <section className="document-actions">
-                <button onClick={() => setDeleteDialogOpen(true)}>
-                  <Trash2 size={14} strokeWidth={1.8} /> 删除文档
-                </button>
-              </section>
+              <div className="inspector-bottom-actions">
+                {preview && active.kind === "body" && readingBodyDocuments.length > 1 && (
+                  <section className="preview-reading-navigation" aria-label="正文连续阅读">
+                    <h2>连续阅读</h2>
+                    <button disabled={!previousBodyDocument} onClick={() => navigatePreviewBody(-1)}>
+                      <ChevronLeft size={18} />
+                      <span><small>上一篇正文</small><b>{previousBodyDocument?.title ?? "已经是第一篇"}</b></span>
+                    </button>
+                    <button disabled={!nextBodyDocument} onClick={() => navigatePreviewBody(1)}>
+                      <span><small>下一篇正文</small><b>{nextBodyDocument?.title ?? "已经是最后一篇"}</b></span>
+                      <ChevronRight size={18} />
+                    </button>
+                  </section>
+                )}
+                <section className="document-actions">
+                  <button onClick={() => setDeleteDialogOpen(true)}>
+                    <Trash2 size={14} strokeWidth={1.8} /> 删除文档
+                  </button>
+                </section>
+              </div>
             </>
           ) : (
             <p className="empty-copy">选择一篇文档查看信息。</p>
@@ -1985,6 +2119,7 @@ export default function App() {
                 {settingsTab === "writing" && <>
                   <div className="settings-panel-heading"><b>写作与预览</b><p>这些偏好会立即作用于当前项目与之后打开的项目</p></div>
                   <label className="settings-row"><span><b>悬浮预览字数</b><small>用于链接、Flag 和关联卡片中的内容摘要</small></span><select value={referencePreviewCharacterLimit} onChange={(event) => updateReferencePreviewLimit(Number(event.target.value))}>{previewLimitOptions.map((limit) => <option key={limit} value={limit}>{limit} 字</option>)}</select></label>
+                  <label className="settings-row"><span><b>预览自动翻页</b><small>正文预览滚动到边界后，继续滚动可自动进入相邻正文</small></span><input type="checkbox" checked={previewAutoPaging} onChange={(event) => updatePreviewAutoPaging(event.target.checked)} /></label>
                   <label className="settings-row"><span><b>自动保存节奏</b><small>停止输入后等待多久写入本地数据库</small></span><select value={autoSaveDelay} onChange={(event) => updateAutoSaveDelay(Number(event.target.value))}>{autoSaveDelayOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                 </>}
                 {settingsTab === "storage" && <>

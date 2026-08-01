@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChevronDown, ChevronLeft, ChevronRight, Folder, FolderOpen, GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
@@ -197,8 +199,9 @@ type PreviewPart = { type: "text" | "image"; value: string };
 type PreviewPayload = { text: string; parts: PreviewPart[] };
 type SearchResult = { document: ProjectDocument; snippet: string };
 type OutlineItem = { index: number; level: 1 | 2; title: string };
-type SettingsTab = "appearance" | "writing" | "storage" | "ai";
+type SettingsTab = "appearance" | "writing" | "storage" | "about" | "ai";
 type ThemeMode = "dark" | "light" | "auto";
+type UpdateInfo = { version: string; title: string; url: string; publishedAt: string; notes: string };
 type NavigationEntry = { documentId: string; scrollTop: number; preview: boolean };
 type NavigationHistory = { entries: NavigationEntry[]; index: number };
 type WorkspaceState = { projectId: string; documentId: string; scrollTop: number; preview: boolean };
@@ -232,6 +235,24 @@ const autoBackupIntervalOptions = [
 ];
 const autoBackupRetentionOptions = [3, 5, 10, 20];
 const AUTO_BACKUP_LAST_RUN_KEY = "loreweave.auto-backup-last-run";
+const UPDATE_CHECK_LAST_RUN_KEY = "loreweave.update-check-last-run";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/husterhyx/Loreweave/releases/latest";
+function compareVersions(left: string, right: string) {
+  const parse = (version: string) => version.replace(/^v/i, "").split(/[.+-]/).map((part) => Number.parseInt(part, 10) || 0);
+  const leftParts = parse(left);
+  const rightParts = parse(right);
+  const length = Math.max(leftParts.length, rightParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const difference = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
+    if (difference) return difference;
+  }
+  return 0;
+}
+function updatePublishedLabel(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "发布日期未知" : date.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
+}
 
 function documentPreviewPayload(
   content: string,
@@ -470,6 +491,13 @@ export default function App() {
   });
   const [themeClock, setThemeClock] = useState(() => Date.now());
   const [projectsRootPath, setProjectsRootPath] = useState("");
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [autoUpdateCheck, setAutoUpdateCheck] = useState(() => localStorage.getItem("loreweave.auto-update-check") !== "false");
+  const [lastUpdateCheck, setLastUpdateCheck] = useState(() => Number(localStorage.getItem(UPDATE_CHECK_LAST_RUN_KEY)) || 0);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingForUpdates, setCheckingForUpdates] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState("");
+  const [updateNoticeOpen, setUpdateNoticeOpen] = useState(false);
   const [navigationHistory, setNavigationHistory] = useState<NavigationHistory>({ entries: [], index: -1 });
   const [notification, setNotification] = useState<string | null>(null);
   const [previewReadingHint, setPreviewReadingHint] = useState<string | null>(null);
@@ -663,6 +691,14 @@ export default function App() {
     const timer = window.setInterval(() => setThemeClock(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, [themeMode]);
+  useEffect(() => {
+    void getVersion().then(setAppVersion).catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    const isDevelopmentServer = window.location.hostname === "127.0.0.1" && window.location.port === "1420";
+    if (isDevelopmentServer || !autoUpdateCheck || Date.now() - lastUpdateCheck < UPDATE_CHECK_INTERVAL_MS) return;
+    void checkForUpdates(false);
+  }, [appVersion, autoUpdateCheck, lastUpdateCheck]);
   useEffect(() => {
     if (!settingsOpen || projectsRootPath) return;
     void projectApi.projectsRootPath().then(setProjectsRootPath).catch(() => setProjectsRootPath("无法读取本地项目目录"));
@@ -1654,6 +1690,56 @@ export default function App() {
     setThemeClock(Date.now());
     localStorage.setItem("loreweave.theme-mode", mode);
   }
+  function updateAutoUpdateCheck(value: boolean) {
+    setAutoUpdateCheck(value);
+    localStorage.setItem("loreweave.auto-update-check", String(value));
+  }
+  async function checkForUpdates(manual = true) {
+    if (checkingForUpdates) return;
+    setCheckingForUpdates(true);
+    setUpdateCheckError("");
+    try {
+      const response = await fetch(GITHUB_LATEST_RELEASE_URL, {
+        headers: { Accept: "application/vnd.github+json" },
+        cache: "no-store",
+      });
+      if (response.status === 404) {
+        const checkedAt = Date.now();
+        setLastUpdateCheck(checkedAt);
+        localStorage.setItem(UPDATE_CHECK_LAST_RUN_KEY, String(checkedAt));
+        setUpdateInfo(null);
+        if (manual) {
+          if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+          setNotification("暂未发布可用更新");
+          notificationTimer.current = window.setTimeout(() => setNotification(null), 2800);
+        }
+        return;
+      }
+      if (!response.ok) throw new Error(`更新服务返回 ${response.status}`);
+      const release = await response.json() as { tag_name?: string; name?: string; html_url?: string; published_at?: string; body?: string; prerelease?: boolean; draft?: boolean };
+      const version = release.tag_name?.replace(/^v/i, "").trim();
+      if (!version || !release.html_url || release.draft || release.prerelease) throw new Error("暂时没有可用的正式版更新");
+      const checkedAt = Date.now();
+      setLastUpdateCheck(checkedAt);
+      localStorage.setItem(UPDATE_CHECK_LAST_RUN_KEY, String(checkedAt));
+      if (compareVersions(version, appVersion) > 0) {
+        const nextUpdate = { version, title: release.name?.trim() || `Loreweave ${version}`, url: release.html_url, publishedAt: release.published_at ?? "", notes: release.body?.trim() || "本次发布未提供更新说明" };
+        setUpdateInfo(nextUpdate);
+        setUpdateNoticeOpen(true);
+      } else {
+        setUpdateInfo(null);
+        if (manual) {
+          if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+          setNotification("当前已是最新版本");
+          notificationTimer.current = window.setTimeout(() => setNotification(null), 2800);
+        }
+      }
+    } catch (error) {
+      setUpdateCheckError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCheckingForUpdates(false);
+    }
+  }
   const renderSidebarDocument = (item: ProjectDocument) => (
     <div
       key={item.id}
@@ -2192,6 +2278,7 @@ export default function App() {
                 <button className={settingsTab === "appearance" ? "active" : ""} onClick={() => setSettingsTab("appearance")}>外观与界面</button>
                 <button className={settingsTab === "writing" ? "active" : ""} onClick={() => setSettingsTab("writing")}>写作与预览</button>
                 <button className={settingsTab === "storage" ? "active" : ""} onClick={() => setSettingsTab("storage")}>本地存储</button>
+                <button className={settingsTab === "about" ? "active" : ""} onClick={() => setSettingsTab("about")}>关于与更新</button>
                 <button className={settingsTab === "ai" ? "active" : ""} onClick={() => setSettingsTab("ai")}>AI 功能</button>
               </nav>
               <div className="settings-panel">
@@ -2215,6 +2302,15 @@ export default function App() {
                   <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>
                   <button className="create-local-backup" disabled={!project} onClick={() => project && void createAutomaticBackup(project.id, true)}>立即创建本地安全备份</button>
                 </>}
+                {settingsTab === "about" && <>
+                  <div className="settings-panel-heading"><b>关于与更新</b><p>更新检查只会读取当前版本、系统平台与发布信息，不会上传你的项目内容</p></div>
+                  <div className="settings-info-card about-version-card"><b>Loreweave {appVersion}</b><small>当前安装的应用版本</small></div>
+                  <label className="settings-row"><span><b>自动检查更新</b><small>启动应用后最多每 24 小时检查一次 GitHub 正式发布版本</small></span><input type="checkbox" checked={autoUpdateCheck} onChange={(event) => updateAutoUpdateCheck(event.target.checked)} /></label>
+                  <div className="update-check-row"><span>{lastUpdateCheck ? `上次检查：${new Date(lastUpdateCheck).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", year: "numeric", month: "2-digit", day: "2-digit" })}` : "尚未检查更新"}</span><button disabled={checkingForUpdates} onClick={() => void checkForUpdates(true)}>{checkingForUpdates ? "正在检查…" : "检查更新"}</button></div>
+                  {updateInfo && <div className="settings-info-card update-available-card"><b>发现新版本 {updateInfo.version}</b><small>{updatePublishedLabel(updateInfo.publishedAt)}</small><button onClick={() => setUpdateNoticeOpen(true)}>查看更新说明</button></div>}
+                  {updateCheckError && <p className="update-check-error">检查更新失败：{updateCheckError}</p>}
+                  <div className="settings-info-card about-links"><b>项目与反馈</b><small>问题反馈、版本记录和安装程序均发布在 GitHub Releases</small><button onClick={() => void openUrl("https://github.com/husterhyx/Loreweave")}>打开 Loreweave GitHub 仓库</button></div>
+                </>}
                 {settingsTab === "ai" && <>
                   <div className="settings-panel-heading"><b>AI 功能</b><p>AI 写作助手将在后续版本中按项目上下文进行检查</p></div>
                   <div className="settings-info-card is-planned"><b>尚未启用</b><small>届时可在此配置服务地址、模型和 API 密钥；密钥将不会写入项目文档或同步到远程仓库</small></div>
@@ -2223,6 +2319,17 @@ export default function App() {
             </div>
           </section>
         </div>
+      )}
+      {updateNoticeOpen && updateInfo && (
+        <Dialog title={`发现新版本 ${updateInfo.version}`} onClose={() => setUpdateNoticeOpen(false)}>
+          <p className="update-dialog-summary">{updateInfo.title}　·　{updatePublishedLabel(updateInfo.publishedAt)}</p>
+          <div className="update-release-notes">{updateInfo.notes}</div>
+          <p className="update-dialog-copy">更新将在浏览器中从 GitHub Releases 下载。安装前请确保当前内容已保存。</p>
+          <div className="delete-dialog-actions update-dialog-actions">
+            <button onClick={() => setUpdateNoticeOpen(false)}>稍后再说</button>
+            <button className="primary-action" onClick={() => { void openUrl(updateInfo.url); setUpdateNoticeOpen(false); }}>前往下载</button>
+          </div>
+        </Dialog>
       )}
       {kindContextMenu && (
         <div className="document-context-menu kind-context-menu" style={{ left: kindContextMenu.x, top: kindContextMenu.y }} onClick={(event) => event.stopPropagation()}>

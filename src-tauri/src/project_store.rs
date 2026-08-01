@@ -37,11 +37,40 @@ const MAX_AUTO_BACKUP_COUNT: usize = 30;
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
-    let root = workspace.join("local-projects");
-    let legacy_root = tauri_directory.join("local-projects");
-    if !root.exists() && legacy_root.exists() { fs::rename(&legacy_root, &root).map_err(|error| error.to_string())?; }
+    let development_root = workspace.join("local-projects");
+    let root = if cfg!(debug_assertions) {
+        let legacy_root = tauri_directory.join("local-projects");
+        if !development_root.exists() && legacy_root.exists() { fs::rename(&legacy_root, &development_root).map_err(|error| error.to_string())?; }
+        development_root
+    } else {
+        let app_data = std::env::var_os("APPDATA").ok_or("Windows application data directory is unavailable")?;
+        let installed_root = PathBuf::from(app_data).join("Loreweave").join("local-projects");
+        if !contains_projects(&installed_root)? && contains_projects(&development_root)? {
+            copy_directory_recursively(&development_root, &installed_root)?;
+        }
+        installed_root
+    };
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     Ok(root)
+}
+fn contains_projects(path: &Path) -> Result<bool, String> {
+    if !path.is_dir() { return Ok(false); }
+    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.path().join("project.json").is_file() { return Ok(true); }
+    }
+    Ok(false)
+}
+fn copy_directory_recursively(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination).map_err(|error| error.to_string())?;
+    for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() { copy_directory_recursively(&source_path, &destination_path)?; }
+        else if source_path.is_file() { fs::copy(&source_path, &destination_path).map_err(|error| error.to_string())?; }
+    }
+    Ok(())
 }
 
 #[tauri::command]

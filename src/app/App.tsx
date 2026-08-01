@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
@@ -406,6 +406,8 @@ export default function App() {
   });
   const [themeClock, setThemeClock] = useState(() => Date.now());
   const [projectsRootPath, setProjectsRootPath] = useState("");
+  const [notification, setNotification] = useState<string | null>(null);
+  const notificationTimer = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -529,6 +531,7 @@ export default function App() {
     });
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -666,6 +669,45 @@ export default function App() {
     setPreview(false);
     if (remaining[0]) await selectProject(remaining[0]);
     else setStatus("创建一个项目，开始编织故事世界");
+  }
+  async function exportCurrentProject() {
+    if (!project) return;
+    await flushPendingSave();
+    const destination = await saveFileDialog({
+      defaultPath: `${project.name}.loreweave`,
+      filters: [{ name: "Loreweave 项目备份", extensions: ["loreweave"] }],
+    });
+    if (typeof destination !== "string") return;
+    setStatus("正在导出项目备份…");
+    try {
+      await projectApi.exportProject(project.id, destination);
+      setStatus("项目备份已导出");
+    } catch (error) {
+      setStatus(`导出备份失败：${String(error)}`);
+    }
+  }
+  async function importProjectBackup() {
+    const source = await openFileDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Loreweave 项目备份", extensions: ["loreweave"] }],
+    });
+    if (typeof source !== "string") return;
+    setStatus("正在导入项目备份…");
+    try {
+      const restored = await projectApi.importProject(source);
+      const items = await projectApi.listProjects();
+      setProjects(items);
+      setSettingsOpen(false);
+      setProjectMenuOpen(false);
+      await selectProject(restored);
+      setStatus("项目备份已导入");
+      if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+      setNotification(`已成功导入项目「${restored.name}」`);
+      notificationTimer.current = window.setTimeout(() => setNotification(null), 3600);
+    } catch (error) {
+      setStatus(`导入备份失败：${String(error)}`);
+    }
   }
   async function returnToWelcome() {
     await flushPendingSave();
@@ -1020,12 +1062,15 @@ export default function App() {
           <p className="eyebrow">LOREWEAVE</p>
           <h1>开始你的故事世界</h1>
           <p>{status}</p>
-          <button
-            className="primary-action"
-            onClick={() => setDialog("project")}
-          >
-            ＋ 创建项目
-          </button>
+          <div className="welcome-actions">
+            <button
+              className="primary-action"
+              onClick={() => setDialog("project")}
+            >
+              ＋ 创建项目
+            </button>
+            <button className="welcome-import-action" onClick={() => void importProjectBackup()}>导入项目备份</button>
+          </div>
           {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small>{projects.map((item) => <button key={item.id} onClick={() => void selectProject(item)}>{item.name}<i>›</i></button>)}</div>}
         </div>
         {dialog === "project" && (
@@ -1050,6 +1095,7 @@ export default function App() {
     <main
       className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
     >
+      {notification && <div className="app-notification" role="status">✓　{notification}</div>}
       <button
         className="inspector-toggle"
         title={inspectorOpen ? "收起信息栏" : "显示信息栏"}
@@ -1067,6 +1113,8 @@ export default function App() {
           <button className="project-menu-trigger" title="项目管理" onClick={(event) => { event.stopPropagation(); setProjectMenuOpen((open) => !open); }}>⋯</button>
           {projectMenuOpen && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
             <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setDialog("project"); }}>＋　新建项目</button>
+            <button onClick={() => void exportCurrentProject()}>⇧　导出项目备份</button>
+            <button onClick={() => void importProjectBackup()}>⇩　导入项目备份</button>
             <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
             <button onClick={() => void returnToWelcome()}>⌂　返回欢迎页</button>
             <button onClick={() => { setProjectMenuOpen(false); setSettingsTab("appearance"); setSettingsOpen(true); }}>⚙　应用设置</button>
@@ -1446,7 +1494,7 @@ export default function App() {
                 {settingsTab === "storage" && <>
                   <div className="settings-panel-heading"><b>本地存储</b><p>每个项目独立保存数据库与图片素材，不会上传到网络</p></div>
                   <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
-                  <div className="settings-info-card is-planned"><b>备份与导入导出</b><small>将在下一阶段加入项目备份包、恢复与自动备份设置</small></div>
+                  <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>
                 </>}
                 {settingsTab === "ai" && <>
                   <div className="settings-panel-heading"><b>AI 功能</b><p>AI 写作助手将在后续版本中按项目上下文进行检查</p></div>

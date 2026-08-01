@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::{Path, PathBuf}, time::Duration};
+use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +19,14 @@ pub struct Backlink { pub id: String, pub title: String, pub kind: String, pub i
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageAsset { pub id: String, pub path: String }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupManifest { format: String, version: u8, project_name: String }
+
+const BACKUP_MANIFEST_ENTRY: &str = "loreweave-backup.json";
+const BACKUP_FORMAT: &str = "loreweave-project";
+const BACKUP_VERSION: u8 = 1;
 
 fn projects_root() -> Result<PathBuf, String> {
     let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -160,6 +169,85 @@ pub fn delete_project(project_id: String) -> Result<(), String> {
     let path = project_path(&project_id)?;
     if !path.join("project.json").is_file() { return Err("Project not found".into()); }
     fs::remove_dir_all(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn export_project(project_id: String, destination: String) -> Result<(), String> {
+    let source = project_path(&project_id)?;
+    if !source.join("project.json").is_file() || !source.join("loreweave.sqlite").is_file() { return Err("Project not found".into()); }
+    let destination = PathBuf::from(destination);
+    if destination.as_os_str().is_empty() { return Err("Choose a backup destination".into()); }
+    let project_name = fs::read_to_string(source.join("project.json")).map_err(|error| error.to_string())?;
+    let backup_file = fs::File::create(&destination).map_err(|error| error.to_string())?;
+    let mut archive = ZipWriter::new(backup_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let write_entry = |archive: &mut ZipWriter<fs::File>, entry_name: &str, source_path: &Path| -> Result<(), String> {
+        archive.start_file(entry_name, options).map_err(|error| error.to_string())?;
+        let bytes = fs::read(source_path).map_err(|error| error.to_string())?;
+        archive.write_all(&bytes).map_err(|error| error.to_string())
+    };
+    let manifest = BackupManifest { format: BACKUP_FORMAT.into(), version: BACKUP_VERSION, project_name };
+    archive.start_file(BACKUP_MANIFEST_ENTRY, options).map_err(|error| error.to_string())?;
+    archive.write_all(&serde_json::to_vec(&manifest).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    write_entry(&mut archive, "project.json", &source.join("project.json"))?;
+    write_entry(&mut archive, "loreweave.sqlite", &source.join("loreweave.sqlite"))?;
+    let assets = source.join("assets");
+    if assets.is_dir() {
+        for entry in fs::read_dir(assets).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            if !path.is_file() { continue; }
+            let name = entry.file_name().to_string_lossy().to_string();
+            write_entry(&mut archive, &format!("assets/{name}"), &path)?;
+        }
+    }
+    archive.finish().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn import_project(source_path: String) -> Result<Project, String> {
+    let source = PathBuf::from(source_path);
+    if !source.is_file() { return Err("Backup file not found".into()); }
+    let mut archive = ZipArchive::new(fs::File::open(&source).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    let manifest = {
+        let mut entry = archive.by_name(BACKUP_MANIFEST_ENTRY).map_err(|_| "Not a Loreweave backup file".to_string())?;
+        let mut raw = String::new();
+        entry.read_to_string(&mut raw).map_err(|error| error.to_string())?;
+        serde_json::from_str::<BackupManifest>(&raw).map_err(|_| "Invalid Loreweave backup metadata".to_string())?
+    };
+    let name = manifest.project_name.trim();
+    if manifest.format != BACKUP_FORMAT || manifest.version != BACKUP_VERSION || name.is_empty() { return Err("Unsupported Loreweave backup file".into()); }
+    let id = Uuid::new_v4().to_string();
+    let target = project_path(&id)?;
+    fs::create_dir_all(target.join("assets")).map_err(|error| error.to_string())?;
+    let restore_result = (|| -> Result<(), String> {
+        {
+            let mut database = archive.by_name("loreweave.sqlite").map_err(|_| "Backup database is missing".to_string())?;
+            let mut output = fs::File::create(target.join("loreweave.sqlite")).map_err(|error| error.to_string())?;
+            std::io::copy(&mut database, &mut output).map_err(|error| error.to_string())?;
+        }
+        fs::write(target.join("project.json"), name).map_err(|error| error.to_string())?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+            if entry.is_dir() || !entry.name().starts_with("assets/") { continue; }
+            if entry.size() > MAX_IMAGE_SIZE { return Err("Backup contains an oversized asset".into()); }
+            let enclosed = entry.enclosed_name().ok_or("Backup contains an unsafe asset path")?;
+            if enclosed.parent() != Some(Path::new("assets")) { return Err("Backup contains an unsafe asset path".into()); }
+            let file_name = enclosed.file_name().ok_or("Backup contains an invalid asset path")?;
+            let mut output = fs::File::create(target.join("assets").join(file_name)).map_err(|error| error.to_string())?;
+            std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+        }
+        let connection = open_database(&id)?;
+        let has_documents: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !has_documents { return Err("Backup database is invalid".into()); }
+        Ok(())
+    })();
+    if let Err(error) = restore_result {
+        let _ = fs::remove_dir_all(&target);
+        return Err(error);
+    }
+    Ok(Project { id, name: name.to_string() })
 }
 
 #[tauri::command]

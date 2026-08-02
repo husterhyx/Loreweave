@@ -2297,6 +2297,7 @@ export default function App() {
                 {settingsTab === "storage" && <>
                   <div className="settings-panel-heading"><b>本地存储</b><p>每个项目独立保存数据库与图片素材，不会上传到网络</p></div>
                   <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
+                  <div className="settings-info-card is-planned cloud-storage-card"><b>云端同步配置（预留）</b><small>当前数据仅保存在本机。未来可在此填写你的云服务器地址、登录账户与同步策略；在主动启用前，Loreweave 不会上传任何项目内容</small><span>尚未配置服务端</span></div>
                   <label className="settings-row"><span><b>自动安全备份</b><small>文档保存后按设定间隔创建完整项目备份，保存在项目的 backups 文件夹中</small></span><select value={autoBackupInterval} onChange={(event) => updateAutoBackupInterval(Number(event.target.value))}>{autoBackupIntervalOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                   <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
                   <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>
@@ -2321,7 +2322,11 @@ export default function App() {
         </div>
       )}
       {updateNoticeOpen && updateInfo && (
-        <Dialog title={`发现新版本 ${updateInfo.version}`} onClose={() => setUpdateNoticeOpen(false)}>
+        <Dialog
+          title={`发现新版本 ${updateInfo.version}`}
+          className="update-notice-overlay"
+          onClose={() => setUpdateNoticeOpen(false)}
+        >
           <p className="update-dialog-summary">{updateInfo.title}　·　{updatePublishedLabel(updateInfo.publishedAt)}</p>
           <div className="update-release-notes">{updateInfo.notes}</div>
           <p className="update-dialog-copy">更新将在浏览器中从 GitHub Releases 下载。安装前请确保当前内容已保存。</p>
@@ -2522,13 +2527,15 @@ function Dialog({
   title,
   children,
   onClose,
+  className = "",
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  className?: string;
 }) {
   return (
-    <div className="overlay" onMouseDown={onClose}>
+    <div className={`overlay ${className}`.trim()} onMouseDown={onClose}>
       <section
         className="settings create-dialog"
         onMouseDown={(event) => event.stopPropagation()}

@@ -63,7 +63,7 @@ import {
 import RichEditor from "../components/RichEditor";
 import { countReferenceOccurrences, extractReferenceIds, removeDocumentReferences } from "../components/DocumentReference";
 import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds, removeManualDocumentLinks } from "../components/ManualLink";
-import { extractFlagReferenceContexts, extractFlagReferences, removeFlagReferences, removeFlagSetupAndPayoffs } from "../components/FlagReference";
+import { extractFlagReferenceContexts, extractFlagReferences, removeFlagReferences, removeFlagSetupAndPayoffs, renameFlagTokenTitles } from "../components/FlagReference";
 import {
   projectApi,
   type Backlink,
@@ -179,9 +179,10 @@ function DocumentIcon({
     iconChoices.find((choice) => choice.value === icon)?.Icon ??
     iconChoices.find((choice) => choice.value === fallback)!.Icon;
   const isDefaultColor = !color || color.toLowerCase() === "#d7d4dc";
+  const colorClassName = `icon-color-${(color || "#d7d4dc").replace("#", "").toLowerCase()}`;
   return (
     <Icon
-      className={`document-icon${isDefaultColor ? " is-default" : ""}`}
+      className={`document-icon ${colorClassName}${isDefaultColor ? " is-default" : ""}`}
       size={size}
       strokeWidth={1.7}
       style={{ color: isDefaultColor ? "var(--document-icon-default-color)" : color }}
@@ -206,6 +207,8 @@ type NavigationEntry = { documentId: string; scrollTop: number; preview: boolean
 type NavigationHistory = { entries: NavigationEntry[]; index: number };
 type WorkspaceState = { projectId: string; documentId: string; scrollTop: number; preview: boolean };
 const WORKSPACE_STATE_KEY = "loreweave.workspace-state";
+const PROJECT_WORKSPACES_KEY = "loreweave.project-workspaces";
+const PROJECT_RECENCY_KEY = "loreweave.project-recency";
 const DOCUMENT_POSITIONS_KEY = "loreweave.document-positions";
 function readWorkspaceState(): WorkspaceState | null {
   try {
@@ -216,6 +219,26 @@ function readWorkspaceState(): WorkspaceState | null {
   } catch {
     return null;
   }
+}
+function readProjectWorkspaces(): Record<string, WorkspaceState> {
+  try {
+    const workspaces = JSON.parse(localStorage.getItem(PROJECT_WORKSPACES_KEY) ?? "{}");
+    return workspaces && typeof workspaces === "object" ? workspaces as Record<string, WorkspaceState> : {};
+  } catch {
+    return {};
+  }
+}
+function readProjectRecency(): string[] {
+  try {
+    const ids = JSON.parse(localStorage.getItem(PROJECT_RECENCY_KEY) ?? "[]");
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function orderProjectsByRecency(items: Project[]): Project[] {
+  const ranks = new Map(readProjectRecency().map((id, index) => [id, index]));
+  return [...items].sort((left, right) => (ranks.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (ranks.get(right.id) ?? Number.MAX_SAFE_INTEGER) || left.name.localeCompare(right.name));
 }
 function documentPositionKey(projectId: string, documentId: string) {
   return `${projectId}:${documentId}`;
@@ -398,6 +421,8 @@ export default function App() {
     () => localStorage.getItem("loreweave.inspector-open") !== "false",
   );
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [projectPickerQuery, setProjectPickerQuery] = useState("");
+  const [welcomeProjectQuery, setWelcomeProjectQuery] = useState("");
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [flagPickerOpen, setFlagPickerOpen] = useState(false);
   const [selectedFlagTargetId, setSelectedFlagTargetId] = useState<string | null>(null);
@@ -425,6 +450,7 @@ export default function App() {
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
+  const [newDocumentDirectoryId, setNewDocumentDirectoryId] = useState<string | null>(null);
   const [directoryName, setDirectoryName] = useState("");
   const [directoryTitleError, setDirectoryTitleError] = useState("");
   const [renameDirectoryId, setRenameDirectoryId] = useState<string | null>(null);
@@ -560,6 +586,14 @@ export default function App() {
   const [referenceRevision, setReferenceRevision] = useState(0);
   const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
   const active = documents.find((document) => document.id === activeId) ?? null;
+  const welcomeProjectMatches = useMemo(() => {
+    const query = welcomeProjectQuery.trim().toLocaleLowerCase();
+    return query ? projects.filter((item) => item.name.toLocaleLowerCase().includes(query)) : projects;
+  }, [projects, welcomeProjectQuery]);
+  const projectPickerMatches = useMemo(() => {
+    const query = projectPickerQuery.trim().toLocaleLowerCase();
+    return query ? projects.filter((item) => item.name.toLocaleLowerCase().includes(query)) : projects;
+  }, [projects, projectPickerQuery]);
   const readingBodyDocuments = useMemo(() => {
     const bodyDocuments = documents.filter((document) => document.kind === "body");
     const orderedDirectories = directories
@@ -902,13 +936,22 @@ export default function App() {
     if (!project || !activeId) return scrollTop;
     documentPositionsRef.current[documentPositionKey(project.id, activeId)] = scrollTop;
     localStorage.setItem(DOCUMENT_POSITIONS_KEY, JSON.stringify(documentPositionsRef.current));
-    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({
+    const workspace = {
       projectId: project.id,
       documentId: activeId,
       scrollTop,
       preview: mode,
-    } satisfies WorkspaceState));
+    } satisfies WorkspaceState;
+    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(workspace));
+    const workspaces = readProjectWorkspaces();
+    workspaces[project.id] = workspace;
+    localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
     return scrollTop;
+  }
+  function prioritizeProject(projectId: string) {
+    const recent = [projectId, ...readProjectRecency().filter((id) => id !== projectId)];
+    localStorage.setItem(PROJECT_RECENCY_KEY, JSON.stringify(recent));
+    setProjects((items) => orderProjectsByRecency(items));
   }
   function onPageScroll() {
     if (!project || !activeId) return;
@@ -1051,9 +1094,14 @@ export default function App() {
   async function loadProjects() {
     try {
       const items = await projectApi.listProjects();
-      setProjects(items);
+      const orderedItems = orderProjectsByRecency(items);
+      setProjects(orderedItems);
+      if (await projectApi.consumeInitialWelcomeState()) {
+        setStatus("选择一个项目继续创作，或创建新的故事世界");
+        return;
+      }
       const workspace = readWorkspaceState();
-      const restoredProject = items.find((item) => item.id === workspace?.projectId) ?? items[0];
+      const restoredProject = orderedItems.find((item) => item.id === workspace?.projectId) ?? orderedItems[0];
       if (restoredProject) await selectProject(restoredProject, workspace?.projectId === restoredProject.id ? workspace : null);
       else setStatus("创建一个项目，开始编织故事世界");
     } catch (error) {
@@ -1071,10 +1119,11 @@ export default function App() {
     ]);
     setDocuments(items);
     setDirectories(directoryItems);
-    const restoredDocument = items.find((item) => item.id === workspace?.documentId) ?? items[0] ?? null;
-    const restoredPreview = Boolean(workspace?.preview) && restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag";
+    const restoredWorkspace = workspace ?? readProjectWorkspaces()[next.id] ?? null;
+    const restoredDocument = items.find((item) => item.id === restoredWorkspace?.documentId) ?? items[0] ?? null;
+    const restoredPreview = Boolean(restoredWorkspace?.preview) && restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag";
     const restoredScroll = restoredDocument
-      ? workspace?.documentId === restoredDocument.id ? Math.max(0, workspace.scrollTop) : storedScrollTop(next.id, restoredDocument.id)
+      ? restoredWorkspace?.documentId === restoredDocument.id ? Math.max(0, restoredWorkspace.scrollTop) : storedScrollTop(next.id, restoredDocument.id)
       : 0;
     setActiveId(restoredDocument?.id ?? null);
     setPreview(restoredPreview);
@@ -1082,14 +1131,19 @@ export default function App() {
     resetNavigation(restoredDocument?.id ?? null, restoredPreview, restoredScroll);
     if (restoredDocument) {
       documentPositionsRef.current[documentPositionKey(next.id, restoredDocument.id)] = restoredScroll;
-      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: next.id, documentId: restoredDocument.id, scrollTop: restoredScroll, preview: restoredPreview } satisfies WorkspaceState));
+      const restoredState = { projectId: next.id, documentId: restoredDocument.id, scrollTop: restoredScroll, preview: restoredPreview } satisfies WorkspaceState;
+      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(restoredState));
+      const workspaces = readProjectWorkspaces();
+      workspaces[next.id] = restoredState;
+      localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
     }
+    prioritizeProject(next.id);
     setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
   }
   async function createProject() {
     if (!projectName.trim()) return;
     const created = await projectApi.createProject(projectName.trim());
-    setProjects((items) => [...items, created]);
+    setProjects((items) => orderProjectsByRecency([...items, created]));
     setProjectName("");
     setDialog(null);
     await selectProject(created);
@@ -1097,7 +1151,7 @@ export default function App() {
   async function renameProject() {
     if (!project || !projectRenameName.trim()) return;
     const renamed = await projectApi.renameProject(project.id, projectRenameName.trim());
-    setProjects((items) => items.map((item) => item.id === renamed.id ? renamed : item).sort((left, right) => left.name.localeCompare(right.name)));
+    setProjects((items) => orderProjectsByRecency(items.map((item) => item.id === renamed.id ? renamed : item)));
     setProject(renamed);
     setProjectRenameName("");
     setRenameProjectOpen(false);
@@ -1110,6 +1164,10 @@ export default function App() {
     await projectApi.deleteProject(deletedId);
     const remaining = projects.filter((item) => item.id !== deletedId);
     setProjects(remaining);
+    localStorage.setItem(PROJECT_RECENCY_KEY, JSON.stringify(readProjectRecency().filter((id) => id !== deletedId)));
+    const workspaces = readProjectWorkspaces();
+    delete workspaces[deletedId];
+    localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
     setDeleteProjectOpen(false);
     setProjectMenuOpen(false);
     setDocuments([]);
@@ -1148,7 +1206,7 @@ export default function App() {
     try {
       const restored = await projectApi.importProject(source);
       const items = await projectApi.listProjects();
-      setProjects(items);
+      setProjects(orderProjectsByRecency(items));
       setSettingsOpen(false);
       setProjectMenuOpen(false);
       await selectProject(restored);
@@ -1180,7 +1238,7 @@ export default function App() {
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setDocumentTitleError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`); return; }
     if (documents.some((document) => document.kind === documentKind && document.title === title)) { setDocumentTitleError("同一文档类型下不能使用重复标题"); return; }
     try {
-      const created = await projectApi.createDocument(project.id, title, documentKind);
+      const created = await projectApi.createDocument(project.id, title, documentKind, newDocumentDirectoryId);
       setDocuments((items) => [...items, created]);
       setActiveId(created.id);
       setPreview(false);
@@ -1188,6 +1246,7 @@ export default function App() {
       resetNavigation(created.id);
       localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: created.id, scrollTop: 0, preview: false } satisfies WorkspaceState));
       setDocumentName("");
+      setNewDocumentDirectoryId(null);
       setDocumentTitleError("");
       setDialog(null);
       setStatus("所有更改已保存");
@@ -1201,6 +1260,15 @@ export default function App() {
     await projectApi.syncDocumentReferences(projectId, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
     setReferenceRevision((revision) => revision + 1);
     void createAutomaticBackup(projectId);
+  }
+  function openDocumentDialog(directoryId: string | null = null) {
+    const directory = directoryId ? directories.find((item) => item.id === directoryId) : null;
+    setDocumentName("");
+    setDocumentTitleError("");
+    setNewDocumentDirectoryId(directory?.id ?? null);
+    if (directory) setDocumentKind(directory.kind);
+    setDirectoryContextMenu(null);
+    setDialog("document");
   }
   async function createAutomaticBackup(projectId: string, force = false) {
     if (autoBackupInProgressRef.current || (!force && !autoBackupInterval)) return;
@@ -1531,21 +1599,29 @@ export default function App() {
     setRenameDocumentError("");
     setContextMenu(null);
   }
-  function renameDocument() {
+  async function renameDocument() {
     if (!renameDocumentId || !renameTitle.trim()) return;
     const document = documents.find((item) => item.id === renameDocumentId);
     if (!document) return;
     const title = renameTitle.trim();
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setRenameDocumentError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。`); return; }
     if (documents.some((item) => item.id !== document.id && item.kind === document.kind && item.title === title)) { setRenameDocumentError("同一文档类型下不能使用重复标题。"); return; }
-    const next = { ...document, title };
-    setDocuments((items) =>
-      items.map((item) => (item.id === next.id ? next : item)),
-    );
-    scheduleSave(next);
+    const renamedDocuments = documents.map((item) => {
+      const content = document.kind === "flag" ? renameFlagTokenTitles(item.content, document.id, title) : item.content;
+      if (item.id === document.id) return { ...item, title, content };
+      return content === item.content ? item : { ...item, content };
+    });
+    const changedDocuments = renamedDocuments.filter((item, index) => item !== documents[index]);
+    setDocuments(renamedDocuments);
     setRenameDocumentId(null);
     setRenameTitle("");
     setRenameDocumentError("");
+    try {
+      await Promise.all(changedDocuments.map((item) => persistDocument(project!.id, item)));
+      setStatus("所有更改已保存");
+    } catch (error) {
+      setStatus(`保存失败：${String(error)}`);
+    }
   }
   function startDocumentDrag(event: React.PointerEvent, item: ProjectDocument) {
     if (preview || query || event.button !== 0) return;
@@ -1791,7 +1867,7 @@ export default function App() {
             </button>
             <button className="welcome-import-action" onClick={() => void importProjectBackup()}>导入项目备份</button>
           </div>
-          {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small>{projects.map((item) => <button key={item.id} onClick={() => void selectProject(item)}>{item.name}<i>›</i></button>)}</div>}
+          {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small><label className="welcome-project-search"><Search size={14} strokeWidth={1.8} /><input value={welcomeProjectQuery} onChange={(event) => setWelcomeProjectQuery(event.target.value)} placeholder="搜索项目" /></label>{welcomeProjectMatches.map((item) => <button key={item.id} onClick={() => void selectProject(item)}>{item.name}<i>›</i></button>)}{!welcomeProjectMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
         {dialog === "project" && (
           <Dialog title="创建项目" onClose={() => setDialog(null)}>
@@ -1844,11 +1920,11 @@ export default function App() {
           </div>}
         </header>
         <div className="project-switcher">
-          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => !open); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
-          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}>{projects.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); void selectProject(item); }}>{item.name}</button>)}</div>}
+          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => { if (!open) setProjectPickerQuery(""); return !open; }); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
+          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); void selectProject(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
         <div className="create">
-          <button onClick={() => { setDocumentTitleError(""); setDialog("document"); }}>＋　新建文档</button>
+          <button onClick={() => openDocumentDialog()}>＋　新建文档</button>
         </div>
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -1954,7 +2030,7 @@ export default function App() {
                     const directoryCollapsed = collapsedDirectories.has(directory.id);
                     return <div key={directory.id} data-directory-dropzone data-directory-sort-id={directory.id} data-directory-kind={kind.value} data-directory-id={directory.id} className={`directory-node ${dragOverDirectoryId === directory.id ? "is-directory-drop-target" : ""} ${draggedDirectoryId === directory.id ? "is-directory-dragging" : ""} ${dragOverDirectorySortId === directory.id ? "is-directory-sort-target" : ""}`}>
                       <div className="directory-heading">
-                        <button onContextMenu={(event) => { if (preview) return; event.preventDefault(); setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu({ directoryId: directory.id, x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 74) }); }} onClick={() => setCollapsedDirectories((current) => { const next = new Set(current); next.has(directory.id) ? next.delete(directory.id) : next.add(directory.id); return next; })}>
+                        <button onContextMenu={(event) => { if (preview) return; event.preventDefault(); setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu({ directoryId: directory.id, x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 112) }); }} onClick={() => setCollapsedDirectories((current) => { const next = new Set(current); next.has(directory.id) ? next.delete(directory.id) : next.add(directory.id); return next; })}>
                           {directoryCollapsed ? <Folder size={15} /> : <FolderOpen size={15} />}<span>{directory.title}</span><small>{directoryEntries.length}</small>{!preview && !query && <i className="directory-drag-handle" title="拖动以调整目录顺序" onPointerDown={(event) => startDirectoryDrag(event, directory)}><GripVertical size={14} strokeWidth={1.7} /></i>}
                         </button>
                       </div>
@@ -2079,7 +2155,7 @@ export default function App() {
             }}
           >
             <article>
-              <div className="tag">{kindLabel(active.kind)}</div>
+              <div className={`tag kind-${active.kind}`}>{kindLabel(active.kind)}</div>
               <div className="document-heading">
                 <button
                   className="document-icon-trigger"
@@ -2145,7 +2221,7 @@ export default function App() {
                           key={color.value}
                           title={color.label}
                           className={
-                            active.iconColor === color.value ? "active" : ""
+                            `icon-color-swatch icon-color-${color.value.replace("#", "")}${active.iconColor === color.value ? " active" : ""}`
                           }
                           style={
                             {
@@ -2215,7 +2291,7 @@ export default function App() {
               </section>}
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
-                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span><small className="backlink-count">{countReferenceOccurrences(active.content, document.id) + countManualDocumentLinkOccurrences(active.content, document.id)} 次</small></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
               </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
@@ -2343,6 +2419,7 @@ export default function App() {
       )}
       {directoryContextMenu && (
         <div className="document-context-menu directory-context-menu" style={{ left: directoryContextMenu.x, top: directoryContextMenu.y }} onClick={(event) => event.stopPropagation()}>
+          <button onClick={() => openDocumentDialog(directoryContextMenu.directoryId)}>＋　新建文档</button>
           <button onClick={() => beginRenameDirectory(directoryContextMenu.directoryId)}>重命名目录</button>
           <button className="danger" onClick={() => { setDeleteDirectoryId(directoryContextMenu.directoryId); setDirectoryContextMenu(null); }}>删除目录及文档</button>
         </div>
@@ -2376,7 +2453,7 @@ export default function App() {
         </div>
       )}
       {dialog === "document" && (
-        <Dialog title="新建文档" onClose={() => setDialog(null)}>
+        <Dialog title="新建文档" onClose={() => { setDialog(null); setNewDocumentDirectoryId(null); }}>
           <input
             autoFocus
             value={documentName}
@@ -2386,9 +2463,8 @@ export default function App() {
           />
           <select
             value={documentKind}
-            onChange={(event) =>
-              setDocumentKind(event.target.value as DocumentKind)
-            }
+            disabled={Boolean(newDocumentDirectoryId)}
+            onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}
           >
             {kinds.map((kind) => (
               <option key={kind.value} value={kind.value}>
@@ -2418,6 +2494,7 @@ export default function App() {
           <select value={documentKind} onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}>
             {kinds.map((kind) => <option key={kind.value} value={kind.value}>{kind.label}</option>)}
           </select>
+          {newDocumentDirectoryId && <small className="create-document-directory-hint">将创建在“{directories.find((item) => item.id === newDocumentDirectoryId)?.title ?? "当前目录"}”中</small>}
           {directoryTitleError && <p className="form-error">{directoryTitleError}</p>}
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>

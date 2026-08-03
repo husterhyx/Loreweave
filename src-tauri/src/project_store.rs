@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tauri::Manager;
+use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -28,29 +29,87 @@ pub struct ImageAsset { pub id: String, pub path: String }
 #[serde(rename_all = "camelCase")]
 struct BackupManifest { format: String, version: u8, project_name: String }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct InitializationRecord {
+    #[serde(default)]
+    app_version: String,
+    #[serde(default)]
+    initialized_at: u64,
+    #[serde(default)]
+    bundled_projects: Vec<String>,
+    #[serde(default)]
+    welcome_shown: bool,
+}
+
 const BACKUP_MANIFEST_ENTRY: &str = "loreweave-backup.json";
 const BACKUP_FORMAT: &str = "loreweave-project";
 const BACKUP_VERSION: u8 = 1;
 const AUTO_BACKUP_DIRECTORY: &str = "backups";
 const MAX_AUTO_BACKUP_COUNT: usize = 30;
+const INITIALIZATION_RECORD_FILE: &str = "initialization.json";
+const BUNDLED_PROJECTS: [&str; 2] = ["example-project", "help-project"];
+static RESOURCE_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn configure_resource_directory(app: &tauri::AppHandle) {
+    if let Ok(path) = app.path().resource_dir() {
+        let _ = RESOURCE_DIRECTORY.set(path);
+    }
+}
+
+fn bundled_resources_root() -> PathBuf {
+    if cfg!(debug_assertions) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
+    } else {
+        RESOURCE_DIRECTORY.get().cloned().unwrap_or_default()
+    }
+}
+
+fn bundled_project_source(project_id: &str) -> Option<PathBuf> {
+    let root = bundled_resources_root();
+    [root.join(project_id), root.join("resources").join(project_id)]
+        .into_iter()
+        .find(|path| path.join("project.json").is_file() && path.join("loreweave.sqlite").is_file())
+}
+
+fn initialize_bundled_projects(root: &Path) -> Result<(), String> {
+    let record_path = root.parent().ok_or("Loreweave data directory is unavailable")?.join(INITIALIZATION_RECORD_FILE);
+    if record_path.is_file() { return Ok(()); }
+
+    let mut bundled_projects = Vec::new();
+    if !contains_projects(root)? {
+        for project_id in BUNDLED_PROJECTS {
+            let target = root.join(project_id);
+            if target.exists() {
+                bundled_projects.push(project_id.to_string());
+                continue;
+            }
+            if let Some(source) = bundled_project_source(project_id) {
+                copy_directory_recursively(&source, &target)?;
+                bundled_projects.push(project_id.to_string());
+            }
+        }
+    }
+    let initialized_at = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_secs();
+    let record = InitializationRecord { app_version: env!("CARGO_PKG_VERSION").to_string(), initialized_at, bundled_projects, welcome_shown: false };
+    fs::write(record_path, serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    Ok(())
+}
 
 fn projects_root() -> Result<PathBuf, String> {
-    let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
-    let development_root = workspace.join("local-projects");
     let root = if cfg!(debug_assertions) {
+        let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
+        let development_root = workspace.join("local-projects");
         let legacy_root = tauri_directory.join("local-projects");
         if !development_root.exists() && legacy_root.exists() { fs::rename(&legacy_root, &development_root).map_err(|error| error.to_string())?; }
         development_root
     } else {
         let app_data = std::env::var_os("APPDATA").ok_or("Windows application data directory is unavailable")?;
-        let installed_root = PathBuf::from(app_data).join("Loreweave").join("local-projects");
-        if !contains_projects(&installed_root)? && contains_projects(&development_root)? {
-            copy_directory_recursively(&development_root, &installed_root)?;
-        }
-        installed_root
+        PathBuf::from(app_data).join("Loreweave").join("local-projects")
     };
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    initialize_bundled_projects(&root)?;
     Ok(root)
 }
 fn contains_projects(path: &Path) -> Result<bool, String> {
@@ -76,6 +135,20 @@ fn copy_directory_recursively(source: &Path, destination: &Path) -> Result<(), S
 #[tauri::command]
 pub fn projects_root_path() -> Result<String, String> {
     Ok(projects_root()?.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn consume_initial_welcome_state() -> Result<bool, String> {
+    let root = projects_root()?;
+    let record_path = root.parent().ok_or("Loreweave data directory is unavailable")?.join(INITIALIZATION_RECORD_FILE);
+    let mut record = match fs::read_to_string(&record_path) {
+        Ok(raw) => serde_json::from_str::<InitializationRecord>(&raw).map_err(|error| error.to_string())?,
+        Err(_) => return Ok(false),
+    };
+    if record.welcome_shown { return Ok(false); }
+    record.welcome_shown = true;
+    fs::write(record_path, serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 fn project_path(id: &str) -> Result<PathBuf, String> { if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
 fn database_path(id: &str) -> Result<PathBuf, String> { Ok(project_path(id)?.join("loreweave.sqlite")) }
@@ -416,17 +489,21 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn create_document(project_id: String, title: String, kind: String) -> Result<Document, String> {
+pub fn create_document(project_id: String, title: String, kind: String, directory_id: Option<String>) -> Result<Document, String> {
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let connection = open_database(&project_id)?;
     let title = normalized_document_title(&title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE kind = ?1 AND title = ?2)", params![&kind, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
     if duplicate { return Err("A document with this title already exists in this type".into()); }
+    if let Some(ref id) = directory_id {
+        let matches_kind: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1 AND kind = ?2)", params![id, &kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !matches_kind { return Err("Invalid directory".into()); }
+    }
     let id = Uuid::new_v4().to_string();
-    let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
+    let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1 AND directory_id IS ?2", params![&kind, &directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
     let icon = default_icon(&kind).to_string();
-    connection.execute("INSERT INTO documents (id, title, kind, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)", params![&id, &title, &kind, &icon, order]).map_err(|error| error.to_string())?;
-    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id: None, sort_order: order, updated_at: "刚刚".into() })
+    connection.execute("INSERT INTO documents (id, title, kind, icon, directory_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![&id, &title, &kind, &icon, &directory_id, order]).map_err(|error| error.to_string())?;
+    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id, sort_order: order, updated_at: "刚刚".into() })
 }
 
 #[tauri::command]

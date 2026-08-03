@@ -1,6 +1,6 @@
 [package]
 name = "loreweave"
-version = "0.1.1"
+version = "1.0.0"
 description = "A local-first rich-text editor for story creation"
 authors = ["Loreweave"]
 edition = "2021"

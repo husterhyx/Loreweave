@@ -172,6 +172,22 @@ export function removeFlagReferences(content: string, flagId: string): string {
   }
 }
 
+export function renameFlagTokenTitles(content: string, flagId: string, title: string): string {
+  if (!extractFlagReferences(content).some((reference) => reference.targetId === flagId)) return content;
+  try {
+    const transform = (node: ContentNode): ContentNode => {
+      const attrs = node.type === "flagToken" && node.attrs?.targetId === flagId
+        ? { ...node.attrs, title }
+        : node.attrs;
+      const children = node.content?.map(transform);
+      return { ...node, ...(attrs ? { attrs } : {}), ...(children ? { content: children } : {}) };
+    };
+    return JSON.stringify(transform(JSON.parse(content)));
+  } catch {
+    return content;
+  }
+}
+
 export function removeFlagSetupAndPayoffs(content: string, flagId: string, setupTokenId: string | null, removeFirstLegacySetup = false, removePayoffs = false): string {
   try {
     let removedLegacySetup = false;

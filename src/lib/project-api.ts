@@ -25,6 +25,7 @@ export type ImageAsset = { id: string; path: string };
 
 export const projectApi = {
   projectsRootPath: () => invoke<string>("projects_root_path"),
+  consumeInitialWelcomeState: () => invoke<boolean>("consume_initial_welcome_state"),
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string) => invoke<Project>("create_project", { name }),
   exportProject: (projectId: string, destination: string) => invoke<void>("export_project", { projectId, destination }),
@@ -36,7 +37,7 @@ export const projectApi = {
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
   listDirectories: (projectId: string) => invoke<ProjectDirectory[]>("list_directories", { projectId }),
-  createDocument: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDocument>("create_document", { projectId, title, kind }),
+  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null) => invoke<ProjectDocument>("create_document", { projectId, title, kind, directoryId }),
   createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
   renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
   saveDocument: (projectId: string, document: ProjectDocument) => invoke<string>("save_document", { projectId, document }),

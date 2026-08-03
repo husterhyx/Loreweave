@@ -5,8 +5,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            project_store::configure_resource_directory(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             project_store::projects_root_path,
+            project_store::consume_initial_welcome_state,
             project_store::list_projects,
             project_store::create_project,
             project_store::export_project,

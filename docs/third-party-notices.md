@@ -1,0 +1,14 @@
+# 第三方组件说明
+
+Loreweave 使用开源软件组件构建。各组件的版权、许可条件与公告以其各自仓库和发行包中的许可证文件为准。
+
+主要直接依赖包括：
+
+- [Tauri](https://tauri.app/)：桌面应用框架
+- [React](https://react.dev/)：用户界面框架
+- [TipTap](https://tiptap.dev/)：富文本编辑器框架
+- [Vite](https://vite.dev/)：前端构建工具
+- [Lucide](https://lucide.dev/)：图标库
+- [rusqlite](https://github.com/rusqlite/rusqlite)：SQLite Rust 绑定
+
+完整依赖版本由 `package-lock.json` 和 `src-tauri/Cargo.lock` 锁定。发布二进制版本前，应在相应依赖的许可证变更时更新本说明。

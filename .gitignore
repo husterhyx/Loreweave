@@ -18,3 +18,4 @@ src-tauri/gen/
 
 # Local editor settings
 .idea/workspace.xml
+.idea/dataSources.xml

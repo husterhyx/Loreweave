@@ -57,6 +57,12 @@ pub fn configure_resource_directory(app: &tauri::AppHandle) {
     }
 }
 
+pub fn configure_asset_protocol_scope(app: &tauri::AppHandle) {
+    if let Ok(root) = projects_root() {
+        let _ = app.asset_protocol_scope().allow_directory(root, true);
+    }
+}
+
 fn bundled_resources_root() -> PathBuf {
     if cfg!(debug_assertions) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
@@ -181,6 +187,15 @@ fn save_image_bytes(project_id: &str, bytes: &[u8], extension: &str) -> Result<I
     fs::write(&path, bytes).map_err(|error| error.to_string())?;
     Ok(ImageAsset { id, path: path.to_string_lossy().to_string() })
 }
+
+fn normalize_image_extension(extension: &str) -> Result<String, String> {
+    let extension = extension.trim().trim_start_matches('.').to_lowercase();
+    if ["png", "jpg", "jpeg", "gif", "webp", "avif"].contains(&extension.as_str()) {
+        Ok(extension)
+    } else {
+        Err("Unsupported image type".into())
+    }
+}
 fn collect_image_asset_ids(value: &serde_json::Value, asset_ids: &mut HashSet<String>) {
     match value {
         serde_json::Value::Object(object) => {
@@ -209,7 +224,10 @@ fn cleanup_unused_image_assets(project_id: &str, connection: &Connection) -> Res
         let path = entry.map_err(|error| error.to_string())?.path();
         if !path.is_file() { continue; }
         let Some(asset_id) = path.file_stem().and_then(|value| value.to_str()) else { continue; };
-        if !referenced_asset_ids.contains(asset_id) { fs::remove_file(path).map_err(|error| error.to_string())?; }
+        let recently_imported = fs::metadata(&path).and_then(|metadata| metadata.modified())
+            .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|elapsed| elapsed < Duration::from_secs(60));
+        if !referenced_asset_ids.contains(asset_id) && !recently_imported { fs::remove_file(path).map_err(|error| error.to_string())?; }
     }
     Ok(())
 }
@@ -290,6 +308,26 @@ pub fn import_local_image(project_id: String, source_path: String) -> Result<Ima
     let extension = image_extension(&source)?;
     let bytes = fs::read(source).map_err(|error| error.to_string())?;
     save_image_bytes(&project_id, &bytes, &extension)
+}
+
+#[tauri::command]
+pub fn import_image_bytes(project_id: String, bytes: Vec<u8>, extension: String) -> Result<ImageAsset, String> {
+    if bytes.is_empty() { return Err("Image data is empty".into()); }
+    let extension = normalize_image_extension(&extension)?;
+    save_image_bytes(&project_id, &bytes, &extension)
+}
+
+#[tauri::command]
+pub fn list_image_assets(project_id: String) -> Result<Vec<ImageAsset>, String> {
+    let mut assets = Vec::new();
+    for entry in fs::read_dir(assets_path(&project_id)?).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if !path.is_file() || image_extension(&path).is_err() { continue; }
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()).filter(|value| !value.is_empty()) else { continue; };
+        assets.push(ImageAsset { id: id.to_string(), path: path.to_string_lossy().to_string() });
+    }
+    assets.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(assets)
 }
 
 #[tauri::command]

@@ -22,6 +22,7 @@ export type ProjectDirectory = {
   documentCount: number;
 };
 export type ImageAsset = { id: string; path: string };
+export type ImportedImage = { src: string; assetId: string; title: string };
 
 export const projectApi = {
   projectsRootPath: () => invoke<string>("projects_root_path"),
@@ -32,6 +33,8 @@ export const projectApi = {
   createAutoBackup: (projectId: string, keepCount: number) => invoke<string>("create_auto_backup", { projectId, keepCount }),
   importProject: (sourcePath: string) => invoke<Project>("import_project", { sourcePath }),
   importLocalImage: (projectId: string, sourcePath: string) => invoke<ImageAsset>("import_local_image", { projectId, sourcePath }),
+  importImageBytes: (projectId: string, bytes: number[], extension: string) => invoke<ImageAsset>("import_image_bytes", { projectId, bytes, extension }),
+  listImageAssets: (projectId: string) => invoke<ImageAsset[]>("list_image_assets", { projectId }),
   importRemoteImage: (projectId: string, url: string) => invoke<ImageAsset>("import_remote_image", { projectId, url }),
   renameProject: (projectId: string, name: string) => invoke<Project>("rename_project", { projectId, name }),
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),

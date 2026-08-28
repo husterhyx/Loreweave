@@ -71,6 +71,8 @@ import {
   type ProjectDirectory,
   type Project,
   type ProjectDocument,
+  type ImageAsset,
+  type ImportedImage,
 } from "../lib/project-api";
 
 const kinds: { value: DocumentKind; label: string }[] = [
@@ -250,6 +252,34 @@ const autoSaveDelayOptions = [
   { value: 1000, label: "舒缓（1 秒）" },
   { value: 2000, label: "节省写入（2 秒）" },
 ];
+const imageMimeExtensions: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif" };
+function imageExtensionForFile(file: File) {
+  const fromName = file.name.match(/\.(png|jpe?g|gif|webp|avif)$/i)?.[1]?.toLowerCase();
+  return fromName === "jpeg" ? "jpg" : fromName ?? imageMimeExtensions[file.type] ?? null;
+}
+function hydrateDocumentImageSources(documents: ProjectDocument[], assets: ImageAsset[]) {
+  const sourceByAssetId = new Map(assets.map((asset) => [asset.id, convertFileSrc(asset.path)]));
+  return documents.map((document) => {
+    try {
+      const content = JSON.parse(document.content) as unknown;
+      let changed = false;
+      const visit = (value: unknown) => {
+        if (Array.isArray(value)) { value.forEach(visit); return; }
+        if (!value || typeof value !== "object") return;
+        const node = value as Record<string, unknown>;
+        const attrs = node.attrs;
+        if (node.type === "image" && attrs && typeof attrs === "object") {
+          const imageAttributes = attrs as Record<string, unknown>;
+          const source = typeof imageAttributes.assetId === "string" ? sourceByAssetId.get(imageAttributes.assetId) : null;
+          if (source && imageAttributes.src !== source) { imageAttributes.src = source; changed = true; }
+        }
+        Object.values(node).forEach(visit);
+      };
+      visit(content);
+      return changed ? { ...document, content: JSON.stringify(content) } : document;
+    } catch { return document; }
+  });
+}
 const autoBackupIntervalOptions = [
   { value: 0, label: "关闭" },
   { value: 15 * 60 * 1000, label: "每 15 分钟" },
@@ -1113,10 +1143,12 @@ export default function App() {
     await flushPendingSave();
     setProject(next);
     setStatus("正在读取文档…");
-    const [items, directoryItems] = await Promise.all([
+    const [rawItems, directoryItems, imageAssets] = await Promise.all([
       projectApi.listDocuments(next.id),
       projectApi.listDirectories(next.id),
+      projectApi.listImageAssets(next.id),
     ]);
+    const items = hydrateDocumentImageSources(rawItems, imageAssets);
     setDocuments(items);
     setDirectories(directoryItems);
     const restoredWorkspace = workspace ?? readProjectWorkspaces()[next.id] ?? null;
@@ -1365,6 +1397,45 @@ export default function App() {
       requestImageInsert(convertFileSrc(asset.path), asset.id, "本地图片");
     } catch (error) {
       setImageError(`导入图片失败 ${String(error)}`);
+    }
+  }
+  async function importImageFiles(files: File[]): Promise<ImportedImage[]> {
+    if (!project || !files.length) return [];
+    try {
+      setImageError("");
+      setStatus("正在导入图片…");
+      const imported: ImportedImage[] = [];
+      for (const file of files) {
+        const extension = imageExtensionForFile(file);
+        if (!extension) throw new Error("仅支持 PNG、JPG、GIF、WEBP 或 AVIF 图片");
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const asset = await projectApi.importImageBytes(project.id, bytes, extension);
+        imported.push({ src: convertFileSrc(asset.path), assetId: asset.id, title: file.name || "粘贴图片" });
+      }
+      setStatus(imported.length === 1 ? "图片已插入" : `${imported.length} 张图片已插入`);
+      return imported;
+    } catch (error) {
+      setImageError(`导入图片失败：${String(error)}`);
+      setStatus("图片导入失败");
+      return [];
+    }
+  }
+  async function importImageUrls(urls: string[]): Promise<ImportedImage[]> {
+    if (!project || !urls.length) return [];
+    try {
+      setImageError("");
+      setStatus("正在获取图片…");
+      const imported: ImportedImage[] = [];
+      for (const url of urls) {
+        const asset = await projectApi.importRemoteImage(project.id, url);
+        imported.push({ src: convertFileSrc(asset.path), assetId: asset.id, title: "粘贴图片副本" });
+      }
+      setStatus(imported.length === 1 ? "图片已插入" : `${imported.length} 张图片已插入`);
+      return imported;
+    } catch (error) {
+      setImageError(`获取图片失败：${String(error)}`);
+      setStatus("图片导入失败");
+      return [];
     }
   }
   async function createDirectory() {
@@ -2252,6 +2323,8 @@ export default function App() {
                 onFlagInserted={() => setFlagInsertRequest(null)}
                 imageInsertRequest={imageInsertRequest}
                 onImageInserted={() => setImageInsertRequest(null)}
+                onImageFiles={importImageFiles}
+                onImageUrls={importImageUrls}
                 flagFocusRequest={flagFocusRequest}
                 onFlagFocused={() => setFlagFocusRequest(null)}
                 searchFocusRequest={searchFocusRequest}

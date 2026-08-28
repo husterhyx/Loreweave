@@ -7,6 +7,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             project_store::configure_resource_directory(app.handle());
+            project_store::configure_asset_protocol_scope(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -18,6 +19,8 @@ pub fn run() {
             project_store::create_auto_backup,
             project_store::import_project,
             project_store::import_local_image,
+            project_store::import_image_bytes,
+            project_store::list_image_assets,
             project_store::import_remote_image,
             project_store::rename_project,
             project_store::delete_project,

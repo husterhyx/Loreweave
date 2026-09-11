@@ -18,7 +18,7 @@ import { StoryImage } from "./StoryImage";
 import { Spoiler } from "./Spoiler";
 import type { ImportedImage } from "../lib/project-api";
 
-type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -257,15 +257,31 @@ export default function RichEditor({ documentId, content, preview, spacing, text
   useEffect(() => {
     if (!editor || !flagFocusRequest || handledFlagFocusRef.current === flagFocusRequest.id) return;
     let position: number | null = null;
+    let occurrenceIndex = 0;
     editor.state.doc.descendants((node, offset) => {
-      if (node.type.name === "flagToken" && node.attrs.tokenId === flagFocusRequest.tokenId) {
-        position = offset;
-        return false;
+      if (position !== null) return false;
+      if (node.type.name === "flagToken") {
+        const isRequestedToken = flagFocusRequest.tokenId && node.attrs.tokenId === flagFocusRequest.tokenId;
+        const isRequestedLegacyOccurrence = !flagFocusRequest.tokenId && occurrenceIndex === flagFocusRequest.occurrenceIndex && node.attrs.targetId === flagFocusRequest.targetId;
+        if (isRequestedToken || isRequestedLegacyOccurrence) {
+          position = offset;
+          return false;
+        }
+        occurrenceIndex += 1;
+      }
+      for (const mark of node.marks) {
+        if (mark.type.name !== "flagReference") continue;
+        const isRequestedLegacyOccurrence = !flagFocusRequest.tokenId && occurrenceIndex === flagFocusRequest.occurrenceIndex && mark.attrs.targetId === flagFocusRequest.targetId;
+        if (isRequestedLegacyOccurrence) {
+          position = offset;
+          return false;
+        }
+        occurrenceIndex += 1;
       }
       return true;
     });
     if (position !== null) {
-      editor.chain().focus().setTextSelection(position).run();
+      editor.chain().focus().setTextSelection(position).scrollIntoView().run();
       window.requestAnimationFrame(() => {
         const token = Array.from(editorRootRef.current?.querySelectorAll<HTMLElement>("[data-flag-token-id]") ?? []).find((element) => element.dataset.flagTokenId === flagFocusRequest.tokenId);
         token?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });

@@ -64,6 +64,7 @@ import RichEditor from "../components/RichEditor";
 import { countReferenceOccurrences, extractReferenceIds, removeDocumentReferences } from "../components/DocumentReference";
 import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds, removeManualDocumentLinks } from "../components/ManualLink";
 import { extractFlagReferenceContexts, extractFlagReferences, removeFlagReferences, removeFlagSetupAndPayoffs, renameFlagTokenTitles } from "../components/FlagReference";
+import { compareVersions, documentCharacterCount, documentOutline, documentPreviewPayload, documentSearchText, searchSnippet, type OutlineItem, type PreviewPayload, type PreviewPart } from "../lib/content-utils";
 import {
   projectApi,
   type Backlink,
@@ -198,10 +199,7 @@ const MAX_DOCUMENT_TITLE_LENGTH = 20;
 const PREVIEW_BOUNDARY_WHEEL_DISTANCE = 1000;
 const PREVIEW_BOUNDARY_KEY_ATTEMPTS = 2;
 const PREVIEW_BOUNDARY_IDLE_MS = 520;
-type PreviewPart = { type: "text" | "image"; value: string };
-type PreviewPayload = { text: string; parts: PreviewPart[] };
 type SearchResult = { document: ProjectDocument; snippet: string };
-type OutlineItem = { index: number; level: 1 | 2; title: string };
 type SettingsTab = "appearance" | "writing" | "storage" | "about" | "ai";
 type ThemeMode = "dark" | "light" | "auto";
 type UpdateInfo = { version: string; title: string; url: string; publishedAt: string; notes: string };
@@ -291,105 +289,9 @@ const AUTO_BACKUP_LAST_RUN_KEY = "loreweave.auto-backup-last-run";
 const UPDATE_CHECK_LAST_RUN_KEY = "loreweave.update-check-last-run";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/husterhyx/Loreweave/releases/latest";
-function compareVersions(left: string, right: string) {
-  const parse = (version: string) => version.replace(/^v/i, "").split(/[.+-]/).map((part) => Number.parseInt(part, 10) || 0);
-  const leftParts = parse(left);
-  const rightParts = parse(right);
-  const length = Math.max(leftParts.length, rightParts.length);
-  for (let index = 0; index < length; index += 1) {
-    const difference = (leftParts[index] ?? 0) - (rightParts[index] ?? 0);
-    if (difference) return difference;
-  }
-  return 0;
-}
 function updatePublishedLabel(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "发布日期未知" : date.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
-}
-
-function documentPreviewPayload(
-  content: string,
-  characterLimit = DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT,
-) : PreviewPayload {
-  try {
-    const textOf = (node: { text?: string; content?: unknown[] }): string => node.text ?? node.content?.map((child) => textOf(child as { text?: string; content?: unknown[] })).join("") ?? "";
-    const root = JSON.parse(content) as { content?: { type?: string; attrs?: { src?: unknown }; text?: string; content?: unknown[] }[] };
-    const segments: PreviewPart[] = [];
-    for (const node of root.content ?? []) {
-      if (node.type === "image" && typeof node.attrs?.src === "string") segments.push({ type: "image", value: node.attrs.src });
-      else {
-        const text = textOf(node).replace(/\s+/g, " ").trim();
-        if (text) segments.push({ type: "text", value: text });
-      }
-      if (segments.length >= 3) break;
-    }
-    let remainingCharacters = characterLimit;
-    const parts = segments.flatMap((segment) => {
-      if (segment.type === "image") return [segment];
-      if (remainingCharacters <= 0) return [];
-      const value = segment.value.length > remainingCharacters ? `${segment.value.slice(0, remainingCharacters).trimEnd()}…` : segment.value;
-      remainingCharacters -= segment.value.length;
-      return value ? [{ type: "text" as const, value }] : [];
-    });
-    return { text: parts.filter((part) => part.type === "text").map((part) => part.value).join("\n"), parts };
-  } catch {
-    const preview = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 3).join("\n");
-    const text = preview.length > characterLimit ? `${preview.slice(0, characterLimit).trimEnd()}…` : preview;
-    return { text, parts: text ? [{ type: "text", value: text }] : [] };
-  }
-}
-
-function documentSearchText(content: string) {
-  try {
-    const parts: string[] = [];
-    const visit = (node: { type?: string; text?: unknown; attrs?: { title?: unknown }; content?: unknown[] }) => {
-      if (typeof node.text === "string") parts.push(node.text);
-      if (node.type === "flagToken" && typeof node.attrs?.title === "string") parts.push(node.attrs.title);
-      node.content?.forEach((child) => visit(child as { type?: string; text?: unknown; attrs?: { title?: unknown }; content?: unknown[] }));
-    };
-    visit(JSON.parse(content));
-    return parts.join(" ").replace(/\s+/g, " ").trim();
-  } catch {
-    return content.replace(/\s+/g, " ").trim();
-  }
-}
-
-function documentOutline(content: string): OutlineItem[] {
-  try {
-    const outline: OutlineItem[] = [];
-    const textOf = (node: { text?: unknown; content?: unknown[] }): string =>
-      typeof node.text === "string"
-        ? node.text
-        : (node.content ?? [])
-            .map((child) => textOf(child as { text?: unknown; content?: unknown[] }))
-            .join("");
-    const visit = (node: { type?: unknown; attrs?: { level?: unknown }; content?: unknown[]; text?: unknown }) => {
-      if (
-        node.type === "heading" &&
-        (node.attrs?.level === 1 || node.attrs?.level === 2)
-      ) {
-        const title = textOf(node).replace(/\s+/g, " ").trim();
-        outline.push({
-          index: outline.length,
-          level: node.attrs.level,
-          title: title || "未命名标题",
-        });
-      }
-      node.content?.forEach((child) =>
-        visit(child as { type?: unknown; attrs?: { level?: unknown }; content?: unknown[]; text?: unknown }),
-      );
-    };
-    visit(JSON.parse(content));
-    return outline;
-  } catch {
-    return [];
-  }
-}
-
-function searchSnippet(text: string, index: number, length: number) {
-  const start = Math.max(0, index - 26);
-  const end = Math.min(text.length, index + length + 54);
-  return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
 function SearchHighlight({ text, query }: { text: string; query: string }) {
@@ -427,20 +329,6 @@ function statusTone(status: string) {
   return status === "所有更改已保存" ? "is-saved" : "";
 }
 
-function documentCharacterCount(content: string) {
-  try {
-    const countText = (node: unknown): number => {
-      if (!node || typeof node !== "object") return 0;
-      const current = node as { text?: unknown; content?: unknown[] };
-      const ownText = typeof current.text === "string" ? current.text.replace(/\s/g, "").length : 0;
-      return ownText + (Array.isArray(current.content) ? current.content.reduce<number>((total, child) => total + countText(child), 0) : 0);
-    };
-    return countText(JSON.parse(content));
-  } catch {
-    return content.replace(/\s/g, "").length;
-  }
-}
-
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -465,7 +353,7 @@ export default function App() {
   const [imageError, setImageError] = useState("");
   const [imageInsertRequest, setImageInsertRequest] = useState<{ id: number; src: string; assetId: string | null; title: string } | null>(null);
   const [imageInsertSequence, setImageInsertSequence] = useState(0);
-  const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string } | null>(null);
+  const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null>(null);
   const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; previewParts: PreviewPart[]; x: number; y: number } | null>(null);
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
@@ -1604,6 +1492,11 @@ export default function App() {
     flagFocusSequenceRef.current += 1;
     setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId });
   }
+  function focusBodyFlagReference(targetId: string, tokenId: string | null, occurrenceIndex: number) {
+    setInspectorPreview(null);
+    flagFocusSequenceRef.current += 1;
+    setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId, targetId, occurrenceIndex });
+  }
   function showInspectorPreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, preview: string | PreviewPayload) {
     const bounds = event.currentTarget.getBoundingClientRect();
     const previewWidth = Math.min(270, window.innerWidth - 24);
@@ -2377,7 +2270,7 @@ export default function App() {
                 <h2>⚑　Flag <small>{activeBodyFlags.length}</small></h2>
                 <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
                 {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} onClick={() => { setInspectorPreview(null); navigateToDocument(target.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
+                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} title="定位到正文中的 Flag 引用" onClick={() => focusBodyFlagReference(target.id, occurrence.tokenId, index)} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
               </section> : null}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>

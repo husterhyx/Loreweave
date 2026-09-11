@@ -8,6 +8,7 @@
 - [ ] 更新 README、开发路线图和本次 Release Notes。
 - [ ] 检查 `git status`，确认不包含 `local-projects/`、`.env`、IDEA 本地数据源或构建产物。
 - [ ] 执行 `npm run build`。
+- [ ] 执行 `npm test` 和 `cd src-tauri && cargo test`。
 - [ ] 在 `src-tauri/` 执行 `cargo check`。
 - [ ] 完成核心回归：创建/删除项目，写入文档，自动与手动链接，Flag，图片，搜索，备份和导入导出。
 
@@ -31,4 +32,3 @@
 - [ ] 记录发布标签、安装包 SHA-256 与发布时间。
 - [ ] 备份本地测试项目并确认导入恢复成功。
 - [ ] 观察用户反馈与崩溃/错误日志，必要时发布修复版本。
-

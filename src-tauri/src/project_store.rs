@@ -50,6 +50,8 @@ const MAX_AUTO_BACKUP_COUNT: usize = 30;
 const INITIALIZATION_RECORD_FILE: &str = "initialization.json";
 const BUNDLED_PROJECTS: [&str; 2] = ["example-project", "help-project"];
 static RESOURCE_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(test)]
+static TEST_PROJECTS_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn configure_resource_directory(app: &tauri::AppHandle) {
     if let Ok(path) = app.path().resource_dir() {
@@ -103,6 +105,11 @@ fn initialize_bundled_projects(root: &Path) -> Result<(), String> {
 }
 
 fn projects_root() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(root) = TEST_PROJECTS_ROOT.get() {
+        fs::create_dir_all(root).map_err(|error| error.to_string())?;
+        return Ok(root.clone());
+    }
     let root = if cfg!(debug_assertions) {
         let tauri_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let workspace = tauri_directory.parent().ok_or("Workspace root not found")?.to_path_buf();
@@ -642,4 +649,105 @@ pub fn reorder_directories(project_id: String, kind: String, directory_ids: Vec<
     }
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content_with_asset(asset_id: &str) -> String {
+        serde_json::json!({
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [{ "type": "text", "text": "正文" }]
+            }, {
+                "type": "image",
+                "attrs": { "assetId": asset_id, "src": "asset://image.png" }
+            }]
+        }).to_string()
+    }
+
+    #[test]
+    fn validates_titles_and_default_icons() {
+        assert_eq!(normalized_document_title("  第一章  ").unwrap(), "第一章");
+        assert!(normalized_document_title("   ").is_err());
+        assert!(normalized_document_title("一".repeat(MAX_DOCUMENT_TITLE_LENGTH + 1).as_str()).is_err());
+        assert_eq!(default_icon("setting"), "notebook-pen");
+        assert_eq!(default_icon("body"), "file-text");
+        assert_eq!(default_icon("flag"), "flag");
+    }
+
+    #[test]
+    fn collects_image_asset_ids_from_nested_content() {
+        let ids = image_asset_ids_from_content(&serde_json::json!({
+            "content": [
+                { "attrs": { "assetId": "a" } },
+                { "content": [{ "attrs": { "assetId": "b" } }, { "attrs": { "assetId": "a" } }] }
+            ]
+        }).to_string());
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("a"));
+        assert!(ids.contains("b"));
+        assert!(image_asset_ids_from_content("not json").is_empty());
+    }
+
+    #[test]
+    fn project_document_reference_image_and_backup_flow_round_trips() {
+        let root = std::env::temp_dir().join(format!("loreweave-test-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&root);
+        TEST_PROJECTS_ROOT.set(root.clone()).expect("test root should only be set once");
+
+        let project = create_project("  测试项目  ".into()).expect("project should be created");
+        assert_eq!(project.name, "测试项目");
+        assert_eq!(list_projects().unwrap().len(), 1);
+
+        let setting = create_document(project.id.clone(), "世界观".into(), "setting".into(), None).unwrap();
+        let mut body = create_document(project.id.clone(), "第一章".into(), "body".into(), None).unwrap();
+        let directory = create_directory(project.id.clone(), "正文目录".into(), "body".into()).unwrap();
+        let chapter = create_document(project.id.clone(), "第一节".into(), "body".into(), Some(directory.id.clone())).unwrap();
+        assert_eq!(list_directories(project.id.clone()).unwrap()[0].document_count, 1);
+        assert_eq!(list_documents(project.id.clone()).unwrap().len(), 3);
+
+        let first_asset = import_image_bytes(project.id.clone(), vec![1, 2, 3, 4], "png".into()).unwrap();
+        let duplicate_asset = import_image_bytes(project.id.clone(), vec![1, 2, 3, 4], ".png".into()).unwrap();
+        assert_eq!(first_asset.id, duplicate_asset.id);
+        assert_eq!(list_image_assets(project.id.clone()).unwrap().len(), 1);
+
+        body.content = content_with_asset(&first_asset.id);
+        save_document(project.id.clone(), body.clone()).unwrap();
+        sync_document_references(project.id.clone(), body.id.clone(), vec![setting.id.clone()]).unwrap();
+        let backlinks = list_backlinks(project.id.clone(), setting.id.clone()).unwrap();
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0].id, body.id);
+
+        reorder_documents(project.id.clone(), "body".into(), Some(directory.id.clone()), vec![chapter.id.clone()]).unwrap();
+        move_document(project.id.clone(), body.id.clone(), Some(directory.id.clone())).unwrap();
+        assert_eq!(list_directories(project.id.clone()).unwrap()[0].document_count, 2);
+
+        let backup_path = root.join("manual.loreweave");
+        export_project(project.id.clone(), backup_path.to_string_lossy().to_string()).unwrap();
+        assert!(backup_path.is_file());
+        let restored = import_project(backup_path.to_string_lossy().to_string()).unwrap();
+        assert_eq!(restored.name, "测试项目");
+        assert_eq!(list_documents(restored.id.clone()).unwrap().len(), 3);
+        assert_eq!(list_image_assets(restored.id.clone()).unwrap().len(), 1);
+        assert_eq!(list_backlinks(restored.id.clone(), setting.id).unwrap().len(), 1);
+
+        let first_automatic_backup = create_auto_backup(project.id.clone(), 1).unwrap();
+        assert!(Path::new(&first_automatic_backup).is_file());
+        std::thread::sleep(Duration::from_millis(2));
+        let automatic_backup = create_auto_backup(project.id.clone(), 1).unwrap();
+        assert!(Path::new(&automatic_backup).is_file());
+        assert_ne!(first_automatic_backup, automatic_backup);
+        assert_eq!(fs::read_dir(root.join(&project.id).join(AUTO_BACKUP_DIRECTORY)).unwrap().count(), 1);
+
+        delete_directory(project.id.clone(), directory.id).unwrap();
+        assert_eq!(list_documents(project.id.clone()).unwrap().len(), 1);
+        delete_project(project.id).unwrap();
+        assert_eq!(list_projects().unwrap().len(), 1);
+        delete_project(restored.id).unwrap();
+        assert!(list_projects().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

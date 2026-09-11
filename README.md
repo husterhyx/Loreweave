@@ -20,8 +20,6 @@ Loreweave 是一款面向小说、游戏与剧本创作的 Windows 本地优先�
 
 ![1785765143139.png](docs/imgs/1785765143139.png)
 
----
-
 ![1785765255542.png](docs/imgs/1785765255542.png)
 
 ## 数据与隐私
@@ -46,7 +44,15 @@ Loreweave 不会上传任何项目内容。
 src/                 React 界面、编辑器扩展与 Tauri 调用
 src-tauri/           Rust 后端、SQLite 迁移、权限与应用打包配置
 docs/                架构与开发规划文档
-tests/               后续自动化测试目录
+tests/               Vitest 前端单元测试；Rust 后端测试位于 src-tauri/src/
+```
+
+## 开发检查
+
+```bash
+npm test
+npm run build
+cd src-tauri && cargo test
 ```
 
 ## 更新检查

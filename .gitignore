@@ -4,6 +4,11 @@ dist/
 
 # Tauri and Rust build output
 src-tauri/target/
+/target/
+/sync-data/
+/sync-private/
+*.sqlite-wal
+*.sqlite-shm
 
 # Local application data and secrets
 *.db

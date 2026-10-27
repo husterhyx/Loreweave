@@ -1,4 +1,5 @@
 mod project_store;
+mod cloud_sync;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -11,6 +12,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cloud_sync::cloud_status, cloud_sync::cloud_configure, cloud_sync::cloud_test,
+            cloud_sync::cloud_sync_now, cloud_sync::cloud_history, cloud_sync::cloud_restore, cloud_sync::cloud_reconcile,
             project_store::projects_root_path,
             project_store::consume_initial_welcome_state,
             project_store::list_projects,

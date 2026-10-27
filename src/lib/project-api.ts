@@ -1,4 +1,18 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+
+const writes = new Set<Promise<unknown>>();
+export let localWriteGeneration = 0;
+export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const mutating = /^(create_|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
+  const promise = tauriInvoke<T>(command, args);
+  if (mutating) {
+    localWriteGeneration++;
+    writes.add(promise);
+    void promise.then(() => { writes.delete(promise); window.dispatchEvent(new Event("loreweave-local-saved")); }, () => { writes.delete(promise); });
+  }
+  return promise;
+}
 
 export type Project = { id: string; name: string };
 export type Backlink = { id: string; title: string; kind: DocumentKind; icon: string; iconColor: string };

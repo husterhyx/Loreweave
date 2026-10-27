@@ -1,3 +1,6 @@
+import CloudSettings from "../components/CloudSettings";
+import { cloudApi } from "../lib/cloud-api";
+import { settleLocalWrites, localWriteGeneration } from "../lib/project-api";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -473,6 +476,62 @@ export default function App() {
     }
   })());
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
+  const cloudBusyRef = useRef(false);
+  const cloudEditGeneration = useRef(0);
+  const cloudSyncRef = useRef<() => Promise<void>>(async () => {});
+  cloudSyncRef.current = synchronizeCloud;
+  useEffect(() => {
+    let timer: number | undefined;
+    let failures = 0;
+    let retryAfter = 0;
+    let live = true;
+    const run = async () => {
+      if (!live || Date.now() < retryAfter) return;
+      try {
+        const state = await cloudApi.status();
+        if (!state.settings.enabled) return;
+        await cloudSyncRef.current();
+        const next = await cloudApi.status();
+        if (next.error) throw new Error(next.error);
+        failures = 0; retryAfter = 0;
+      } catch { failures++; retryAfter = Date.now() + Math.min(300000, 3000 * 2 ** Math.min(failures, 7)); }
+    };
+    const saved = () => { clearTimeout(timer); timer = window.setTimeout(() => void run(), 3000); };
+    const configured = () => { failures = 0; retryAfter = 0; void run(); };
+    window.addEventListener("loreweave-local-saved", saved);
+    window.addEventListener("loreweave-cloud-configured", configured);
+    window.addEventListener("online", configured);
+    const interval = window.setInterval(() => void run(), 30000);
+    timer = window.setTimeout(() => void run(), 3000);
+    return () => { live = false; clearTimeout(timer); clearInterval(interval); window.removeEventListener("loreweave-local-saved", saved); window.removeEventListener("loreweave-cloud-configured", configured); window.removeEventListener("online", configured); };
+  }, []);
+  async function synchronizeCloud() {
+    if (cloudBusyRef.current) return;
+    cloudBusyRef.current = true;
+    try {
+      await flushPendingSave();
+      await settleLocalWrites();
+      const editGeneration = cloudEditGeneration.current;
+      const writeGeneration = localWriteGeneration;
+      const result = await cloudApi.sync();
+      if (result.error) throw new Error(result.error);
+      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration || pendingSaveRef.current) return;
+      const items = await projectApi.listProjects();
+      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration) return;
+      setProjects(orderProjectsByRecency(items));
+      if (!project) return;
+      const current = items.find(p => p.id === project.id);
+      if (!current) { setProject(null); setDocuments([]); setDirectories([]); setActiveId(null); return; }
+      const [docs, dirs, assets] = await Promise.all([projectApi.listDocuments(current.id), projectApi.listDirectories(current.id), projectApi.listImageAssets(current.id)]);
+      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration || pendingSaveRef.current) return;
+      setProject(current);
+      setDocuments(hydrateDocumentImageSources(docs, assets));
+      setDirectories(dirs);
+      setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
+      setReferenceRevision(v => v + 1);
+    } finally { cloudBusyRef.current = false; }
+  }
+
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragOverDirectoryId, setDragOverDirectoryId] = useState<string | null>(null);
@@ -1027,6 +1086,7 @@ export default function App() {
     }
   }
   async function selectProject(next: Project, workspace: WorkspaceState | null = null) {
+    cloudEditGeneration.current += 1;
     persistCurrentWorkspace();
     await flushPendingSave();
     setProject(next);
@@ -1220,7 +1280,9 @@ export default function App() {
     try {
       await persistDocument(pending.projectId, pending.document);
     } catch (error) {
+      pendingSaveRef.current ??= pending;
       setStatus(`保存失败：${String(error)}`);
+      throw error;
     }
   }
   function scheduleSave(next: ProjectDocument) {
@@ -1238,11 +1300,13 @@ export default function App() {
         await persistDocument(pending.projectId, pending.document);
         setStatus("所有更改已保存");
       } catch (error) {
+        pendingSaveRef.current ??= pending;
         setStatus(`保存失败：${String(error)}`);
       }
     }, autoSaveDelay);
   }
   function updateActive(patch: Partial<ProjectDocument>) {
+    cloudEditGeneration.current += 1;
     if (!active) return;
     const next = { ...active, ...patch };
     if (patch.title !== undefined) {
@@ -2337,9 +2401,9 @@ export default function App() {
                   <label className="settings-row"><span><b>自动保存节奏</b><small>停止输入后等待多久写入本地数据库</small></span><select value={autoSaveDelay} onChange={(event) => updateAutoSaveDelay(Number(event.target.value))}>{autoSaveDelayOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                 </>}
                 {settingsTab === "storage" && <>
-                  <div className="settings-panel-heading"><b>本地存储</b><p>每个项目独立保存数据库与图片素材，不会上传到网络</p></div>
+                  <div className="settings-panel-heading"><b>存储与同步</b><p>项目默认保存在本机，主动启用云同步后上传到你配置的服务器</p></div>
                   <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
-                  <div className="settings-info-card is-planned cloud-storage-card"><b>云端同步配置（预留）</b><small>当前数据仅保存在本机。未来可在此填写你的云服务器地址、登录账户与同步策略；在主动启用前，Loreweave 不会上传任何项目内容</small><span>尚未配置服务端</span></div>
+                  <CloudSettings synchronize={synchronizeCloud} />
                   <label className="settings-row"><span><b>自动安全备份</b><small>文档保存后按设定间隔创建完整项目备份，保存在项目的 backups 文件夹中</small></span><select value={autoBackupInterval} onChange={(event) => updateAutoBackupInterval(Number(event.target.value))}>{autoBackupIntervalOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                   <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
                   <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>

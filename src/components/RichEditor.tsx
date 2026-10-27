@@ -132,7 +132,7 @@ export default function RichEditor({ documentId, content, preview, spacing, text
     onChangeRef.current(JSON.stringify(normalized));
   }, []);
   const editor = useEditor({
-    extensions: [StarterKit, Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, Spoiler, DocumentReference, ManualLink, FlagReference, FlagToken, StoryImage],
+    extensions: [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, Spoiler, DocumentReference, ManualLink, FlagReference, FlagToken, StoryImage],
     content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: {
       mousedown: (_view, event) => { imagePointerSelectionRef.current = event.target instanceof Element && Boolean(event.target.closest("[data-story-image]")); hideMenu(); return false; },
       keyup: () => { window.setTimeout(revealMenu, 0); return false; },
@@ -204,7 +204,21 @@ export default function RichEditor({ documentId, content, preview, spacing, text
   // They must not themselves trigger normalization, or a pause while typing
   // would incorrectly turn a partial title into a link.
   useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); if (editor) cursorPositionRef.current = editor.state.selection.from; onOutlineActiveRef.current(null); hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu, hideImageMenu]);
-  useEffect(() => { editor?.setEditable(!preview); if (preview) { hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); } }, [editor, preview, hideMenu, hideImageMenu]);
+  useEffect(() => {
+    if (!editor) return;
+    const incoming = contentValue(content);
+    // Rust serialization can reorder JSON keys. Compare normalized ProseMirror
+    // nodes to avoid resetting undo/selection on every unchanged cloud poll.
+    try {
+      if (incoming && typeof incoming === "object" && editor.state.doc.eq(editor.schema.nodeFromJSON(incoming))) return;
+    } catch { /* Let TipTap apply its existing content normalization below. */ }
+    if (typeof incoming === "string" && editor.getHTML() === incoming) return;
+    const { from, to } = editor.state.selection;
+    editor.commands.setContent(incoming, { emitUpdate: false });
+    const end = editor.state.doc.content.size;
+    editor.commands.setTextSelection({ from: Math.min(from, end), to: Math.min(to, end) });
+  }, [content, editor]);
+  useEffect(() => { editor?.setEditable(!preview, false); if (preview) { hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); } }, [editor, preview, hideMenu, hideImageMenu]);
   useLayoutEffect(() => {
     const container = editorRootRef.current?.closest(".editor")?.querySelector<HTMLElement>(".page-wrap");
     if (!container) return;

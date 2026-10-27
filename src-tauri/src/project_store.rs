@@ -104,7 +104,7 @@ fn initialize_bundled_projects(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn projects_root() -> Result<PathBuf, String> {
+pub(crate) fn projects_root() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(root) = TEST_PROJECTS_ROOT.get() {
         fs::create_dir_all(root).map_err(|error| error.to_string())?;
@@ -147,11 +147,13 @@ fn copy_directory_recursively(source: &Path, destination: &Path) -> Result<(), S
 
 #[tauri::command]
 pub fn projects_root_path() -> Result<String, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     Ok(projects_root()?.to_string_lossy().to_string())
 }
 
 #[tauri::command]
 pub fn consume_initial_welcome_state() -> Result<bool, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let root = projects_root()?;
     let record_path = root.parent().ok_or("Loreweave data directory is unavailable")?.join(INITIALIZATION_RECORD_FILE);
     let mut record = match fs::read_to_string(&record_path) {
@@ -163,7 +165,7 @@ pub fn consume_initial_welcome_state() -> Result<bool, String> {
     fs::write(record_path, serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
     Ok(true)
 }
-fn project_path(id: &str) -> Result<PathBuf, String> { if id.is_empty() || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
+pub(crate) fn project_path(id: &str) -> Result<PathBuf, String> { if !loreweave_sync_core::safe_id(id) || id.contains(['/', '\\']) { return Err("Invalid project id".into()); } Ok(projects_root()?.join(id)) }
 fn database_path(id: &str) -> Result<PathBuf, String> { Ok(project_path(id)?.join("loreweave.sqlite")) }
 fn assets_path(id: &str) -> Result<PathBuf, String> {
     let path = project_path(id)?.join("assets");
@@ -218,27 +220,11 @@ fn image_asset_ids_from_content(content: &str) -> HashSet<String> {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) { collect_image_asset_ids(&value, &mut asset_ids); }
     asset_ids
 }
-fn cleanup_unused_image_assets(project_id: &str, connection: &Connection) -> Result<(), String> {
-    let mut statement = connection.prepare("SELECT content FROM documents").map_err(|error| error.to_string())?;
-    let contents = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    let mut referenced_asset_ids = HashSet::new();
-    for content in contents {
-        referenced_asset_ids.extend(image_asset_ids_from_content(&content));
-    }
-    let assets = assets_path(project_id)?;
-    for entry in fs::read_dir(assets).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if !path.is_file() { continue; }
-        let Some(asset_id) = path.file_stem().and_then(|value| value.to_str()) else { continue; };
-        let recently_imported = fs::metadata(&path).and_then(|metadata| metadata.modified())
-            .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|elapsed| elapsed < Duration::from_secs(60));
-        if !referenced_asset_ids.contains(asset_id) && !recently_imported { fs::remove_file(path).map_err(|error| error.to_string())?; }
-    }
+fn cleanup_unused_image_assets(_project_id: &str, _connection: &Connection) -> Result<(), String> {
+    // Conservative retention: pending outbox and conflict history can still reference old images.
     Ok(())
 }
-fn migrate(connection: &Connection) -> Result<(), String> {
+pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
     let has_icon: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name = 'icon')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
     if !has_icon { connection.execute_batch(include_str!("../migrations/002_document_icons.sql")).map_err(|error| error.to_string())?; }
@@ -260,9 +246,10 @@ fn migrate(connection: &Connection) -> Result<(), String> {
         connection.execute_batch(include_str!("../migrations/006_directories.sql")).map_err(|error| error.to_string())?;
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('006-directories')", []).map_err(|error| error.to_string())?;
     }
+    crate::cloud_sync::install_journal(connection)?;
     Ok(())
 }
-fn open_database(id: &str) -> Result<Connection, String> {
+pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
     if !path.exists() { return Err("Project not found".into()); }
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
@@ -280,11 +267,12 @@ fn normalized_document_title(title: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub fn list_projects() -> Result<Vec<Project>, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let root = projects_root()?;
     let mut projects = Vec::new();
     for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().join("project.json").is_file() {
+        if entry.path().join("project.json").is_file() && !crate::cloud_sync::project_deleted(&entry.file_name().to_string_lossy())? {
             let name = fs::read_to_string(entry.path().join("project.json")).map_err(|error| error.to_string())?;
             projects.push(Project { id: entry.file_name().to_string_lossy().to_string(), name });
         }
@@ -295,6 +283,7 @@ pub fn list_projects() -> Result<Vec<Project>, String> {
 
 #[tauri::command]
 pub fn create_project(name: String) -> Result<Project, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let trimmed = name.trim();
     if trimmed.is_empty() { return Err("Project name is required".into()); }
     let id = Uuid::new_v4().to_string();
@@ -303,11 +292,13 @@ pub fn create_project(name: String) -> Result<Project, String> {
     fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
     let connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
     migrate(&connection)?;
+    crate::cloud_sync::record_project(&id, trimmed, false)?;
     Ok(Project { id, name: trimmed.to_string() })
 }
 
 #[tauri::command]
 pub fn import_local_image(project_id: String, source_path: String) -> Result<ImageAsset, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let source = PathBuf::from(source_path);
     if !source.is_file() { return Err("Image file not found".into()); }
     let metadata = fs::metadata(&source).map_err(|error| error.to_string())?;
@@ -319,6 +310,7 @@ pub fn import_local_image(project_id: String, source_path: String) -> Result<Ima
 
 #[tauri::command]
 pub fn import_image_bytes(project_id: String, bytes: Vec<u8>, extension: String) -> Result<ImageAsset, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if bytes.is_empty() { return Err("Image data is empty".into()); }
     let extension = normalize_image_extension(&extension)?;
     save_image_bytes(&project_id, &bytes, &extension)
@@ -326,6 +318,7 @@ pub fn import_image_bytes(project_id: String, bytes: Vec<u8>, extension: String)
 
 #[tauri::command]
 pub fn list_image_assets(project_id: String) -> Result<Vec<ImageAsset>, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut assets = Vec::new();
     for entry in fs::read_dir(assets_path(&project_id)?).map_err(|error| error.to_string())? {
         let path = entry.map_err(|error| error.to_string())?.path();
@@ -339,6 +332,7 @@ pub fn list_image_assets(project_id: String) -> Result<Vec<ImageAsset>, String> 
 
 #[tauri::command]
 pub fn import_remote_image(project_id: String, url: String) -> Result<ImageAsset, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let parsed = reqwest::Url::parse(&url).map_err(|_| "Invalid image URL".to_string())?;
     if !["http", "https"].contains(&parsed.scheme()) { return Err("Only http and https image URLs are supported".into()); }
     let response = reqwest::blocking::Client::builder().timeout(Duration::from_secs(25)).build().map_err(|error| error.to_string())?.get(parsed.clone()).send().map_err(|error| error.to_string())?.error_for_status().map_err(|error| error.to_string())?;
@@ -358,19 +352,24 @@ pub fn import_remote_image(project_id: String, url: String) -> Result<ImageAsset
 
 #[tauri::command]
 pub fn rename_project(project_id: String, name: String) -> Result<Project, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let trimmed = name.trim();
     if trimmed.is_empty() { return Err("Project name is required".into()); }
     let path = project_path(&project_id)?;
     if !path.join("project.json").is_file() { return Err("Project not found".into()); }
+    crate::cloud_sync::record_project(&project_id, trimmed, false)?;
     fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
     Ok(Project { id: project_id, name: trimmed.to_string() })
 }
 
 #[tauri::command]
 pub fn delete_project(project_id: String) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let path = project_path(&project_id)?;
     if !path.join("project.json").is_file() { return Err("Project not found".into()); }
-    fs::remove_dir_all(&path).map_err(|error| error.to_string())
+    crate::cloud_sync::prepare_local()?;
+    let name = fs::read_to_string(path.join("project.json")).map_err(|error| error.to_string())?;
+    crate::cloud_sync::record_project(&project_id, &name, true)
 }
 
 fn write_project_backup(project_id: &str, destination: &Path) -> Result<(), String> {
@@ -407,11 +406,13 @@ fn write_project_backup(project_id: &str, destination: &Path) -> Result<(), Stri
 
 #[tauri::command]
 pub fn export_project(project_id: String, destination: String) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     write_project_backup(&project_id, &PathBuf::from(destination))
 }
 
 #[tauri::command]
 pub fn create_auto_backup(project_id: String, keep_count: usize) -> Result<String, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let keep_count = keep_count.clamp(1, MAX_AUTO_BACKUP_COUNT);
     let backup_directory = project_path(&project_id)?.join(AUTO_BACKUP_DIRECTORY);
     fs::create_dir_all(&backup_directory).map_err(|error| error.to_string())?;
@@ -433,6 +434,7 @@ pub fn create_auto_backup(project_id: String, keep_count: usize) -> Result<Strin
 
 #[tauri::command]
 pub fn import_project(source_path: String) -> Result<Project, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let source = PathBuf::from(source_path);
     if !source.is_file() { return Err("Backup file not found".into()); }
     let mut archive = ZipArchive::new(fs::File::open(&source).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
@@ -464,6 +466,9 @@ pub fn import_project(source_path: String) -> Result<Project, String> {
             let mut output = fs::File::create(target.join("assets").join(file_name)).map_err(|error| error.to_string())?;
             std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
         }
+        let imported = Connection::open(target.join("loreweave.sqlite")).map_err(|e| e.to_string())?;
+        imported.execute_batch("DROP TRIGGER IF EXISTS sync_documents_insert; DROP TRIGGER IF EXISTS sync_documents_update; DROP TRIGGER IF EXISTS sync_documents_delete; DROP TRIGGER IF EXISTS sync_directories_insert; DROP TRIGGER IF EXISTS sync_directories_update; DROP TRIGGER IF EXISTS sync_directories_delete; DROP TABLE IF EXISTS sync_context; DROP TABLE IF EXISTS sync_journal;").map_err(|e| e.to_string())?;
+        drop(imported);
         let connection = open_database(&id)?;
         let has_documents: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
         if !has_documents { return Err("Backup database is invalid".into()); }
@@ -478,8 +483,9 @@ pub fn import_project(source_path: String) -> Result<Project, String> {
 
 #[tauri::command]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
-    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, created_at").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, id").map_err(|error| error.to_string())?;
     let documents = statement.query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?, sort_order: row.get(7)?, updated_at: row.get(8)? }))
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     Ok(documents)
@@ -487,6 +493,7 @@ pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
 
 #[tauri::command]
 pub fn list_directories(project_id: String) -> Result<Vec<Directory>, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
     let mut statement = connection.prepare("SELECT f.id, f.title, f.kind, f.sort_order, COUNT(d.id) FROM directories f LEFT JOIN documents d ON d.directory_id = f.id GROUP BY f.id ORDER BY f.kind, f.sort_order, f.created_at").map_err(|error| error.to_string())?;
     let directories = statement.query_map([], |row| Ok(Directory { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, sort_order: row.get(3)?, document_count: row.get(4)? }))
@@ -496,6 +503,7 @@ pub fn list_directories(project_id: String) -> Result<Vec<Directory>, String> {
 
 #[tauri::command]
 pub fn create_directory(project_id: String, title: String, kind: String) -> Result<Directory, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid directory kind".into()); }
     let connection = open_database(&project_id)?;
     let title = normalized_document_title(&title)?;
@@ -509,6 +517,7 @@ pub fn create_directory(project_id: String, title: String, kind: String) -> Resu
 
 #[tauri::command]
 pub fn rename_directory(project_id: String, directory_id: String, title: String) -> Result<Directory, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
     let title = normalized_document_title(&title)?;
     let kind: String = connection.query_row("SELECT kind FROM directories WHERE id = ?1", [&directory_id], |row| row.get(0)).map_err(|_| "Directory not found".to_string())?;
@@ -521,6 +530,7 @@ pub fn rename_directory(project_id: String, directory_id: String, title: String)
 
 #[tauri::command]
 pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut connection = open_database(&project_id)?;
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1)", [&directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
@@ -535,6 +545,7 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
 
 #[tauri::command]
 pub fn create_document(project_id: String, title: String, kind: String, directory_id: Option<String>) -> Result<Document, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let connection = open_database(&project_id)?;
     let title = normalized_document_title(&title)?;
@@ -553,10 +564,22 @@ pub fn create_document(project_id: String, title: String, kind: String, director
 
 #[tauri::command]
 pub fn save_document(project_id: String, document: Document) -> Result<String, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
-    let title = normalized_document_title(&document.title)?;
+    let mut title = normalized_document_title(&document.title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
-    if duplicate { return Err("A document with this title already exists in this type".into()); }
+    if duplicate {
+        // A remote collision can rename this document while its editor still holds
+        // the old title. Never reject the user's new body solely for that stale title.
+        let base = title.clone();
+        for number in 0..10000 {
+            let suffix = format!("-{}{}", document.id.chars().take(6).collect::<String>(), if number == 0 { String::new() } else { number.to_string() });
+            title = format!("{}{}", base.chars().take(MAX_DOCUMENT_TITLE_LENGTH - suffix.chars().count()).collect::<String>(), suffix);
+            let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+            if !exists { break; }
+            if number == 9999 { return Err("Unable to resolve title conflict".into()); }
+        }
+    }
     let previous_content: String = connection.query_row("SELECT content FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
     let image_references_changed = image_asset_ids_from_content(&previous_content) != image_asset_ids_from_content(&document.content);
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![title, document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
@@ -566,6 +589,7 @@ pub fn save_document(project_id: String, document: Document) -> Result<String, S
 
 #[tauri::command]
 pub fn delete_document(project_id: String, document_id: String) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut connection = open_database(&project_id)?;
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM document_references WHERE source_document_id = ?1 OR target_document_id = ?1", [&document_id]).map_err(|error| error.to_string())?;
@@ -578,6 +602,7 @@ pub fn delete_document(project_id: String, document_id: String) -> Result<(), St
 
 #[tauri::command]
 pub fn sync_document_references(project_id: String, source_document_id: String, target_document_ids: Vec<String>) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut connection = open_database(&project_id)?;
     let unique_targets = target_document_ids.iter().collect::<HashSet<_>>();
     if unique_targets.len() != target_document_ids.len() { return Err("Invalid document references".into()); }
@@ -594,6 +619,7 @@ pub fn sync_document_references(project_id: String, source_document_id: String, 
 
 #[tauri::command]
 pub fn list_backlinks(project_id: String, target_document_id: String) -> Result<Vec<Backlink>, String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
     let mut statement = connection.prepare("SELECT d.id, d.title, d.kind, d.icon, d.icon_color FROM document_references r JOIN documents d ON d.id = r.source_document_id WHERE r.target_document_id = ?1 ORDER BY d.kind, d.sort_order, d.created_at").map_err(|error| error.to_string())?;
     let backlinks = statement.query_map([target_document_id], |row| Ok(Backlink { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)? }))
@@ -603,6 +629,7 @@ pub fn list_backlinks(project_id: String, target_document_id: String) -> Result<
 
 #[tauri::command]
 pub fn reorder_documents(project_id: String, kind: String, directory_id: Option<String>, document_ids: Vec<String>) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let mut connection = open_database(&project_id)?;
     if let Some(ref id) = directory_id {
@@ -622,6 +649,7 @@ pub fn reorder_documents(project_id: String, kind: String, directory_id: Option<
 
 #[tauri::command]
 pub fn move_document(project_id: String, document_id: String, directory_id: Option<String>) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut connection = open_database(&project_id)?;
     let kind: String = connection.query_row("SELECT kind FROM documents WHERE id = ?1", [&document_id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
     if let Some(ref id) = directory_id {
@@ -637,6 +665,7 @@ pub fn move_document(project_id: String, document_id: String, directory_id: Opti
 
 #[tauri::command]
 pub fn reorder_directories(project_id: String, kind: String, directory_ids: Vec<String>) -> Result<(), String> {
+    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid directory kind".into()); }
     let mut connection = open_database(&project_id)?;
     let count: i64 = connection.query_row("SELECT COUNT(*) FROM directories WHERE kind = ?1", [&kind], |row| row.get(0)).map_err(|error| error.to_string())?;
@@ -748,6 +777,7 @@ mod tests {
         assert_eq!(list_projects().unwrap().len(), 1);
         delete_project(restored.id).unwrap();
         assert!(list_projects().unwrap().is_empty());
+        crate::cloud_sync::exercise_local_replica();
         fs::remove_dir_all(root).unwrap();
     }
 }

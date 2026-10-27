@@ -10,5 +10,8 @@ Loreweave 使用开源软件组件构建。各组件的版权、许可条件与�
 - [Vite](https://vite.dev/)：前端构建工具
 - [Lucide](https://lucide.dev/)：图标库
 - [rusqlite](https://github.com/rusqlite/rusqlite)：SQLite Rust 绑定
+- [Axum / Tokio](https://github.com/tokio-rs/axum)：同步 HTTP 服务与异步运行时
+- [keyring](https://github.com/open-source-cooperative/keyring-rs)：Windows 凭据存储
+- [RustCrypto](https://github.com/RustCrypto/hashes)：素材和 Token 摘要
 
-完整依赖版本由 `package-lock.json` 和 `src-tauri/Cargo.lock` 锁定。发布二进制版本前，应在相应依赖的许可证变更时更新本说明。
+完整依赖版本由 `package-lock.json`、根目录 `Cargo.lock` 和 `src-tauri/Cargo.lock` 锁定。发布二进制版本前，应在相应依赖的许可证变更时更新本说明。

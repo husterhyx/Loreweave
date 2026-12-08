@@ -1,6 +1,6 @@
 [package]
 name = "loreweave"
-version = "1.1.0"
+version = "1.2.0"
 description = "A local-first rich-text editor for story creation"
 authors = ["Loreweave"]
 edition = "2021"
@@ -25,3 +25,12 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 loreweave-sync-core = { path = "../sync-core" }
 parking_lot = "0.12"
 keyring = { version = "3", features = ["windows-native"] }
+rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+tokio-util = "0.7"
+axum = "0.8"
+sha2 = "0.10"
+fs2 = "0.4"
+
+[dev-dependencies]
+toml = "1.1"

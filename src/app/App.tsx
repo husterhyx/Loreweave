@@ -1,6 +1,10 @@
+import McpSettings from "../components/McpSettings";
+import { mcpApi } from "../lib/mcp-api";
+import { waitForMcpEditor, type EditorBusyReason } from "../lib/mcp-editor-ready";
+import { listen } from "@tauri-apps/api/event";
 import CloudSettings from "../components/CloudSettings";
 import { cloudApi } from "../lib/cloud-api";
-import { settleLocalWrites, localWriteGeneration } from "../lib/project-api";
+import { settleLocalWrites, localWriteGeneration, hasLocalWrites } from "../lib/project-api";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -475,9 +479,50 @@ export default function App() {
       return {};
     }
   })());
+  const [saveConflict, setSaveConflict] = useState<{ projectId: string; document: ProjectDocument } | null>(null);
   const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
   const cloudBusyRef = useRef(false);
   const cloudEditGeneration = useRef(0);
+  const externalRefreshRef = useRef<() => Promise<void>>(async () => {});
+  externalRefreshRef.current = refreshExternalChanges;
+  const mcpBusyRef = useRef<() => EditorBusyReason | null>(() => "local_write");
+  mcpBusyRef.current = () => saveConflict ? "save_conflict"
+    : pendingSaveRef.current ? "pending_save"
+    : hasLocalWrites() ? "local_write"
+    : cloudBusyRef.current ? "cloud_sync" : null;
+  useEffect(() => {
+    let disposed = false;
+    const removers: (() => void)[] = [];
+    const register = async () => {
+      const preflight = await listen<{ requestId: string }>("loreweave-mcp-preflight", e => {
+        void waitForMcpEditor(() => disposed ? "local_write" : mcpBusyRef.current())
+          .then(reason => { if (!disposed) return mcpApi.ack(e.payload.requestId, reason !== null, reason); })
+          .catch(error => setStatus(String(error)));
+      });
+      if (disposed) preflight(); else removers.push(preflight);
+      const changed = await listen("loreweave-mcp-changed", () => { void externalRefreshRef.current().catch(e => setStatus(String(e))); window.dispatchEvent(new Event("loreweave-local-saved")); });
+      if (disposed) changed(); else removers.push(changed);
+    };
+    void register().catch(() => {});
+    return () => { disposed = true; removers.forEach(fn => fn()); };
+  }, []);
+  async function refreshExternalChanges() {
+    const generation = cloudEditGeneration.current;
+    if (pendingSaveRef.current || hasLocalWrites()) { setStatus("AI 已修改项目；本地草稿保留，保存时将检查版本"); return; }
+    const items = await projectApi.listProjects();
+    const docs = project && items.some(p => p.id === project.id) ? await projectApi.listDocuments(project.id) : [];
+    const dirs = project && items.some(p => p.id === project.id) ? await projectApi.listDirectories(project.id) : [];
+    const assets = project && items.some(p => p.id === project.id) ? await projectApi.listImageAssets(project.id) : [];
+    if (generation !== cloudEditGeneration.current || pendingSaveRef.current || hasLocalWrites()) return;
+    setProjects(orderProjectsByRecency(items));
+    if (project) {
+      const current = items.find(p => p.id === project.id);
+      setProject(current ?? null); setDocuments(hydrateDocumentImageSources(docs, assets)); setDirectories(dirs);
+      setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
+    }
+    setReferenceRevision(v => v + 1);
+    setStatus("AI 修改已同步到界面");
+  }
   const cloudSyncRef = useRef<() => Promise<void>>(async () => {});
   cloudSyncRef.current = synchronizeCloud;
   useEffect(() => {
@@ -1235,9 +1280,19 @@ export default function App() {
     }
   }
   async function persistDocument(projectId: string, document: ProjectDocument) {
-    const updatedAt = await projectApi.saveDocument(projectId, document);
-    setDocuments((items) => items.map((item) => item.id === document.id ? { ...item, updatedAt } : item));
-    await projectApi.syncDocumentReferences(projectId, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+    let saved: ProjectDocument;
+    try { saved = await projectApi.saveDocument(projectId, document); }
+    catch (error) {
+      if (String(error).includes("VERSION_CONFLICT")) {
+        const draft = { projectId, document: pendingSaveRef.current?.document.id === document.id ? pendingSaveRef.current.document : document };
+        try { localStorage.setItem("loreweave-conflict-draft", JSON.stringify(draft)); } catch { /* Keep the in-memory draft even when browser storage is full. */ }
+        setSaveConflict(draft);
+      }
+      throw error;
+    }
+    setDocuments((items) => items.map((item) => item.id === document.id ? { ...item, updatedAt: saved.updatedAt, revision: saved.revision } : item));
+    if (pendingSaveRef.current?.document.id === document.id) pendingSaveRef.current.document.revision = saved.revision;
+
     setReferenceRevision((revision) => revision + 1);
     void createAutomaticBackup(projectId);
   }
@@ -1434,8 +1489,9 @@ export default function App() {
       if (cleanedChanges.length) {
         setDocuments(cleanedDocuments);
         await Promise.all(cleanedChanges.map(async (document) => {
-          await projectApi.saveDocument(project.id, document);
-          await projectApi.syncDocumentReferences(project.id, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+          const saved = await projectApi.saveDocument(project.id, document);
+          Object.assign(document, { revision: saved.revision, updatedAt: saved.updatedAt });
+
         }));
         setReferenceRevision((revision) => revision + 1);
       }
@@ -1537,7 +1593,7 @@ export default function App() {
     if (!changed.length) return null;
     setDocuments(updated);
     setStatus("正在移除 Flag 标记…");
-    void Promise.all(changed.map((document) => projectApi.saveDocument(project.id, document))).then(() => setStatus("所有更改已保存")).catch((error) => setStatus(`保存失败：${String(error)}`));
+    void Promise.all(changed.map((document) => persistDocument(project.id, document))).then(() => setStatus("所有更改已保存")).catch((error) => setStatus(`保存失败：${String(error)}`));
     return updated.find((document) => document.id === sourceDocumentId)?.content ?? null;
   }
   function openSearchResult(result: SearchResult) {
@@ -1597,8 +1653,9 @@ export default function App() {
       if (cleanedChanges.length) {
         setDocuments(cleanedDocuments);
         await Promise.all(cleanedChanges.map(async (document) => {
-          await projectApi.saveDocument(project.id, document);
-          await projectApi.syncDocumentReferences(project.id, document.id, [...new Set([...extractReferenceIds(document.content), ...extractManualDocumentLinkIds(document.content)])]);
+          const saved = await projectApi.saveDocument(project.id, document);
+          Object.assign(document, { revision: saved.revision, updatedAt: saved.updatedAt });
+
         }));
         setReferenceRevision((revision) => revision + 1);
       }
@@ -1707,6 +1764,7 @@ export default function App() {
     setDraggedId(null);
     setStatus("正在保存排序…");
     try {
+      await flushPendingSave();
       await projectApi.reorderDocuments(
         project.id,
         kind,
@@ -1714,6 +1772,7 @@ export default function App() {
         reordered.map((document) => document.id),
       );
       setDirectories(await projectApi.listDirectories(project.id));
+      await refreshExternalChanges();
       setStatus("所有更改已保存");
     } catch (error) {
       setStatus(`排序失败：${String(error)}`);
@@ -1730,7 +1789,9 @@ export default function App() {
     setDocuments((items) => items.map((document) => document.id === documentId ? { ...document, directoryId, sortOrder: nextOrder } : document));
     setStatus("正在移动文档…");
     try {
+      await flushPendingSave();
       await projectApi.moveDocument(project.id, documentId, directoryId);
+      await refreshExternalChanges();
       const directoryItems = await projectApi.listDirectories(project.id);
       setDirectories(directoryItems);
       setStatus("所有更改已保存");
@@ -2400,15 +2461,17 @@ export default function App() {
                   <label className="settings-row"><span><b>预览自动翻页</b><small>正文预览滚动到边界后，继续滚动可自动进入相邻正文</small></span><input type="checkbox" checked={previewAutoPaging} onChange={(event) => updatePreviewAutoPaging(event.target.checked)} /></label>
                   <label className="settings-row"><span><b>自动保存节奏</b><small>停止输入后等待多久写入本地数据库</small></span><select value={autoSaveDelay} onChange={(event) => updateAutoSaveDelay(Number(event.target.value))}>{autoSaveDelayOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
                 </>}
-                {settingsTab === "storage" && <>
+                {settingsTab === "storage" && <div className="settings-surface storage-settings">
                   <div className="settings-panel-heading"><b>存储与同步</b><p>项目默认保存在本机，主动启用云同步后上传到你配置的服务器</p></div>
-                  <div className="settings-info-card"><b>项目目录</b><code>{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></div>
+                  <section className="settings-info-card storage-card"><b>项目目录</b><code className="storage-path">{projectsRootPath || "正在读取本地目录…"}</code><small>每个项目将保存在各自 UUID 文件夹中的 loreweave.sqlite 文件内</small></section>
+                  <section className="settings-info-card storage-card"><b>本地安全备份</b><small>定期保留完整项目副本，便于恢复文档与图片素材。</small>
+                    <label className="settings-row"><span><b>自动安全备份</b><small>文档保存后按设定间隔创建备份，存放于项目的 backups 文件夹</small></span><select value={autoBackupInterval} onChange={(event) => updateAutoBackupInterval(Number(event.target.value))}>{autoBackupIntervalOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+                    <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
+                    <div className="settings-actions"><button className="settings-primary-button" disabled={!project} onClick={() => project && void createAutomaticBackup(project.id, true)}>立即创建本地安全备份</button></div>
+                  </section>
+                  <section className="settings-info-card storage-card"><b>项目导入与导出</b><small>导出包含项目数据库和图片素材；导入会恢复为新项目，不会覆盖已有数据。</small><div className="settings-actions"><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div>{!project && <small>打开项目后可导出或创建安全备份。</small>}</section>
                   <CloudSettings synchronize={synchronizeCloud} />
-                  <label className="settings-row"><span><b>自动安全备份</b><small>文档保存后按设定间隔创建完整项目备份，保存在项目的 backups 文件夹中</small></span><select value={autoBackupInterval} onChange={(event) => updateAutoBackupInterval(Number(event.target.value))}>{autoBackupIntervalOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
-                  <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
-                  <div className="settings-info-card backup-tools"><b>备份与导入导出</b><small>导出会包含项目数据库和图片素材；导入会恢复为一个新项目，不会覆盖已有数据</small><div><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div></div>
-                  <button className="create-local-backup" disabled={!project} onClick={() => project && void createAutomaticBackup(project.id, true)}>立即创建本地安全备份</button>
-                </>}
+                </div>}
                 {settingsTab === "about" && <>
                   <div className="settings-panel-heading"><b>关于与更新</b><p>更新检查只会读取当前版本、系统平台与发布信息，不会上传你的项目内容</p></div>
                   <div className="settings-info-card about-version-card"><b>Loreweave {appVersion}</b><small>当前安装的应用版本</small></div>
@@ -2418,15 +2481,32 @@ export default function App() {
                   {updateCheckError && <p className="update-check-error">检查更新失败：{updateCheckError}</p>}
                   <div className="settings-info-card about-links"><b>项目与反馈</b><small>问题反馈、版本记录和安装程序均发布在 GitHub Releases</small><button onClick={() => void openUrl("https://github.com/husterhyx/Loreweave")}>打开 Loreweave GitHub 仓库</button></div>
                 </>}
-                {settingsTab === "ai" && <>
-                  <div className="settings-panel-heading"><b>AI 功能</b><p>AI 写作助手将在后续版本中按项目上下文进行检查</p></div>
-                  <div className="settings-info-card is-planned"><b>尚未启用</b><small>届时可在此配置服务地址、模型和 API 密钥；密钥将不会写入项目文档或同步到远程仓库</small></div>
-                </>}
+                {settingsTab === "ai" && <McpSettings projects={projects} beforeRestore={async () => { if (pendingSaveRef.current || hasLocalWrites()) throw new Error("请先保存或处理本地草稿，再恢复项目"); }} onChanged={refreshExternalChanges} onRestoreDraft={() => { try { const draft = JSON.parse(localStorage.getItem("loreweave-conflict-draft") ?? "null"); if (typeof draft?.projectId === "string" && typeof draft?.document?.content === "string") setSaveConflict(draft); else setStatus("没有保存的冲突草稿"); } catch { setStatus("无法读取上次冲突草稿"); } }} />}
               </div>
             </div>
           </section>
         </div>
       )}
+      {saveConflict && <Dialog title="文档已被其他操作修改" onClose={() => setSaveConflict(null)}>
+        <p>你的草稿已保存在本机。复制草稿后可读取最新版本，或将草稿保存为独立文档。</p>
+        <textarea aria-label="冲突草稿" readOnly rows={8} value={saveConflict.document.content} style={{ width: "100%" }} />
+        <div className="mcp-actions">
+          <button onClick={() => void navigator.clipboard.writeText(saveConflict.document.content).then(() => setStatus("已复制草稿 JSON"))}>复制草稿</button>
+          <button onClick={() => { if (saveTimer.current) window.clearTimeout(saveTimer.current); pendingSaveRef.current = null; setSaveConflict(null); void refreshExternalChanges(); }}>保留草稿并读取最新版本</button>
+          <button onClick={() => void (async () => {
+            try {
+              const draft = saveConflict;
+              const title = Array.from(draft.document.title).slice(0, 10).join("") + "草稿" + Date.now().toString().slice(-6);
+              const available = await projectApi.listProjects();
+              const destination = available.some(p => p.id === draft.projectId) ? draft.projectId : (await projectApi.createProject("恢复草稿")).id;
+              const created = await projectApi.createDocument(destination, title, draft.document.kind);
+              await projectApi.saveDocument(destination, { ...created, content: draft.document.content });
+              if (saveTimer.current) window.clearTimeout(saveTimer.current);
+              pendingSaveRef.current = null; setSaveConflict(null); await refreshExternalChanges();
+            } catch (error) { setStatus(String(error)); }
+          })()}>保存为草稿副本</button>
+        </div>
+      </Dialog>}
       {updateNoticeOpen && updateInfo && (
         <Dialog
           title={`发现新版本 ${updateInfo.version}`}

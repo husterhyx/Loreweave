@@ -366,7 +366,7 @@ fn unique_title(e: &Entity, used: &mut HashSet<(String, String)>) -> String {
 fn references(content: &str) -> HashSet<String> {
     fn walk(v: &Value, out: &mut HashSet<String>) {
         if let Some(obj) = v.as_object() {
-            if ["documentReference", "manualLink"]
+            if ["documentReference", "manualLink", "flagToken", "flagReference"]
                 .contains(&obj.get("type").and_then(Value::as_str).unwrap_or(""))
             {
                 if let Some(id) = v["attrs"]["targetId"].as_str() {

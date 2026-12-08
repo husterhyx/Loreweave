@@ -1,3 +1,6 @@
+mod document_service;
+mod mcp;
+mod mcp_service;
 mod project_store;
 mod cloud_sync;
 
@@ -9,9 +12,13 @@ pub fn run() {
         .setup(|app| {
             project_store::configure_resource_directory(app.handle());
             project_store::configure_asset_protocol_scope(app.handle());
+            mcp::initialize(app.handle()).map_err(std::io::Error::other)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            mcp::mcp_status, mcp::mcp_configure, mcp::mcp_connection_config, mcp::mcp_reset_token,
+            mcp::mcp_editor_ack, mcp::mcp_history, mcp::mcp_restore, mcp::mcp_clear_history,
+            project_store::save_document_versioned,
             cloud_sync::cloud_status, cloud_sync::cloud_configure, cloud_sync::cloud_test,
             cloud_sync::cloud_sync_now, cloud_sync::cloud_history, cloud_sync::cloud_restore, cloud_sync::cloud_reconcile,
             project_store::projects_root_path,
@@ -32,13 +39,11 @@ pub fn run() {
             project_store::create_document,
             project_store::create_directory,
             project_store::rename_directory,
-            project_store::save_document,
             project_store::delete_document,
             project_store::delete_directory,
             project_store::reorder_documents,
             project_store::move_document,
             project_store::reorder_directories,
-            project_store::sync_document_references,
             project_store::list_backlinks,
         ])
         .run(tauri::generate_context!())

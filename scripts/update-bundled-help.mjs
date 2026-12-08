@@ -1,0 +1,90 @@
+// Node.js 22.13+; edits only the bundled template, never the user's projects.
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+const db = new DatabaseSync(fileURLToPath(new URL('../src-tauri/resources/help-project/loreweave.sqlite', import.meta.url)));
+const p = text => ({ type: 'paragraph', content: [{ type: 'text', text }] });
+const h = text => ({ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text }] });
+const link = (text, targetId) => ({ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'manualLink', attrs: { href: null, targetId } }] }] });
+const url = (text, href) => ({ type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'manualLink', attrs: { href, targetId: null } }] }] });
+const textOf = node => (node.text ?? '') + (node.content ?? []).map(textOf).join('');
+const cloudId = 'f7e2eb9c-8efe-45ea-bd51-7fba4ea65124';
+const mcpId = 'b78c14f2-8a3b-442c-bb01-1e534041a23d';
+const settingsId = '0307e83c-3f95-4d7f-8909-dcd5829588d4';
+const faqId = '848fd3aa-b192-4848-9b71-c77e3c415d29';
+function save(id, content) {
+  const serialized = JSON.stringify({ type: 'doc', content });
+  db.prepare('UPDATE documents SET content=?, updated_at=? WHERE id=? AND content<>?').run(serialized, '2026-12-08 00:00:00', id, serialized);
+  db.prepare('DELETE FROM document_references WHERE source_document_id=?').run(id);
+  const targets = new Set();
+  function walk(node) {
+    for (const mark of node.marks ?? []) if (mark.attrs?.targetId) targets.add(mark.attrs.targetId);
+    if (node.type === 'flagToken' && node.attrs?.targetId) targets.add(node.attrs.targetId);
+    for (const child of node.content ?? []) walk(child);
+  }
+  content.forEach(walk);
+  for (const target of targets) db.prepare('INSERT INTO document_references VALUES (?,?)').run(id, target);
+}
+function chapter(id, title, order, content) {
+  db.prepare("INSERT OR IGNORE INTO documents(id,title,kind,sort_order) VALUES (?,?,'body',?)").run(id, title, order);
+  save(id, content);
+}
+db.exec('BEGIN IMMEDIATE');
+try {
+  chapter(cloudId, '05｜配置个人云同步', 4, [
+    h('开始前'),
+    p('云同步默认关闭。你需要自己的 Linux x86_64 VPS、独立子域名，以及 Nginx、Certbot、systemd 等依赖。请将域名正确解析到服务器，确保 80/443 端口可访问。没有服务器也可以正常使用本地编辑、备份和导入导出。'),
+    h('一、部署服务器'),
+    p('在服务器终端依次运行以下命令，再选择安装。脚本从 GitHub 正式 Release 下载预编译包，无需在 VPS 编译 Rust。'),
+    p('curl -fSL https://raw.githubusercontent.com/husterhyx/Loreweave/main/deploy/server/manage.sh -o /tmp/loreweave-manage.sh'),
+    p('sudo bash /tmp/loreweave-manage.sh'),
+    p('按照提示输入域名、证书邮箱和本机监听端口（默认 32110），确认后安装。请使用未被其他 Nginx 站点占用的子域名。保存本次显示的连接 Token，遗失后只能轮换，不能重新查看原值。'),
+    url('完整部署要求与维护说明', 'https://github.com/husterhyx/Loreweave/blob/main/docs/server-management.md'),
+    h('二、连接桌面端'),
+    p('打开「应用设置 → 本地存储 → 云端同步」。服务器地址填写自己的 HTTPS 地址，例如 https://sync.example.com，不追加 /api/v1 或本机监听端口；再填写连接 Token。'),
+    p('点击「测试连接」。连接成功后，打开「启用自动同步全部项目」，点击「保存配置」，再点击「立即同步」。确认待同步项清空且上次成功时间更新。'),
+    p('在其他设备填写同一地址和 Token。启用后同步全部项目（包括示例和帮助项目）及图片；同名但不同 UUID 的项目会同时保留。主题、字体和阅读位置各设备独立。'),
+    h('三、日常使用与恢复'),
+    p('应用运行时，本地保存后约 3 秒触发同步，每 30 秒检查云端变化。离线可继续编辑，联网后自动重试；也可点击「立即同步」。'),
+    p('同一文档按版本顺序采用较新修改，覆盖和删除记录保留 30 天。在「恢复记录」选择内容，检查预览后点击「恢复此版本」。同步不是独立备份，重要修改前仍建议创建本地安全备份。'),
+    p('关闭自动同步后须点击「保存配置」，不会删除云端数据。Token 存储于 Windows 凭据管理器，已保存时可留空；服务器管理员可以读取正文，当前不是端到端加密。'),
+    h('四、排查问题'),
+    p('连接失败时检查地址、DNS、HTTPS 证书和 Token。服务器上可执行 sudo loreweave-manage diagnose。Token 遗失时执行 sudo loreweave-manage rotate-token，再更新各设备。'),
+    p('恢复服务器备份后，客户端会暂停上传并提示重新对账。「重新合并本地」保留本地修改参与合并；「以云端重建本地」会隐藏云端不存在的本地项目。先确认备份与目标，再选择处理方式。'),
+  ]);
+  chapter(mcpId, '06｜通过 MCP 连接 AI', 5, [
+    h('MCP 能做什么'),
+    p('Loreweave 内置本机 MCP 服务，让 Codex 等 AI 客户端读取、搜索和编辑获授权的项目，也能管理目录、引用和 Flag。MCP 默认关闭，仅在 Loreweave 运行时提供服务。'),
+    h('一、启用与授权'),
+    p('打开「应用设置 → AI 功能」，启用 MCP，检查服务运行状态。按项目选择只读或读写权限；只读适合检索、总结和检查，读写允许 AI 直接保存修改。'),
+    h('二、复制客户端配置'),
+    p('在设置页直接复制 Codex TOML 或通用 JSON 配置，其中包含当前服务地址和 Token。将配置加入对应客户端的 MCP 配置文件，重新加载连接。JSON 适用于支持 Streamable HTTP 和自定义请求头的客户端，不同客户端的入口可能不同。'),
+    p('连接配置包含访问凭据，不要公开或提交到仓库。重置 Token 后，旧配置将失效，需要重新复制配置并连接。云同步 Token 与 MCP Token 是不同用途的凭据。'),
+    h('三、编辑保护与等待'),
+    p('AI 应先读取最新项目和文档版本，再提交修改。碰上自动保存、本地写入或云同步时，MCP 最多等待 4 秒，完成后继续。持续输入、保存失败或版本冲突时仍会停止写入，不会强制覆盖本地草稿。'),
+    p('提示待保存时，请暂停输入并检查保存状态；提示本地写入或云同步忙碌时，等待完成。遇到版本冲突应重新读取并核对内容，不要盲目重复提交。'),
+    h('四、恢复 AI 修改'),
+    p('MCP 写操作保留本地恢复记录，可在 AI 设置页查看。原位恢复需要通过冲突检查；已有后续修改时优先恢复为项目副本，再比较内容。MCP 恢复记录与云同步恢复记录分别管理。'),
+    url('完整 MCP 工具与配置说明', 'https://github.com/husterhyx/Loreweave/blob/main/docs/mcp.md'),
+  ]);
+  const settings = JSON.parse(db.prepare('SELECT content FROM documents WHERE id=?').get(settingsId).content).content;
+  settings[0] = p('应用设置用于调整显示、写作、本地备份、云同步和 AI 接入。界面偏好自动保存在本机；云同步需要点击「保存配置」，MCP 以设置页显示的运行状态与授权为准。');
+  const pos = settings.findIndex(n => textOf(n) === '关于与更新');
+  // Replace the addendum on subsequent runs instead of duplicating it.
+  const existing = settings.findIndex(n => textOf(n) === '云同步与 AI 接入');
+  if (existing >= 0) settings.splice(existing, pos - existing);
+  const insertAt = settings.findIndex(n => textOf(n) === '关于与更新');
+  settings.splice(insertAt, 0, h('云同步与 AI 接入'), p('「本地存储」按项目目录、本地安全备份、项目导入导出和云端同步分区。只有主动启用同步才会上传全部项目与图片。「AI 功能」用于管理本机 MCP 服务、项目权限、客户端配置及恢复记录。'), link('05｜配置个人云同步', cloudId), link('06｜通过 MCP 连接 AI', mcpId));
+  save(settingsId, settings);
+  const faq = JSON.parse(db.prepare('SELECT content FROM documents WHERE id=?').get(faqId).content).content;
+  const deletion = faq.findIndex(n => textOf(n).startsWith('删除操作无法撤销。'));
+  if (deletion >= 0) faq[deletion] = p('普通删除没有即时撤销按钮。重要操作前请导出或创建本地备份；启用云同步后，可从最近 30 天的覆盖/删除记录恢复。MCP 修改另有本地恢复记录，恢复范围以实际记录为准。');
+  const oldDelete = faq.findIndex(n => textOf(n).includes('其中的文档也会被永久删除'));
+  if (oldDelete >= 0) faq[oldDelete] = p('删除文档前请先检查关联。删除 Flag 会移除正文中的对应标记；删除目录会同时删除其中的文档。');
+  if (!faq.some(n => textOf(n) === '如何使用云同步或连接 AI？')) faq.push(h('如何使用云同步或连接 AI？'), link('云同步：部署、连接与多设备恢复', cloudId), link('MCP：客户端配置、自动保存等待与冲突处理', mcpId));
+  save(faqId, faq);
+  if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok') throw new Error('Invalid bundled database');
+  if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Broken foreign keys');
+  db.exec('COMMIT');
+  console.log('Updated bundled help; SQLite integrity and foreign keys verified.');
+} catch (error) { db.exec('ROLLBACK'); throw error; }
+finally { db.close(); }

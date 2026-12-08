@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 
 const writes = new Set<Promise<unknown>>();
 export let localWriteGeneration = 0;
+export const hasLocalWrites = () => writes.size > 0;
 export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
 function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const mutating = /^(create_|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
@@ -27,6 +28,7 @@ export type ProjectDocument = {
   directoryId: string | null;
   sortOrder: number;
   updatedAt: string;
+  revision?: string;
 };
 export type ProjectDirectory = {
   id: string;
@@ -57,12 +59,11 @@ export const projectApi = {
   createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null) => invoke<ProjectDocument>("create_document", { projectId, title, kind, directoryId }),
   createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
   renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
-  saveDocument: (projectId: string, document: ProjectDocument) => invoke<string>("save_document", { projectId, document }),
+  saveDocument: (projectId: string, document: ProjectDocument) => invoke<ProjectDocument>("save_document_versioned", { projectId, document }),
   deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
   deleteDirectory: (projectId: string, directoryId: string) => invoke<void>("delete_directory", { projectId, directoryId }),
   reorderDocuments: (projectId: string, kind: DocumentKind, directoryId: string | null, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, directoryId, documentIds }),
   moveDocument: (projectId: string, documentId: string, directoryId: string | null) => invoke<void>("move_document", { projectId, documentId, directoryId }),
   reorderDirectories: (projectId: string, kind: DocumentKind, directoryIds: string[]) => invoke<void>("reorder_directories", { projectId, kind, directoryIds }),
-  syncDocumentReferences: (projectId: string, sourceDocumentId: string, targetDocumentIds: string[]) => invoke<void>("sync_document_references", { projectId, sourceDocumentId, targetDocumentIds }),
   listBacklinks: (projectId: string, targetDocumentId: string) => invoke<Backlink[]>("list_backlinks", { projectId, targetDocumentId }),
 };

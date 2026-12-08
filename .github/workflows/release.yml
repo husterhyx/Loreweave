@@ -77,4 +77,4 @@ jobs:
         run: |
           cd release-assets
           sha256sum -- *.exe *.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "Loreweave $GITHUB_REF_NAME" --notes-file ../docs/releases/1.1.0.md -- ./*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "Loreweave $GITHUB_REF_NAME" --notes-file ../docs/releases/${GITHUB_REF_NAME#v}.md -- ./*

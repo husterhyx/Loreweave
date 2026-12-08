@@ -25,3 +25,6 @@ src-tauri/gen/
 # Local editor settings
 .idea/workspace.xml
 .idea/dataSources.xml
+
+# Development MCP credentials/settings/recovery
+/mcp/

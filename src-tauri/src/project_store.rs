@@ -11,7 +11,8 @@ pub struct Project { pub id: String, pub name: String }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct Document { pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub directory_id: Option<String>, pub sort_order: i64, pub updated_at: String }
+#[derive(Default, Debug)]
+pub struct Document { #[serde(default)] pub revision: String, pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub directory_id: Option<String>, pub sort_order: i64, pub updated_at: String }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -486,8 +487,9 @@ pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
     let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, id").map_err(|error| error.to_string())?;
-    let documents = statement.query_map([], |row| Ok(Document { id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?, sort_order: row.get(7)?, updated_at: row.get(8)? }))
+    let mut documents = statement.query_map([], |row| Ok(Document { revision: String::new(), id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?, sort_order: row.get(7)?, updated_at: row.get(8)? }))
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    for document in &mut documents { document.revision = crate::document_service::revision(document); }
     Ok(documents)
 }
 
@@ -559,13 +561,15 @@ pub fn create_document(project_id: String, title: String, kind: String, director
     let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1 AND directory_id IS ?2", params![&kind, &directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
     let icon = default_icon(&kind).to_string();
     connection.execute("INSERT INTO documents (id, title, kind, icon, directory_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![&id, &title, &kind, &icon, &directory_id, order]).map_err(|error| error.to_string())?;
-    Ok(Document { id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id, sort_order: order, updated_at: "刚刚".into() })
+    let mut document = Document { revision: String::new(), id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id, sort_order: order, updated_at: "刚刚".into() };
+    document.revision = crate::document_service::revision(&document);
+    Ok(document)
 }
 
-#[tauri::command]
 pub fn save_document(project_id: String, document: Document) -> Result<String, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
-    let connection = open_database(&project_id)?;
+    let mut database = open_database(&project_id)?;
+    let connection = database.transaction().map_err(|e|e.to_string())?;
     let mut title = normalized_document_title(&document.title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
     if duplicate {
@@ -583,8 +587,11 @@ pub fn save_document(project_id: String, document: Document) -> Result<String, S
     let previous_content: String = connection.query_row("SELECT content FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
     let image_references_changed = image_asset_ids_from_content(&previous_content) != image_asset_ids_from_content(&document.content);
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![title, document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
+    crate::document_service::sync_references(&connection, &document.id, &document.content)?;
     if image_references_changed { cleanup_unused_image_assets(&project_id, &connection)?; }
-    connection.query_row("SELECT updated_at FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|error| error.to_string())
+    let updated = connection.query_row("SELECT updated_at FROM documents WHERE id = ?1", [&document.id], |row| row.get::<_,String>(0)).map_err(|error| error.to_string())?;
+    connection.commit().map_err(|e|e.to_string())?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -600,7 +607,7 @@ pub fn delete_document(project_id: String, document_id: String) -> Result<(), St
     Ok(())
 }
 
-#[tauri::command]
+#[cfg(test)]
 pub fn sync_document_references(project_id: String, source_document_id: String, target_document_ids: Vec<String>) -> Result<(), String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut connection = open_database(&project_id)?;
@@ -778,6 +785,20 @@ mod tests {
         delete_project(restored.id).unwrap();
         assert!(list_projects().unwrap().is_empty());
         crate::cloud_sync::exercise_local_replica();
+        crate::mcp_service::exercise_mcp();
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tauri::command]
+pub fn save_document_versioned(project_id: String, document: Document) -> Result<Document,String> {
+    let _guard=crate::cloud_sync::DATA_LOCK.lock();
+    if document.revision.is_empty() { return Err("VERSION_CONFLICT: 请重新读取文档后保存".into()); }
+    if !list_projects()?.iter().any(|p|p.id==project_id) { return Err("VERSION_CONFLICT: 项目已删除，本地草稿已保留".into()); }
+    if !document.revision.is_empty() {
+        let current = list_documents(project_id.clone())?.into_iter().find(|d|d.id==document.id).ok_or("VERSION_CONFLICT: 文档已删除，本地草稿已保留")?;
+        if crate::document_service::revision(&current) != document.revision { return Err("VERSION_CONFLICT: 本地草稿已保留，请先查看最新内容".into()); }
+    }
+    let id=document.id.clone(); save_document(project_id.clone(),document)?;
+    list_documents(project_id)?.into_iter().find(|d|d.id==id).ok_or("Document not found".into())
 }

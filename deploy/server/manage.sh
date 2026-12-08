@@ -68,7 +68,9 @@ cleanup() {
         local recovery
         recovery="$DATA.rollback-$(date +%s)"
         if python3 "$HELPER" extract-backup "$ROLLBACK_ARCHIVE" "$recovery"; then
-          mv "$DATA" "$DATA.failed-$(date +%s)" && mv "$recovery" "$DATA" || true
+          if mv "$DATA" "$DATA.failed-$(date +%s)"; then
+            mv "$recovery" "$DATA" || true
+          fi
           chown -R loreweave-sync:loreweave-sync "$DATA" || true
         fi
       fi
@@ -81,7 +83,7 @@ cleanup() {
     fi
     if [[ -n $SITE_BACKUP && -n $SITE ]]; then
       if [[ $SITE_BACKUP == absent ]]; then rm -f -- "$SITE"; else cp -- "$SITE_BACKUP" "$SITE"; fi
-      nginx_test && nginx_reload || true
+      if nginx_test; then nginx_reload || true; fi
     fi
     if [[ -n $CONFIG_BACKUP && -f $CONFIG_BACKUP ]]; then
       cp "$CONFIG_BACKUP" "$CONF/config.json"

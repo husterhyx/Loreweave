@@ -58,3 +58,14 @@ for (const [index, line] of contexts.entries()) {
     return { budget, tokens, estimate: output.estimatedTokens, omitted: output.omitted, question: !!output.openQuestions };
   }));
 }
+const reviews = lines.filter(line => line.startsWith("MCP_REVIEW="));
+if (reviews.length !== 2) throw new Error("缺少审阅测试样本");
+for (const line of reviews) {
+  const {samples, delta} = JSON.parse(line.slice("MCP_REVIEW=".length));
+  const count = value => encoding.encode(JSON.stringify(value), [], []).length;
+  console.log("审阅范围 · 单处修改需复核", delta.total, "篇，返回", count(delta), "Token");
+  console.table(Object.entries(samples).map(([budget,{first,repeat,us}]) => {
+    if (!repeat.unchanged || !first.documents.length || count(first)>Number(budget)) throw new Error("审阅预算或重复查询异常");
+    return {budget, tokens:count(first), docs:first.documents.length, total:first.total, omitted:first.omittedDetails, repeat:count(repeat), us};
+  }));
+}

@@ -5,12 +5,17 @@ export let localWriteGeneration = 0;
 export const hasLocalWrites = () => writes.size > 0;
 export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
 export function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const mutating = /^(create_|save_library|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
+  const mutating = /^(create_|save_review|save_library|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
   const promise = tauriInvoke<T>(command, args);
   if (mutating) {
     localWriteGeneration++;
     writes.add(promise);
-    void promise.then(() => { writes.delete(promise); if (command !== "save_library") window.dispatchEvent(new Event("loreweave-local-saved")); }, () => { writes.delete(promise); });
+    const reviewAction = (args?.action as { type?: string })?.type;
+    const localOnly = command === "save_library" || (command === "save_review" && reviewAction !== "apply" && reviewAction !== "undo");
+    void promise.then(() => {
+      writes.delete(promise);
+      if (!localOnly) window.dispatchEvent(new Event("loreweave-local-saved"));
+    }, () => { writes.delete(promise); });
   }
   return promise;
 }

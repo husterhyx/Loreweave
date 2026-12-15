@@ -1,0 +1,753 @@
+//! Project-local review threads. Only desktop actions may change decisions or apply text.
+use super::{
+    doc, err,
+    memory::{
+        self,
+        context::{fits, tokens},
+        now, Source,
+    },
+    reads, store, string, Result,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Serialize, Deserialize, Default)]
+struct Board {
+    threads: Vec<Thread>,
+    checks: Vec<Check>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Check {
+    document_id: String,
+    check: String,
+    excerpt: String,
+    fingerprint: String,
+    revision: String,
+    at: i64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    id: String,
+    document_id: String,
+    source_revision: String,
+    fingerprint: String,
+    excerpt: String,
+    prefix: String,
+    suffix: String,
+    kind: String,
+    text: String,
+    author: String,
+    status: String,
+    created_at: i64,
+    evidence_id: Option<String>,
+    evidence_hash: Option<String>,
+    replacement: Option<String>,
+    applied: Option<String>,
+    replies: Vec<Value>,
+    #[serde(default)]
+    scope: BTreeMap<String, Value>,
+    #[serde(default)]
+    group_id: Option<String>,
+}
+impl Thread {
+    fn revision(&self) -> String {
+        doc::hash(&json!(self))
+    }
+    fn anchor(&self) -> &str {
+        self.applied.as_deref().unwrap_or(&self.excerpt)
+    }
+    fn compact(&self, stale: bool) -> Value {
+        let mut v = json!({"reviewId":self.id,"revision":self.revision(),"documentId":self.document_id,
+            "status":self.status,"kind":self.kind,"text":self.text.chars().take(100).collect::<String>(),
+            "stale":stale,"replyCount":self.replies.len()});
+        if let Some(last) = self.replies.iter().rev().find(|r| r["author"] == "author") {
+            v["decision"] = json!(last["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect::<String>());
+        }
+        v
+    }
+}
+impl Board {
+    fn load(c: &Connection) -> Result<Self> {
+        let data = c
+            .query_row("SELECT data FROM project_reviews WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(err)?;
+        data.map(|s| serde_json::from_str(&s).map_err(err))
+            .unwrap_or_else(|| Ok(Self::default()))
+    }
+    fn save(&self, c: &Connection) -> Result<()> {
+        c.execute(
+            "INSERT OR REPLACE INTO project_reviews VALUES(1,?1)",
+            [serde_json::to_string(self).map_err(err)?],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+    fn find(&self, a: &Value) -> Result<usize> {
+        let id = string(a, "reviewId")?;
+        let i = self
+            .threads
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or("NOT_FOUND: review")?;
+        if string(a, "expectedRevision")? != self.threads[i].revision() {
+            return Err("VERSION_CONFLICT: 讨论已更新，请刷新后重试".into());
+        }
+        Ok(i)
+    }
+}
+pub(super) fn snapshot(c: &Connection) -> Result<Value> {
+    Ok(json!(Board::load(c)?))
+}
+pub(super) fn restore(c: &Connection, v: &Value) -> Result<()> {
+    serde_json::from_value::<Board>(v.clone())
+        .map_err(err)?
+        .save(c)
+}
+
+pub(super) fn schema(name: &str, p: &mut serde_json::Map<String, Value>) {
+    let s = json!({"type":"string"});
+    match name {
+        "submit_review" => {
+            p.insert(
+                "items".into(),
+                json!({"type":"array","minItems":1,"maxItems":20,
+                "items":{"type":"object","additionalProperties":false,"properties":{
+                    "documentId":s,"sourceRevision":s,"excerpt":s,"kind":s,"text":s,"replacement":s,
+                    "evidenceId":s,"evidenceRevision":s,"reviewId":s,"expectedRevision":s,
+                    "completed":{"type":"boolean"},"check":s
+                }}}),
+            );
+        }
+        "list_reviews" => {
+            for k in ["reviewId", "status"] {
+                p.insert(k.into(), s.clone());
+            }
+            p.insert("replyOffset".into(), json!({"type":"integer","minimum":0}));
+            p.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":20}),
+            );
+        }
+        "get_review_context" => {
+            for k in ["check", "excerpt", "knownDigest"] {
+                p.insert(k.into(), s.clone());
+            }
+            p.insert("changedOnly".into(), json!({"type":"boolean"}));
+            p.insert(
+                "maxTokens".into(),
+                json!({"type":"integer","minimum":500,"maximum":6000}),
+            );
+        }
+        _ => (),
+    }
+}
+fn bounded<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str> {
+    string(a, k).and_then(|s| {
+        if s.trim().is_empty() || s.chars().count() > max {
+            Err(format!("INVALID_ARGUMENT: {k} must be 1–{max} characters"))
+        } else {
+            Ok(s)
+        }
+    })
+}
+fn check_name(a: &Value) -> Result<&str> {
+    if a.get("check").is_some() {
+        bounded(a, "check", 64)
+    } else {
+        Ok("consistency")
+    }
+}
+fn excerpt(a: &Value, source: &Source) -> Result<String> {
+    if a.get("excerpt").is_none() {
+        return Ok(String::new());
+    }
+    let q = bounded(a, "excerpt", 4000)?;
+    if !source.text.contains(q) {
+        return Err("VERSION_CONFLICT: 所选内容与已保存的原文不符".into());
+    }
+    Ok(q.into())
+}
+fn unique(text: &str, q: &str) -> Option<usize> {
+    if q.is_empty() {
+        return None;
+    }
+    let i = text.find(q)?;
+    (text.rfind(q) == Some(i)).then_some(i)
+}
+fn context(text: &str, q: &str) -> (String, String) {
+    let Some(i) = unique(text, q) else {
+        return Default::default();
+    };
+    let before = &text[..i];
+    (
+        before
+            .chars()
+            .skip(before.chars().count().saturating_sub(16))
+            .collect(),
+        text[i + q.len()..].chars().take(16).collect(),
+    )
+}
+
+struct Index<'a> {
+    c: &'a Connection,
+    sources: BTreeMap<String, Option<Source>>,
+    memories: BTreeMap<String, Vec<Value>>,
+    global: String,
+}
+impl<'a> Index<'a> {
+    fn new(c: &'a Connection) -> Result<Self> {
+        let mut memories = BTreeMap::<String, Vec<Value>>::new();
+        for m in memory::snapshot(c)?["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["status"] == "confirmed")
+        {
+            let key = m["documentId"].as_str().unwrap_or_default();
+            // Tagged, unbound memories are available via get_context for a specific topic.
+            if key.is_empty()
+                && (m["tags"].as_array().is_some_and(|a| !a.is_empty())
+                    || !matches!(
+                        m["kind"].as_str(),
+                        Some("principle" | "decision" | "preference")
+                    ))
+            {
+                continue;
+            }
+            memories.entry(key.into()).or_default().push(m.clone());
+        }
+        Ok(Self {
+            c,
+            sources: BTreeMap::new(),
+            global: doc::hash(&json!(memories.get(""))),
+            memories,
+        })
+    }
+    fn get(&mut self, id: &str) -> Result<Option<&Source>> {
+        if !self.sources.contains_key(id) {
+            self.sources.insert(id.into(), Source::load(self.c, id)?);
+        }
+        Ok(self.sources[id].as_ref())
+    }
+    fn source(&mut self, id: &str) -> Result<&Source> {
+        self.get(id)?.ok_or("NOT_FOUND: document".into())
+    }
+    fn stale(&mut self, t: &Thread) -> Result<bool> {
+        if self
+            .get(&t.document_id)?
+            .is_none_or(|s| s.fingerprint != t.fingerprint)
+        {
+            return Ok(true);
+        }
+        if let Some(id) = &t.evidence_id {
+            return Ok(self.get(id)?.map(|s| &s.fingerprint) != t.evidence_hash.as_ref());
+        }
+        Ok(false)
+    }
+    // The check follows directly linked settings, confirmed memories and explicit evidence.
+    fn signature(&mut self, b: &Board, id: &str) -> Result<String> {
+        let mut links = self.source(id)?.links.clone();
+        links.insert(id.into());
+        links.extend(
+            b.threads
+                .iter()
+                .filter(|t| t.document_id == id)
+                .filter_map(|t| t.evidence_id.clone()),
+        );
+        let mut deps = vec![json!(self.global)];
+        for t in b.threads.iter().filter(|t| t.document_id == id) {
+            if t.author == "author" || t.replies.iter().any(|r| r["author"] == "author") {
+                deps.push(json!([
+                    t.id,
+                    t.status,
+                    t.replies
+                        .iter()
+                        .filter(|r| r["author"] == "author")
+                        .collect::<Vec<_>>()
+                ]));
+            }
+        }
+        for key in links {
+            let hash = self.get(&key)?.map(|s| s.fingerprint.clone());
+            deps.push(json!([key, hash, self.memories.get(&key)]))
+        }
+        Ok(doc::hash(&json!(deps)))
+    }
+}
+
+fn add(c: &Connection, b: &mut Board, a: &Value, author: &str) -> Result<Value> {
+    let text = bounded(a, "text", 2000)?;
+    if a.get("reviewId").is_some() {
+        let i = b.find(a)?;
+        let t = &mut b.threads[i];
+        if a.as_object().unwrap().keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "text" | "reviewId" | "expectedRevision" | "type"
+            )
+        }) {
+            return Err("INVALID_ARGUMENT: reply fields".into());
+        }
+        t.replies
+            .push(json!({"author":author,"text":text,"at":now()}));
+        return Ok(json!({"reviewId":t.id,"revision":t.revision()}));
+    }
+    let id = string(a, "documentId")?;
+    let s = Source::load(c, id)?.ok_or("NOT_FOUND: document")?;
+    if string(a, "sourceRevision")? != s.revision {
+        return Err("VERSION_CONFLICT: document".into());
+    }
+    let q = excerpt(a, &s)?;
+    let kind = if a.get("kind").is_some() {
+        bounded(a, "kind", 32)?
+    } else {
+        "疑似冲突"
+    };
+    let replacement = if a.get("replacement").is_some() {
+        if q.is_empty() {
+            return Err("INVALID_ARGUMENT: replacement requires excerpt".into());
+        }
+        Some(bounded(a, "replacement", 4000)?.to_owned())
+    } else {
+        None
+    };
+    let evidence_id = a["evidenceId"].as_str();
+    let evidence_hash = if let Some(eid) = evidence_id {
+        let e = Source::load(c, eid)?.ok_or("NOT_FOUND: evidence")?;
+        if string(a, "evidenceRevision")? != e.revision {
+            return Err("VERSION_CONFLICT: evidence".into());
+        }
+        Some(e.fingerprint)
+    } else {
+        None
+    };
+    if author == "ai" {
+        if let Some(t) = b.threads.iter().find(|t| {
+            t.author == author
+                && t.document_id == id
+                && t.excerpt == q
+                && t.kind == kind
+                && t.fingerprint == s.fingerprint
+                && t.evidence_id.as_deref() == evidence_id
+                && t.evidence_hash == evidence_hash
+                && (t.text == text || (!q.is_empty() && t.status == "ignored"))
+        }) {
+            return Ok(json!({"reviewId":t.id,"duplicate":true,"revision":t.revision()}));
+        }
+    }
+    let (prefix, suffix) = context(&s.text, &q);
+    let t = Thread {
+        id: uuid::Uuid::new_v4().to_string(),
+        document_id: id.into(),
+        source_revision: s.revision,
+        fingerprint: s.fingerprint,
+        excerpt: q,
+        prefix,
+        suffix,
+        kind: kind.into(),
+        text: text.into(),
+        author: author.into(),
+        status: "pending".into(),
+        created_at: now(),
+        evidence_id: evidence_id.map(str::to_owned),
+        evidence_hash,
+        replacement,
+        applied: None,
+        replies: vec![],
+        scope: BTreeMap::new(),
+        group_id: None,
+    };
+    let result = json!({"reviewId":t.id,"revision":t.revision()});
+    b.threads.push(t);
+    Ok(result)
+}
+pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
+    let mut board = Board::load(c)?;
+    let mut out = vec![];
+    let mut completed = vec![];
+    for item in a["items"].as_array().ok_or("INVALID_ARGUMENT: items")? {
+        if item["completed"] == true {
+            if item.as_object().unwrap().keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "documentId" | "sourceRevision" | "check" | "excerpt" | "completed"
+                )
+            }) {
+                return Err("INVALID_ARGUMENT: separate findings from completion".into());
+            }
+            completed.push(item);
+            out.push(json!({"completed":true}));
+        } else {
+            out.push(add(c, &mut board, item, "ai")?)
+        }
+    }
+    let mut index = Index::new(c)?;
+    for item in completed {
+        let id = string(item, "documentId")?;
+        let s = index.source(id)?;
+        let revision = string(item, "sourceRevision")?;
+        if s.revision != revision {
+            return Err("VERSION_CONFLICT: document".into());
+        }
+        let check = check_name(item)?;
+        let q = excerpt(item, s)?;
+        let fingerprint = index.signature(&board, id)?;
+        board
+            .checks
+            .retain(|x| x.document_id != id || x.check != check || x.excerpt != q);
+        board.checks.push(Check {
+            document_id: id.into(),
+            check: check.into(),
+            excerpt: q,
+            fingerprint,
+            revision: revision.into(),
+            at: now(),
+        })
+    }
+    board.save(c)?;
+    Ok(json!(out))
+}
+
+pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
+    let b = Board::load(c)?;
+    let mut index = Index::new(c)?;
+    if name == "list_reviews" {
+        if let Some(id) = a["reviewId"].as_str() {
+            let t = b
+                .threads
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or("NOT_FOUND: review")?;
+            let offset = a["replyOffset"].as_u64().unwrap_or_default() as usize;
+            let mut v = json!(t);
+            v["revision"] = json!(t.revision());
+            v["stale"] = json!(index.stale(t)?);
+            v["replies"] = json!(t.replies.iter().skip(offset).take(5).collect::<Vec<_>>());
+            v["replyCount"] = json!(t.replies.len());
+            if offset.saturating_add(5) < t.replies.len() {
+                v["nextReplyOffset"] = json!(offset + 5)
+            }
+            return Ok(v);
+        }
+        let mut items = vec![];
+        for t in b.threads.iter().rev().filter(|t| {
+            a["documentId"]
+                .as_str()
+                .is_none_or(|id| id == t.document_id)
+                && a["status"].as_str().is_none_or(|s| s == t.status)
+        }) {
+            items.push(t.compact(index.stale(t)?))
+        }
+        let mut page = a.clone();
+        if !a["limit"].is_number() {
+            page["limit"] = json!(10)
+        }
+        return Ok(super::page(items, &page));
+    }
+    let check = check_name(a)?;
+    let mut selection = String::new();
+    let ids = if let Some(id) = a["documentId"].as_str() {
+        selection = excerpt(a, index.source(id)?)?;
+        vec![id.to_string()]
+    } else {
+        if a.get("excerpt").is_some() {
+            return Err("INVALID_ARGUMENT: specify documentId for excerpt".into());
+        }
+        c.prepare("SELECT id FROM documents ORDER BY id")
+            .map_err(err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?
+    };
+    let mut queue = vec![];
+    let query = a["query"].as_str().unwrap_or("").to_lowercase();
+    if query.len() > 1024 {
+        return Err("INVALID_ARGUMENT: query too long".into());
+    }
+    let checks: BTreeMap<_, _> = b
+        .checks
+        .iter()
+        .filter(|x| x.check == check && x.excerpt == selection)
+        .map(|x| (&x.document_id, x))
+        .collect();
+    for id in ids {
+        if !query.is_empty() {
+            let s = index.source(&id)?;
+            if !s.title.to_lowercase().contains(&query) && !s.text.to_lowercase().contains(&query) {
+                continue;
+            }
+        }
+        let state = match checks.get(&id) {
+            None => "unchecked",
+            Some(x) if x.fingerprint == index.signature(&b, &id)? => "current",
+            _ => "recheck",
+        };
+        if state != "current" || a["changedOnly"] != true {
+            queue.push((id, state))
+        }
+    }
+    let budget = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let mut out = json!({"check":check,"scope":if selection.is_empty(){"document"}else{"selection"},
+        "total":queue.len(),"documents":[],"omittedDetails":0,"estimatedTokens":9999,"digest":"0".repeat(64)});
+    let mut details = vec![];
+    let mut count = 0;
+    for (id, state) in queue.iter().skip(offset).take(20) {
+        let s = index.source(id)?;
+        let mut item = json!({"documentId":id,"revision":s.revision,"title":s.title,"state":state});
+        if *state != "unchecked" {
+            item["checkedAt"] = json!(checks[id].at);
+        }
+        let mut next = out.clone();
+        next["documents"].as_array_mut().unwrap().push(item);
+        if !fits(&next, budget.saturating_sub(45)) || (count > 0 && !fits(&next, budget * 2 / 3)) {
+            break;
+        }
+        out = next;
+        count += 1;
+        let mut links = s.links.clone();
+        for t in b.threads.iter().rev().filter(|t| t.document_id == *id) {
+            if let Some(e) = &t.evidence_id {
+                links.insert(e.clone());
+            }
+            details.push(("reviews", t.compact(index.stale(t)?)));
+        }
+        for key in std::iter::once(id).chain(links.iter()) {
+            if let Some(src) = index.get(key)? {
+                if key != id {
+                    details.push(("evidence", json!({"documentId":key,"title":src.title})))
+                }
+                let fingerprint = src.fingerprint.clone();
+                for m in index
+                    .memories
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m["fingerprint"] == fingerprint)
+                {
+                    details.push((
+                        "memories",
+                        json!({"id":m["id"],"documentId":key,"text":m["text"]}),
+                    ))
+                }
+            }
+        }
+    }
+    if offset.saturating_add(count) < queue.len() {
+        out["nextOffset"] = json!(offset + count)
+    }
+    for m in index
+        .memories
+        .get("")
+        .into_iter()
+        .flatten()
+        .filter(|_| count > 0)
+    {
+        details.push(("memories", json!({"id":m["id"],"text":m["text"]})))
+    }
+    let mut seen = BTreeSet::new();
+    let mut omitted = 0;
+    let signature = doc::hash(&json!([&queue, selection, &details]));
+    for (key, item) in details {
+        if !seen.insert(item.to_string()) {
+            continue;
+        }
+        if out.get(key).is_none() {
+            out[key] = json!([])
+        }
+        out[key].as_array_mut().unwrap().push(item);
+        if !fits(&out, budget.saturating_sub(10)) {
+            out[key].as_array_mut().unwrap().pop();
+            omitted += 1;
+        }
+    }
+    out["omittedDetails"] = json!(omitted);
+    let digest = doc::hash(&json!([signature, out]));
+    if a["knownDigest"] == digest {
+        return Ok(json!({"unchanged":true,"digest":digest}));
+    }
+    out["digest"] = json!(digest);
+    out["estimatedTokens"] = json!(tokens(&out.to_string()));
+    if !fits(&out, budget) {
+        return Err("INVALID_ARGUMENT: increase maxTokens".into());
+    }
+    Ok(out)
+}
+
+// Restrict automated changes to one unique run of text. No flattening or
+// serializing through plain text, so adjacent images, tokens and styles survive.
+fn replace_run(v: &mut Value, from: &str, to: &str) -> bool {
+    if v["type"] == "text" {
+        if v["marks"].as_array().into_iter().flatten().any(|m| {
+            matches!(
+                m["type"].as_str(),
+                Some("documentReference" | "manualLink" | "flagReference")
+            )
+        }) {
+            return false;
+        }
+        if let Some(s) = v["text"].as_str().filter(|s| s.contains(from)) {
+            v["text"] = json!(s.replacen(from, to, 1));
+            return true;
+        }
+    }
+    v["content"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .any(|n| replace_run(n, from, to))
+}
+fn change(c: &Connection, b: &mut Board, i: usize, a: &Value, undo: bool) -> Result<Value> {
+    let t = &b.threads[i];
+    let id = t.document_id.clone();
+    let d = reads::lookup(c, &id)?.ok_or("NOT_FOUND: 原文已删除")?;
+    let source = Source::load(c, &id)?.unwrap();
+    let from = t.anchor().to_owned();
+    let to = if undo {
+        if t.applied.is_none() {
+            return Err("没有可撤销的修改".into());
+        }
+        t.excerpt.clone()
+    } else {
+        if t.applied.is_some()
+            || t.replacement.is_none()
+            || !matches!(t.status.as_str(), "pending" | "deferred")
+        {
+            return Err("建议不可应用".into());
+        }
+        if Index::new(c)?.stale(t)? {
+            return Err("VERSION_CONFLICT: 原文或依据已变化，请复核".into());
+        }
+        bounded(a, "replacement", 4000)?.to_string()
+    };
+    if d.revision != string(a, "documentRevision")?
+        || (d.revision != t.source_revision
+            && (!undo || context(&source.text, &from) != (t.prefix.clone(), t.suffix.clone())))
+        || unique(&source.text, &from).is_none()
+    {
+        return Err("VERSION_CONFLICT: 版本变化或无法唯一定位，请手动核对".into());
+    }
+    let mut body = doc::parse(&d.content);
+    if to == from || to.contains(['\r', '\n']) || !replace_run(&mut body, &from, &to) {
+        return Err("无法安全替换跨格式、链接或多段内容，请手动处理".into());
+    }
+    let raw = body.to_string();
+    c.execute(
+        "UPDATE documents SET content=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+        params![raw, id],
+    )
+    .map_err(err)?;
+    doc::sync_references(c, &id, &raw)?;
+    let updated = Source::load(c, &id)?.unwrap();
+    if unique(&updated.text, &to).is_none() {
+        return Err("修改后无法唯一定位以供撤销，请扩大替换的原文范围".into());
+    }
+    let start = unique(&source.text, &from).unwrap();
+    for (j, other) in b.threads.iter_mut().enumerate() {
+        if other.document_id != id || (j != i && other.source_revision != d.revision) {
+            continue;
+        }
+        if j != i {
+            let q = other.anchor();
+            let Some(pos) = unique(&source.text, q) else {
+                continue;
+            };
+            if pos < start + from.len() && pos + q.len() > start {
+                continue;
+            }
+            if unique(&updated.text, q).is_none() {
+                continue;
+            }
+        } else {
+            other.applied = (!undo).then_some(to.clone());
+            other.status = if undo { "pending" } else { "accepted" }.into();
+            other.replies.push(json!({"author":"author","at":now(),"text":if undo{"已撤销修改"}else{"已接受修改"},"from":from,"to":to}));
+        }
+        other.source_revision = updated.revision.clone();
+        other.fingerprint = updated.fingerprint.clone();
+        (other.prefix, other.suffix) = context(&updated.text, other.anchor());
+    }
+    Ok(json!(reads::lookup(c, &id)?))
+}
+fn view(c: &Connection, b: &Board) -> Result<Value> {
+    let mut index = Index {
+        c,
+        sources: BTreeMap::new(),
+        memories: BTreeMap::new(),
+        global: String::new(),
+    };
+    let mut rows = vec![];
+    for t in b.threads.iter().rev() {
+        let mut v = json!(t);
+        v["revision"] = json!(t.revision());
+        v["stale"] = json!(index.stale(t)?);
+        v["located"] =
+            json!(index
+                .get(&t.document_id)?
+                .is_some_and(|s| unique(&s.text, t.anchor()).is_some()));
+        rows.push(v)
+    }
+    Ok(json!({"threads":rows,"checked":b.checks.len()}))
+}
+#[tauri::command]
+pub(crate) fn project_reviews(project_id: String) -> Result<Value> {
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    let c = store::open_database(&project_id)?;
+    view(&c, &Board::load(&c)?)
+}
+#[tauri::command]
+pub(crate) fn save_review(project_id: String, action: Value) -> Result<Value> {
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    if crate::cloud_sync::project_deleted(&project_id)? {
+        return Err("NOT_FOUND: project".into());
+    }
+    let mut c = store::open_database(&project_id)?;
+    let tx = c.transaction().map_err(err)?;
+    let mut b = Board::load(&tx)?;
+    let mut document = Value::Null;
+    let mut selected = action["reviewId"].clone();
+    match string(&action, "type")? {
+        "add" | "reply" => selected = add(&tx, &mut b, &action, "author")?["reviewId"].clone(),
+        "status" => {
+            let i = b.find(&action)?;
+            let t = &mut b.threads[i];
+            if t.applied.is_some() {
+                return Err("请先撤销已应用的修改".into());
+            }
+            let status = string(&action, "status")?;
+            if !matches!(status, "pending" | "deferred" | "resolved" | "ignored") {
+                return Err("INVALID_ARGUMENT: status".into());
+            }
+            let text = bounded(&action, "text", 500)?;
+            t.status = status.into();
+            t.replies
+                .push(json!({"author":"author","text":text,"at":now(),"status":status}));
+        }
+        "apply" | "undo" => {
+            let i = b.find(&action)?;
+            document = change(&tx, &mut b, i, &action, action["type"] == "undo")?;
+        }
+        _ => return Err("INVALID_ARGUMENT: action".into()),
+    }
+    b.save(&tx)?;
+    let mut result = view(&tx, &b)?;
+    result["document"] = document;
+    result["selected"] = selected;
+    tx.commit().map_err(err)?;
+    Ok(result)
+}
+#[cfg(test)]
+pub(crate) mod tests;

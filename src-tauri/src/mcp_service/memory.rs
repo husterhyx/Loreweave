@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod context;
+pub(super) mod context;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -136,7 +136,7 @@ impl Entry {
     }
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -192,15 +192,15 @@ pub(super) fn restore(c: &Connection, v: &Value) -> Result<()> {
 }
 
 // Only text, title, semantic links, flags and stable asset identities affect freshness.
-struct Source {
-    fingerprint: String,
-    revision: String,
-    text: String,
-    links: BTreeSet<String>,
-    title: String,
+pub(super) struct Source {
+    pub fingerprint: String,
+    pub revision: String,
+    pub text: String,
+    pub links: BTreeSet<String>,
+    pub title: String,
 }
 impl Source {
-    fn load(c: &Connection, id: &str) -> Result<Option<Self>> {
+    pub(super) fn load(c: &Connection, id: &str) -> Result<Option<Self>> {
         let Some(d) = reads::lookup(c, id)? else {
             return Ok(None);
         };
@@ -375,8 +375,11 @@ fn insert(c: &Connection, lib: &mut Library, d: Draft, ai: bool) -> Result<Value
     Ok(result)
 }
 
-pub(super) fn propose(c: &Connection, args: &Value) -> Result<Value> {
+pub(super) fn propose(c: &Connection, args: &Value, restricted: bool) -> Result<Value> {
     let mut lib = Library::load(c)?;
+    if restricted {
+        lib.profile.auto_accept.clear();
+    }
     let mut items = vec![];
     for input in args["items"].as_array().ok_or("INVALID_ARGUMENT: items")? {
         items.push(insert(
@@ -394,6 +397,38 @@ fn database(id: &str) -> Result<Connection> {
         return Err("NOT_FOUND: project".into());
     }
     store::open_database(id)
+}
+
+// Limit passive checks to confirmed entries whose source was saved or deleted.
+// Return short titles only, never the whole library and history on each save.
+#[tauri::command]
+pub(crate) fn stale_memories(
+    project_id: String,
+    document_ids: Option<Vec<String>>,
+) -> Result<Vec<Value>> {
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    let c = database(&project_id)?;
+    let mut sources = Sources::new(&c);
+    let mut out = vec![];
+    let mut stmt = c
+        .prepare(
+            "SELECT data FROM project_memories WHERE json_extract(data,'$.status')='confirmed'
+        AND json_extract(data,'$.documentId') IS NOT NULL
+        AND (?1 IS NULL OR json_extract(data,'$.documentId') IN (SELECT value FROM json_each(?1)))",
+        )
+        .map_err(err)?;
+    let ids = document_ids.map(|v| json!(v).to_string());
+    for row in stmt
+        .query_map([ids], |row| row.get::<_, String>(0))
+        .map_err(err)?
+    {
+        let m: Entry = serde_json::from_str(&row.map_err(err)?).map_err(err)?;
+        let state = sources.state(&m)?;
+        if matches!(state, "stale" | "missing") {
+            out.push(json!({"documentId":m.document_id,"status":"confirmed","sourceState":state,"text":m.text.chars().take(60).collect::<String>()}));
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]

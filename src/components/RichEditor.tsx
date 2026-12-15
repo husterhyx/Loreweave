@@ -1,3 +1,5 @@
+import { reviewKey, reviewPlugin, textMap } from "./reviewMarks";
+import type { Review } from "../lib/reviews";
 import { EditorContent, useEditor } from "@tiptap/react";
 import type { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -18,7 +20,7 @@ import { StoryImage } from "./StoryImage";
 import { Spoiler } from "./Spoiler";
 import type { ImportedImage } from "../lib/project-api";
 
-type Props = { onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -58,7 +60,7 @@ function isImageTransfer(transfer: DataTransfer | null) {
     || Array.from(transfer.types).some((type) => ["Files", "text/uri-list", "text/html"].includes(type));
 }
 
-export default function RichEditor({ onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
+export default function RichEditor({ onReview, reviewThreads, onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
@@ -200,6 +202,8 @@ export default function RichEditor({ onRemember, documentId, content, preview, s
     },
   });
   useEffect(() => { editorRef.current = editor; return () => { if (editorRef.current === editor) editorRef.current = null; }; }, [editor]);
+  const openReview = useRef(onReview);
+  openReview.current = onReview;
   // Reference targets are updated whenever the parent saves a keystroke.
   // They must not themselves trigger normalization, or a pause while typing
   // would incorrectly turn a partial title into a link.
@@ -316,7 +320,13 @@ export default function RichEditor({ onRemember, documentId, content, preview, s
       for (let offset = 0; offset < node.text.length; offset += 1) positions.push(position + offset);
       return true;
     });
-    const index = text.toLocaleLowerCase().indexOf(keyword.toLocaleLowerCase());
+    if (searchFocusRequest.exact) {
+      const mapped = textMap(editor.state.doc);
+      text = mapped.text;
+      positions.length = 0;
+      for (const p of mapped.positions) positions.push(p);
+    }
+    const index = searchFocusRequest.exact ? (text.indexOf(keyword) === text.lastIndexOf(keyword) ? text.indexOf(keyword) : -1) : text.toLocaleLowerCase().indexOf(keyword.toLocaleLowerCase());
     if (index >= 0 && positions[index] !== undefined) {
       const from = positions[index];
       const lastPosition = positions[Math.min(positions.length - 1, index + keyword.length - 1)];
@@ -336,6 +346,12 @@ export default function RichEditor({ onRemember, documentId, content, preview, s
     handledSearchFocusRef.current = searchFocusRequest.id;
     onSearchFocused();
   }, [editor, hideMenu, onSearchFocused, searchFocusRequest]);
+  useEffect(() => {
+    const marks = reviewThreads?.filter(t=>t.documentId===documentId && t.status==="pending" && t.located && !t.stale);
+    if (!editor || editor.isDestroyed || !marks?.length) return;
+    editor.registerPlugin(reviewPlugin(marks, id=>openReview.current?.(undefined,id)));
+    return () => { if (!editor.isDestroyed) editor.unregisterPlugin(reviewKey); };
+  },[documentId,editor,reviewThreads]);
   useEffect(() => {
     if (!editor || !outlineFocusRequest || handledOutlineFocusRef.current === outlineFocusRequest.id) return;
     let headingPosition: number | null = null;
@@ -408,6 +424,11 @@ export default function RichEditor({ onRemember, documentId, content, preview, s
   const findFlagReference = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-flag-token], [data-flag-reference]") : null;
   return <div ref={editorRootRef} className={`rich-editor spacing-${spacing} text-scale-${textScale} font-${font} ${preview ? "is-preview" : ""}`} onClick={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { const target = flagPreviewTargets.find((item) => item.id === flagReference.dataset.targetId); if (target) showHoveredReference({ ...target, kind: "flag" }, event.clientX, event.clientY); else setHoveredReference(null); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) showHoveredReference(target, event.clientX, event.clientY); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { showHoveredReference({ id: manualLink.dataset.href, title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, event.clientX, event.clientY); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) showHoveredReference({ ...target, kind: "setting" }, event.clientX, event.clientY); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
     {!preview && menu.visible && <div className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
+      {onReview && <button title="添加批注或审阅选区" onMouseDown={keepSelection} onClick={()=>{
+        const {from,to}=editor.state.selection;
+        const selection=editor.state.doc.textBetween(from,to,"\n",n=>n.type.name==="flagToken"?n.attrs.title:n.type.name==="image"?"[图片]":"\n").trim();
+        hideMenu(); if(selection)onReview(selection);
+      }}>评</button>}
       {onRemember && <button title="添加到项目记忆" onMouseDown={keepSelection} onClick={() => {
         const { from, to } = editor.state.selection;
         const selection = editor.state.doc.textBetween(from, to, "\n").trim();

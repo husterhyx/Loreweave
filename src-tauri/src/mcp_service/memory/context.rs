@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 
 // Deterministic estimate, not a provider tokenizer. Count JSON punctuation and
 // multi-byte text conservatively. Byte cap remains independent of this estimate.
-fn tokens(raw: &str) -> usize {
+pub(crate) fn tokens(raw: &str) -> usize {
     raw.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() {
@@ -17,7 +17,7 @@ fn tokens(raw: &str) -> usize {
         .sum::<usize>()
         .div_ceil(3)
 }
-fn fits(v: &Value, limit: usize) -> bool {
+pub(crate) fn fits(v: &Value, limit: usize) -> bool {
     let raw = v.to_string();
     raw.len() <= 32768 && tokens(&raw) <= limit
 }

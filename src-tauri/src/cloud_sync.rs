@@ -917,6 +917,7 @@ pub fn exercise_local_replica() {
     let rev = project_store::list_documents(p.id.clone()).unwrap()[0].revision.clone();
     crate::mcp_service::memory::save_library(p.id.clone(),memory["revision"].as_str().unwrap().into(),
         json!({"type":"add","draft":{"kind":"summary","text":"本地专属摘要","documentId":doc.id,"sourceRevision":rev}})).unwrap();
+    crate::mcp_service::reviews::save_review(p.id.clone(),json!({"type":"add","documentId":doc.id,"sourceRevision":rev,"text":"本地专属批注"})).unwrap();
     let checkpoint = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let mut remote = original.clone();
     remote.operation_id = uuid::Uuid::new_v4().to_string();
@@ -928,6 +929,12 @@ pub fn exercise_local_replica() {
     let library = crate::mcp_service::memory::project_library(p.id.clone()).unwrap();
     assert_eq!(library["entries"][0]["text"],"本地专属摘要");
     assert_eq!(library["entries"][0]["sourceState"],"stale");
+    assert_eq!(crate::mcp_service::memory::stale_memories(p.id.clone(), Some(vec![doc.id.clone()])).unwrap().len(),1);
+    assert!(crate::mcp_service::memory::stale_memories(p.id.clone(), Some(vec![])).unwrap().is_empty());
+    let board = crate::mcp_service::reviews::project_reviews(p.id.clone()).unwrap();
+    assert_eq!(board["threads"][0]["text"],"本地专属批注");
+    assert_eq!(board["threads"][0]["stale"],true);
+    assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属批注")));
     assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属摘要")));
     let changes = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id,"cursor":checkpoint["cursor"]})).unwrap();
     crate::mcp::runtime().lock().settings = previous;

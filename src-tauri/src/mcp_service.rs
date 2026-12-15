@@ -1,5 +1,6 @@
 pub(crate) mod changes;
 mod reads;
+pub(crate) mod reviews;
 pub(crate) mod memory;
 
 use crate::{document_service as doc, project_store as store};
@@ -108,7 +109,7 @@ pub fn is_write(name: &str) -> bool {
             | "read_document"
             | "read_documents"
             | "get_changes"
-            | "get_context" | "list_memories"
+            | "get_context" | "list_memories" | "list_reviews" | "get_review_context"
             | "search_documents"
             | "get_references"
             | "list_recovery"
@@ -122,6 +123,9 @@ pub fn tools() -> &'static [rmcp::model::Tool] {
 fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
+        ("get_review_context","Review queue by check (default consistency). Optional documentId/excerpt or changedOnly. Read omitted evidence on demand. Never marks complete.",vec!["projectId"]),
+        ("list_reviews","Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
+        ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
         ("get_context","Start writing with relevant confirmed memories and sources. Budget defaults to ~2000 tokens. Repeat with knownDigest to skip unchanged data.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
@@ -181,7 +185,10 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         }
         properties.insert("view".into(),json!({"type":"string","enum":["compact","full"]}));
         memory::schema(name,&mut properties);
+        reviews::schema(name,&mut properties);
         let optional:&[&str]=match name {
+            "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
+            "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
             "get_context"=> &["task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
@@ -199,14 +206,15 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         serde_json::from_value(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!is_write(name),"destructiveHint":name.starts_with("delete_"),"idempotentHint":true,"openWorldHint":false}})).unwrap()
     }).collect()
 }
-fn permission(id: &str, write: bool) -> Result<()> {
+fn permission(id: &str, name: &str) -> Result<()> {
     let r = crate::mcp::runtime().lock();
     if !r.settings.enabled {
         return Err("PERMISSION_DENIED: MCP is disabled".into());
     }
     match r.settings.projects.get(id).map(String::as_str) {
         Some("write") => Ok(()),
-        Some("read") if !write => Ok(()),
+        Some("suggest") if matches!(name,"submit_review"|"propose_memory") => Ok(()),
+        Some("read" | "suggest") if !is_write(name) => Ok(()),
         _ => Err("PERMISSION_DENIED: project is not authorized for this operation".into()),
     }
 }
@@ -219,8 +227,10 @@ pub fn snapshot(id: &str) -> Result<Value> {
     docs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut dirs = store::list_directories(id.into())?;
     dirs.sort_by(|a, b| a.id.cmp(&b.id));
-    let library = memory::snapshot(&store::open_database(id)?)?;
-    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library}))
+    let c = store::open_database(id)?;
+    let library = memory::snapshot(&c)?;
+    let reviews = reviews::snapshot(&c)?;
+    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews}))
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
@@ -320,7 +330,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
             return Err("PERMISSION_DENIED: project creation is disabled".into());
         }
     } else {
-        permission(id, is_write(name))?;
+        permission(id, name)?;
     }
     if is_write(name) {
         return write(name, args);
@@ -336,6 +346,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         }
         return match name {
             "get_context" | "list_memories" => memory::read(id,args,name),
+            "list_reviews" | "get_review_context" => reviews::read(&store::open_database(id)?,args,name),
             "get_changes" => changes::query(id, args),
             _ => reads::execute(name, id, args),
         };
@@ -409,7 +420,7 @@ fn write(name: &str, args: &Value) -> Result<Value> {
         if before.is_null() {
             return Err("NOT_FOUND: project".into());
         }
-        if name != "propose_memory" {
+        if !matches!(name,"propose_memory"|"submit_review") {
             let actual = if let Some(did) = args["documentId"].as_str() {
                 document(id, did)?.revision
             } else {
@@ -505,7 +516,7 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if name == "propose_memory" {
+    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
@@ -530,7 +541,11 @@ fn mutate_database(
     let tx = c.transaction().map_err(err)?;
     let mut result = json!({"ok":true,"operationId":op});
     match name {
-        "propose_memory" => result["items"] = memory::propose(&tx, a)?,
+        "propose_memory" => {
+            let restricted = crate::mcp::runtime().lock().settings.projects.get(id).is_none_or(|p| p != "write");
+            result["items"] = memory::propose(&tx, a, restricted)?;
+        }
+        "submit_review" => result["items"] = reviews::submit(&tx, a)?,
         "create_directory" => {
             let t = title(a, "title")?;
             let k = kind(a)?;
@@ -870,6 +885,9 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
             .ok_or("RECOVERY_CONFLICT: interrupted operation can only be recovered as a copy")?;
         let expected: Value = serde_json::from_str(&after).map_err(err)?;
         let mut actual = current.clone();
+        if expected.get("reviews").is_none() {
+            if let Some(o) = actual.as_object_mut() { o.remove("reviews"); }
+        }
         if expected.get("library").is_none() {
             if let Some(o) = actual.as_object_mut() { o.remove("library"); }
         }
@@ -932,6 +950,7 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
             d["content"].as_str().unwrap_or(""),
         )?;
     }
+    if let Some(reviews) = before.get("reviews") { reviews::restore(&tx, reviews)?; }
     if let Some(library) = before.get("library") {
         memory::restore(&tx, library)?;
     }
@@ -1131,6 +1150,7 @@ pub fn exercise_mcp() {
     .unwrap_err()
     .starts_with("CURSOR_INVALID"));
     memory::exercise(&p.id, did, &hidden.id);
+    reviews::tests::exercise(&p.id, &hidden.id);
     drop(_guard);
     crate::mcp::exercise_http(&p.id);
 }

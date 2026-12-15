@@ -16,7 +16,7 @@ export function ProfileFields({ value, change }: { value: Profile; change: (v: P
 }
 
 export type LibraryTab = "all" | "current" | "pending" | "history" | "batch" | "profile";
-export type LibraryRequest = { tab: LibraryTab; selection?: string };
+export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: string };
 type Props = {
   projectId: string; projectName: string; documents: ProjectDocument[]; activeId: string | null;
   request: LibraryRequest; onClose: () => void; onSaved: () => void;
@@ -39,8 +39,8 @@ export default function MemoryCenter({ projectId, projectName, documents, active
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [editing, setEditing] = useState<Memory | "new" | null>(request.selection ? "new" : null);
-  const [text, setText] = useState(request.selection ?? "");
+  const [editing, setEditing] = useState<Memory | "new" | null>(request.selection || request.draft ? "new" : null);
+  const [text, setText] = useState(request.draft ?? request.selection ?? "");
   const [quote, setQuote] = useState(Array.from(request.selection ?? "").slice(0,240).join(""));
   const [kind, setKind] = useState<Kind>("decision");
   const [tags, setTags] = useState("");
@@ -135,7 +135,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
           <h3>项目类型与创作说明</h3>
           <ProfileFields value={profile} change={setProfile}/>
           <h3>自动接受外部 AI 提交的资料</h3>
-          <small>仅适用于有读写权限的 MCP 连接。未勾选的资料需手动确认，不会自动请求 AI。</small>
+          <small>仅适用于完整读写权限。读写建议提交的资料始终待确认。未勾选的资料需手动确认，不会自动请求 AI。</small>
           <div className="memory-options">{auxiliary.map(k => <label key={k}>
             <input type="checkbox" checked={profile.autoAccept.includes(k)} onChange={e => setProfile({ ...profile, autoAccept: e.target.checked ? [...profile.autoAccept,k] : profile.autoAccept.filter(t => t !== k) })}/>{kinds[k]}
           </label>)}</div>

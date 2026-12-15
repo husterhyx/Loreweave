@@ -1,3 +1,6 @@
+import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
+import { useReviews } from "../lib/reviews";
+import { MessageSquareText } from "lucide-react";
 import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
 import { initialProfile, validProfile } from "../lib/memory";
 import McpSettings from "../components/McpSettings";
@@ -369,7 +372,7 @@ export default function App() {
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
-  const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string } | null>(null);
+  const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string; exact?: boolean } | null>(null);
   const searchFocusSequenceRef = useRef(0);
   const [outlineFocusRequest, setOutlineFocusRequest] = useState<{ id: number; index: number } | null>(null);
   const outlineFocusSequenceRef = useRef(0);
@@ -377,6 +380,7 @@ export default function App() {
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
+  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string} | null>(null);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
@@ -506,7 +510,11 @@ export default function App() {
           .catch(error => setStatus(String(error)));
       });
       if (disposed) preflight(); else removers.push(preflight);
-      const changed = await listen<{ memoryOnly?: boolean; projectId?: string }>("loreweave-mcp-changed", e => {
+      const changed = await listen<{ reviewOnly?: boolean; memoryOnly?: boolean; projectId?: string }>("loreweave-mcp-changed", e => {
+        if (e.payload.reviewOnly && e.payload.projectId) {
+          window.dispatchEvent(new CustomEvent("loreweave-review-changed", { detail: e.payload.projectId }));
+          return;
+        }
         if (e.payload.memoryOnly && e.payload.projectId) {
           window.dispatchEvent(new CustomEvent("loreweave-memory-changed", { detail: e.payload.projectId }));
           return;
@@ -619,6 +627,7 @@ export default function App() {
   const [renameDocumentError, setRenameDocumentError] = useState("");
   const [backlinks, setBacklinks] = useState<Backlink[]>([]);
   const [referenceRevision, setReferenceRevision] = useState(0);
+  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current());
   const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
   const active = documents.find((document) => document.id === activeId) ?? null;
   const welcomeProjectMatches = useMemo(() => {
@@ -1148,6 +1157,7 @@ export default function App() {
     persistCurrentWorkspace();
     await flushPendingSave();
     setMemoryRequest(null);
+    setReviewRequest(null);
     setProject(next);
     setStatus("正在读取文档…");
     const [rawItems, directoryItems, imageAssets] = await Promise.all([
@@ -1185,9 +1195,21 @@ export default function App() {
       if (project?.id === id) setStatus("AI 已提交项目记忆，可在项目记忆中查看");
       void createAutomaticBackup(id);
     }
+    const reviewChanged = (event:Event) => void createAutomaticBackup((event as CustomEvent<string>).detail);
+    window.addEventListener("loreweave-review-changed", reviewChanged);
     window.addEventListener("loreweave-memory-changed", memoryChanged);
-    return () => window.removeEventListener("loreweave-memory-changed", memoryChanged);
+    return () => { window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
   });
+  async function openReviews(selection?:string, reviewId?:string) {
+    if (!project) return;
+    try {
+      await flushPendingSave();
+      await settleLocalWrites();
+      if (mcpBusyRef.current()) throw new Error("请先处理草稿或等待同步完成");
+      reviews.reload();
+      setReviewRequest({ projectId: project.id, selection, reviewId });
+    } catch(e) { setStatus(String(e)); }
+  }
   async function openMemory(request: LibraryRequest) {
     setProjectMenuOpen(false);
     try {
@@ -2050,6 +2072,10 @@ export default function App() {
           <button onClick={() => openDocumentDialog()}><Plus size={15} aria-hidden />新建文档</button>
           <button className="memory-launcher" onClick={() => void openMemory({ tab: "all" })}><BookMarked size={14} aria-hidden />项目记忆</button>
         </div>
+        <button className="review-launch" onClick={() => void openReviews()}>
+          <MessageSquareText size={14} aria-hidden />审阅中心
+          <ReviewCounts model={reviews} />
+        </button>
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
           <input
@@ -2363,6 +2389,7 @@ export default function App() {
               </div>
               <p className="meta">◷　{displayUpdatedAt(active.updatedAt)}</p>
               <RichEditor
+                onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
                 onRemember={selection => void openMemory({ tab: "current", selection })}
                 documentId={active.id}
                 content={active.content}
@@ -2646,9 +2673,28 @@ export default function App() {
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
+      {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} model={reviews} documents={documents} activeId={activeId}
+        ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
+        locate={(id, excerpt) => {
+          setReviewRequest(null);
+          navigateToDocument(id,{preview:false});
+          if (excerpt) setSearchFocusRequest({id:++searchFocusSequenceRef.current, query:excerpt, exact:true});
+        }}
+        memory={draft=>{setReviewRequest(null); void openMemory({tab:"all",draft});}}
+        onSaved={async data=>{
+          reviews.update(data);
+          void createAutomaticBackup(project.id);
+          if (data.document) {
+            const doc = data.document;
+            const assets = await projectApi.listImageAssets(project.id).catch(() => []);
+            const [hydrated] = hydrateDocumentImageSources([doc],assets);
+            setDocuments(items=>items.map(d=>d.id===doc.id ? hydrated : d));
+            setReferenceRevision(r=>r+1);
+          }
+        }}/>}
       {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
         documents={documents} activeId={activeId} request={memoryRequest}
-        onClose={() => setMemoryRequest(null)} onSaved={() => void createAutomaticBackup(project.id)}
+        onClose={() => setMemoryRequest(null)} onSaved={() => { reviews.reload(); void createAutomaticBackup(project.id); }}
         onSource={(id, excerpt) => {
           setMemoryRequest(null);
           navigateToDocument(id, { preview: false });

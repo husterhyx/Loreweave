@@ -14,6 +14,38 @@ beforeEach(() => {
   });
 });
 describe("MCP connection settings", () => {
+  it.each([true, false])("keeps connection buttons stable while changing service enabled to %s", async enabled => {
+    const status = (running: boolean) => ({
+      settings: { enabled: running, port: 39271, allowCreate: false, projects: {} },
+      running, error: null, url: "http://127.0.0.1:39271/mcp",
+    });
+    mocks.invoke.mockResolvedValueOnce(status(!enabled));
+    render(<McpSettings projects={[]} beforeRestore={async () => {}} onChanged={async () => {}} />);
+    const toggle = await screen.findByRole<HTMLInputElement>("checkbox", { name: /启用 MCP 服务/ });
+    const buttons = ["复制 Codex 配置", "复制 MCP JSON 配置", "显示 Token", "重置 Token"]
+      .map(name => screen.getByRole<HTMLButtonElement>("button", { name }));
+    let finish!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(status(enabled));
+    }));
+    fireEvent.click(toggle);
+    expect(toggle.disabled).toBe(true);
+    for (const button of buttons) expect(button.disabled).toBe(false);
+    finish();
+    await screen.findByText(enabled ? "运行中" : "已停止");
+    expect(toggle.checked).toBe(enabled);
+    expect(toggle.disabled).toBe(false);
+    expect(mocks.invoke.mock.calls.map(([name]) => name)).toEqual(["mcp_status", "mcp_history", "mcp_configure"]);
+  });
+  it("unlocks the service switch after a failed start", async () => {
+    render(<McpSettings projects={[]} beforeRestore={async () => {}} onChanged={async () => {}} />);
+    const toggle = await screen.findByRole<HTMLInputElement>("checkbox", { name: /启用 MCP 服务/ });
+    mocks.invoke.mockRejectedValueOnce(new Error("端口被占用"));
+    fireEvent.click(toggle);
+    await screen.findByText(/端口被占用/);
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(false);
+  });
   it("reports the backend's tool list separately from connection status", async () => {
     mocks.invoke.mockResolvedValueOnce({
       settings: { enabled: false, port: 39271, allowCreate: false, projects: {} },

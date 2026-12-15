@@ -266,7 +266,7 @@ pub fn mcp_configure(app: tauri::AppHandle, settings: Settings) -> Result<Value,
         || settings
             .projects
             .values()
-            .any(|p| p != "read" && p != "write")
+            .any(|p| !matches!(p.as_str(), "read" | "suggest" | "write"))
     {
         return Err("Invalid MCP settings".into());
     }
@@ -420,7 +420,7 @@ impl ServerHandler for McpServer {
                     if let Some(app) = app {
                         let _ = app.emit(
                             "loreweave-mcp-changed",
-                            json!({"projectId":args["projectId"],"memoryOnly":name == "propose_memory"}),
+                            json!({"projectId":args["projectId"],"memoryOnly":name == "propose_memory","reviewOnly":name == "submit_review"}),
                         );
                     }
                 }
@@ -477,9 +477,9 @@ pub fn exercise_http(project_id: &str) {
         let tools:Value=send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).send().await.unwrap().json().await.unwrap();let advertised=tools["result"]["tools"].as_array().unwrap();
         let status = mcp_status().unwrap();
         assert_eq!(info["result"]["serverInfo"]["version"], status["serverVersion"]);
-        assert_eq!(advertised.len(), 32);
+        assert_eq!(advertised.len(), 35);
         assert_eq!(status["tools"], json!(advertised.iter().map(|t| &t["name"]).collect::<Vec<_>>()));
-        for name in ["list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory"] {
+        for name in ["list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory","list_reviews","get_review_context","submit_review"] {
             let tool=advertised.iter().find(|t| t["name"]==name).expect(name);
             assert_eq!(tool["annotations"]["readOnlyHint"],!crate::mcp_service::is_write(name));
         }
@@ -492,12 +492,18 @@ pub fn exercise_http(project_id: &str) {
         let created_doc:Value=serde_json::from_str(did).unwrap();
         runtime().lock().settings.projects.insert(project_id.into(),"read".into());
         let call=|name:&str,arguments:Value| send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
-        for name in ["get_context","list_memories"] {
+        for name in ["get_context","list_memories","get_review_context","list_reviews"] {
             let res:Value=call(name,json!({"projectId":project_id})).send().await.unwrap().json().await.unwrap();
             assert!(res["result"]["content"][0]["text"].is_string() && res["result"]["isError"]!=true,"{res}");
         }
         let denied:Value=call("propose_memory",json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),"items":[{"kind":"decision","text":"只读测试"}]})).send().await.unwrap().json().await.unwrap();
         assert_eq!(denied["result"]["isError"],true);
+        let proposal=json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),"items":[{"documentId":created_doc["documentId"],"sourceRevision":created_doc["document"]["revision"],"text":"需复查"}]});
+        let denied:Value=call("submit_review",proposal.clone()).send().await.unwrap().json().await.unwrap();
+        assert_eq!(denied["result"]["isError"],true);
+        runtime().lock().settings.projects.insert(project_id.into(),"suggest".into());
+        let sent:Value=call("submit_review",proposal).send().await.unwrap().json().await.unwrap();
+        assert_ne!(sent["result"]["isError"],true,"{sent}");
         let batch=json!({"projectId":project_id,"documents":[{"documentId":created_doc["documentId"]}]});
         let res:Value=call("read_documents",batch.clone()).send().await.unwrap().json().await.unwrap();
         let data:Value=serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

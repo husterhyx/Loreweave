@@ -1,0 +1,203 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { reviewPlugin } from "../src/components/reviewMarks";
+import ReviewCenter, { ReviewCounts } from "../src/components/ReviewCenter";
+import { checkLocal, compareDraft, plainText, reviewApi, type Review, type useReviews } from "../src/lib/reviews";
+import type { ProjectDocument } from "../src/lib/project-api";
+import type { Memory } from "../src/lib/memory";
+
+const doc = {
+  id: "a",
+  title: "夜读",
+  revision: "v1",
+  content: "阿棠读信，掌柜进门。",
+  kind: "body",
+} as ProjectDocument;
+const thread: Review = {
+  id: "r",
+  revision: "r1",
+  documentId: "a",
+  sourceRevision: "v1",
+  excerpt: "读信",
+  text: "她不识字？",
+  author: "ai",
+  createdAt: 100,
+  status: "pending",
+  kind: "疑似冲突",
+  replacement: "看信",
+  stale: false,
+  located: true,
+  replies: [],
+};
+const saved = vi.fn(),
+  copy = vi.fn(),
+  memory = vi.fn();
+beforeEach(() => {
+  vi.resetAllMocks();
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copy } });
+  vi.spyOn(reviewApi, "save").mockResolvedValue({ threads: [thread], checked: 0 });
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+function show(selection?: string, t = thread, extra: Review[] = [], enabled = true) {
+  const model = {
+    board: { threads: [t, ...extra], checked: 0 },
+    enabled,
+    marks: true,
+    issues: [],
+    error: "",
+    setEnabled: vi.fn(),
+    setMarks: vi.fn(),
+    update: vi.fn(),
+    reload: vi.fn(),
+  } as ReturnType<typeof useReviews>;
+  render(
+    <ReviewCenter
+      documents={[doc]}
+      activeId="a"
+      projectId="p"
+      model={model}
+      selection={selection}
+      ready={() => true}
+      onSaved={saved}
+      onClose={vi.fn()}
+      locate={vi.fn()}
+      memory={memory}
+    />,
+  );
+  return model;
+}
+it("matches sidebar and pending filter counts and keeps local checks separate", () => {
+  const model = show(undefined, thread, [
+    { ...thread, id:"s", text:"需复核", status:"resolved", stale:true },
+    { ...thread, id:"a", text:"已采用", status:"accepted", stale:true },
+  ]);
+  render(<ReviewCounts model={model} />);
+  expect(screen.getAllByText("待处理 2")).toHaveLength(2);
+  expect(screen.getAllByText("本地检查 0")).toHaveLength(2);
+  fireEvent.change(screen.getByLabelText("处理状态"), {target:{value:"pending"}});
+  expect(screen.getByText("需复核")).toBeTruthy();
+  expect(screen.queryByText("已采用")).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name:"本地检查 0"}));
+  expect(screen.getByText("本地检查与显示")).toBeTruthy();
+});
+it("distinguishes disabled checks from zero results", () => {
+  show(undefined, thread, [], false);
+  fireEvent.click(screen.getByRole("button", {name:"本地检查已关闭"}));
+  expect(screen.getByText("自动检查已关闭")).toBeTruthy();
+});
+it("creates an offline selection todo with a saved source version", async () => {
+  show("读信");
+  fireEvent.change(screen.getByLabelText("批注类型"), { target: { value: "待办" } });
+  fireEvent.change(screen.getByLabelText("内容"), { target: { value: "核对时间" } });
+  fireEvent.click(screen.getByText("保存批注"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(reviewApi.save).toHaveBeenCalledWith("p", {
+    type: "add",
+    kind: "待办",
+    documentId: "a",
+    excerpt: "读信",
+    sourceRevision: "v1",
+    text: "核对时间",
+  });
+  expect(copy).not.toHaveBeenCalled();
+});
+it("only copies a scoped MCP request on explicit action", async () => {
+  show("读信");
+  fireEvent.click(screen.getByText("请求 AI 审阅"));
+  expect(copy).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("复制审阅请求"));
+  await screen.findByText(/已复制/);
+  expect(copy).toHaveBeenCalledWith(expect.stringContaining('"excerpt":"读信"'));
+  expect(reviewApi.save).not.toHaveBeenCalled();
+});
+it("keeps the edited suggestion after a conflict and passes both versions", async () => {
+  show();
+  vi.mocked(reviewApi.save).mockRejectedValueOnce(new Error("VERSION_CONFLICT"));
+  const input = screen.getByLabelText(/建议稿/) as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "翻看书信" } });
+  fireEvent.click(screen.getByText("接受修改"));
+  await screen.findByRole("alert");
+  expect(input.value).toBe("翻看书信");
+  expect(reviewApi.save).toHaveBeenCalledWith("p", {
+    type: "apply",
+    documentRevision: "v1",
+    reviewId: "r",
+    expectedRevision: "r1",
+    replacement: "翻看书信",
+  });
+  expect(saved).not.toHaveBeenCalled();
+});
+it("keeps a discussion separate from memory until the author requests a draft", async () => {
+  show(undefined, { ...thread, replies: [{ author: "author", text: "伏笔", at: 10 }] });
+  fireEvent.click(screen.getByText("转为记忆草稿"));
+  expect(memory).toHaveBeenCalledWith("伏笔");
+  fireEvent.change(screen.getByLabelText("回复内容"), { target: { value: "她其实识字" } });
+  fireEvent.click(screen.getByText("保存回复"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(reviewApi.save).toHaveBeenCalledWith("p", {
+    type: "reply",
+    reviewId: "r",
+    expectedRevision: "r1",
+    text: "她其实识字",
+  });
+});
+it("shows stale evidence but blocks acceptance", () => {
+  show(undefined, { ...thread, stale: true });
+  expect((screen.getByText("接受修改") as HTMLButtonElement).disabled).toBe(true);
+});
+it("skips overlapping proposals in whole-document preview", () => {
+  const view = compareDraft(doc.content, [
+    thread,
+    { ...thread, id: "b", excerpt: "阿棠读" },
+    { ...thread, id: "c", excerpt: "进门", replacement: "离开" },
+  ]);
+  expect(view.conflicts.size).toBe(2);
+  expect(view.parts.map((p) => p.after).join("")).toBe("阿棠读信，掌柜离开。");
+  expect(view.parts.map((p) => p.before).join("")).toBe(doc.content);
+});
+it("checks references, flag phases and stale memory, then clears repaired items", () => {
+  const content = JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "路过", marks: [{ type: "manualLink", attrs: { targetId: "missing" } }] },
+          { type: "flagToken", attrs: { targetId: "f", phase: "setup", title: "钥匙" } },
+        ],
+      },
+    ],
+  });
+  const docs = [
+    { ...doc, content },
+    { ...doc, id: "f", kind: "flag" as const },
+  ];
+  const cache = new Map();
+  expect(plainText(content)).toBe("路过钥匙");
+  expect(
+    checkLocal(docs, [{ status: "confirmed", sourceState: "stale", text: "核实" } as Memory], cache),
+  ).toHaveLength(3);
+  expect(
+    checkLocal([...docs, { ...doc, id: "missing", content: content.replace("setup", "payoff") }], [], cache),
+  ).toHaveLength(0);
+});
+it("decorates a unique text range without changing serialized content", () => {
+  const editor = new Editor({ extensions: [StarterKit], content: "<p>阿棠读信</p>" });
+  const before = editor.getJSON();
+  editor.registerPlugin(reviewPlugin([thread], vi.fn()));
+  expect(editor.view.dom.querySelector(".review-mark")?.textContent).toBe("读信");
+  expect(editor.getJSON()).toEqual(before);
+  editor.destroy();
+});

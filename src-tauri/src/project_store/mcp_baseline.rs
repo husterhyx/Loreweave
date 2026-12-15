@@ -157,6 +157,7 @@ pub(super) fn check_example_reads() {
         let contexts =
             mcp_service::memory::benchmark(ID, first["document"]["id"].as_str().unwrap(), 12);
         println!("MCP_CONTEXT={contexts}");
+        mcp_service::reviews::tests::benchmark(ID);
         let report = json!({
             "tools": [mcp_service::tools()],
             "list_documents": [list],
@@ -202,6 +203,7 @@ fn benchmark_lookup() {
         .insert(ID.into(), "read".into());
     let contexts = mcp_service::memory::benchmark(ID, "doc-0999", 1000);
     println!("MCP_CONTEXT={contexts}");
+    mcp_service::reviews::tests::benchmark(ID);
     let args = json!({"projectId":ID,"documentId":"doc-0999","mode":"text"});
     let measure = |f: &dyn Fn()| {
         f();

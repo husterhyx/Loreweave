@@ -1,3 +1,6 @@
+pub(crate) mod changes;
+mod reads;
+
 use crate::{document_service as doc, project_store as store};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -46,6 +49,28 @@ fn validate_arguments(schema: &Value, value: &Value) -> Result<()> {
     if !valid {
         return Err("INVALID_ARGUMENT: parameter has the wrong type".into());
     }
+    if let Some(choices) = schema["enum"].as_array() {
+        if !choices.contains(value) {
+            return Err(format!(
+                "INVALID_ARGUMENT: expected one of {}",
+                schema["enum"]
+            ));
+        }
+    }
+    let size = value
+        .as_u64()
+        .or_else(|| value.as_array().map(|a| a.len() as u64));
+    if let Some(n) = size {
+        if ["minimum", "minItems"]
+            .iter()
+            .any(|k| schema[*k].as_u64().is_some_and(|min| n < min))
+            || ["maximum", "maxItems"]
+                .iter()
+                .any(|k| schema[*k].as_u64().is_some_and(|max| n > max))
+        {
+            return Err("INVALID_ARGUMENT: parameter out of bounds".into());
+        }
+    }
     if let Some(o) = value.as_object() {
         if let Some(required) = schema["required"].as_array() {
             for key in required {
@@ -80,19 +105,28 @@ pub fn is_write(name: &str) -> bool {
             | "list_documents"
             | "list_directories"
             | "read_document"
+            | "read_documents"
+            | "get_changes"
             | "search_documents"
             | "get_references"
             | "list_recovery"
     )
 }
-pub fn tools() -> Vec<rmcp::model::Tool> {
+pub fn tools() -> &'static [rmcp::model::Tool] {
+    static TOOLS: std::sync::OnceLock<Vec<rmcp::model::Tool>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(build_tools)
+}
+
+fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
-        ("list_projects","List authorized projects and revisions.",vec![]),
+        ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
         ("get_project","Get project revision and summary. Use revision for directory/project operations.",vec!["projectId"]),
-        ("list_documents","List document metadata, revisions and IDs without bodies.",vec!["projectId"]),
+        ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
-        ("read_document","Read TipTap JSON blocks, plain text and revision. Subsequent pages require expectedRevision.",vec!["projectId","documentId"]),
-        ("search_documents","Search titles and text, returning excerpts and document revisions.",vec!["projectId","query"]),
+        ("read_document","Use text for reading, semantic for block refs/Flags, outline for headings. Default full TipTap for edits. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
+        ("read_documents","Read 1-10 docs in order; default semantic. Follow each nextOffset with revision and resume unread requests at nextIndex. 64 KiB.",vec!["projectId","documents"]),
+        ("get_changes","No cursor: baseline. Pass cursor for net changes; pageToken instead to continue. Save final cursor after success. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
+        ("search_documents","Prefer view=compact for hit blockIndex or title-only match and revision.",vec!["projectId","query"]),
         ("get_references","Get outgoing links, backlinks and Flag occurrences.",vec!["projectId","documentId"]),
         ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
@@ -124,10 +158,30 @@ pub fn tools() -> Vec<rmcp::model::Tool> {
         properties.insert("ids".into(),json!({"type":"array","items":{"type":"string"}}));
         properties.insert("content".into(),json!({"type":"object"}));
         properties.insert("edits".into(),json!({"type":"array","items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
+        if matches!(name,"read_document"|"read_documents") {
+            let modes = if name=="read_documents" {json!(["text","semantic","outline"])} else {json!(["full","text","semantic","outline"])};
+            properties.insert("mode".into(),json!({"type":"string","enum":modes}));
+        }
+        if name=="read_documents" {
+            properties.insert("documents".into(),json!({"type":"array","minItems":1,"maxItems":10,
+                "items":{"type":"object","required":["documentId"],"additionalProperties":false,"properties":{
+                    "documentId":{"type":"string"},"offset":{"type":"integer","minimum":0},
+                    "limit":{"type":"integer","minimum":1,"maximum":200},"expectedRevision":{"type":"string"}
+                }}}));
+        }
+        if name=="get_changes" {
+            properties.insert("cursor".into(),json!({"type":"string"}));
+            properties.insert("pageToken".into(),json!({"type":"string"}));
+            properties.insert("limit".into(),json!({"type":"integer","minimum":1,"maximum":200}));
+        }
+        properties.insert("view".into(),json!({"type":"string","enum":["compact","full"]}));
         let optional:&[&str]=match name {
-            "list_projects"|"list_directories" => &["offset","limit"],
-            "list_documents"|"search_documents"=> &["offset","limit","kind"],
-            "read_document"=> &["offset","limit","expectedRevision"],
+            "list_projects" => &["offset","limit","view"],
+            "list_directories" => &["offset","limit"],
+            "list_documents"|"search_documents"=> &["offset","limit","kind","view"],
+            "read_document"=> &["offset","limit","expectedRevision","mode"],
+            "read_documents"=> &["mode"],
+            "get_changes"=> &["cursor","pageToken","limit"],
             "create_document"=> &["directoryId","content"],
             "update_document"=> &["title","icon","iconColor"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
@@ -180,16 +234,11 @@ fn page(mut items: Vec<Value>, args: &Value) -> Value {
     json!({"items":items,"total":total,"nextOffset":next})
 }
 fn document(id: &str, did: &str) -> Result<store::Document> {
-    store::list_documents(id.into())?
-        .into_iter()
-        .find(|d| d.id == did)
-        .ok_or("NOT_FOUND: document".into())
+    reads::lookup(&store::open_database(id)?, did)?.ok_or("NOT_FOUND: document".into())
 }
 fn metadata(d: &store::Document) -> Value {
-    let mut v = serde_json::to_value(d).unwrap();
-    v.as_object_mut().unwrap().remove("content");
-    v["revision"] = json!(doc::revision(d));
-    v
+    json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision,"directoryId":d.directory_id,
+        "sortOrder":d.sort_order,"icon":d.icon,"iconColor":d.icon_color,"updatedAt":d.updated_at})
 }
 fn journal() -> Result<Connection> {
     let c = Connection::open(crate::mcp::root()?.join("operations.sqlite")).map_err(err)?;
@@ -234,7 +283,7 @@ pub fn clear_history() -> Result<()> {
 pub fn execute(name: &str, args: &Value) -> Result<Value> {
     let _g = crate::cloud_sync::DATA_LOCK.lock();
     let tool = tools()
-        .into_iter()
+        .iter()
         .find(|t| t.name == name)
         .ok_or("INVALID_ARGUMENT: unknown tool")?;
     validate_arguments(&Value::Object((*tool.input_schema).clone()), args)?;
@@ -245,8 +294,12 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         }
         let mut items = Vec::new();
         for p in store::list_projects()? {
-            if settings.projects.contains_key(&p.id) {
-                items.push(json!({"id":p.id,"name":p.name,"revision":snapshot_revision(&snapshot(&p.id)?),"permission":settings.projects[&p.id]}));
+            if let Some(access) = settings.projects.get(&p.id) {
+                let mut item = json!({"id":p.id,"name":p.name,"permission":access});
+                if args["view"] != "compact" {
+                    item["revision"] = json!(snapshot_revision(&snapshot(&p.id)?));
+                }
+                items.push(item);
             }
         }
         return Ok(page(items, args));
@@ -266,6 +319,17 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
     if name == "list_recovery" {
         return history(Some(id));
     }
+    if !matches!(name, "get_project" | "list_directories") {
+        if !store::project_path(id)?.join("project.json").is_file()
+            || crate::cloud_sync::project_deleted(id)?
+        {
+            return Err("NOT_FOUND: project".into());
+        }
+        return match name {
+            "get_changes" => changes::query(id, args),
+            _ => reads::execute(name, id, args),
+        };
+    }
     let s = snapshot(id)?;
     if s.is_null() {
         return Err("NOT_FOUND: project".into());
@@ -278,66 +342,6 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
             let mut r = page(s["directories"].as_array().unwrap().clone(), args);
             r["revision"] = json!(snapshot_revision(&s));
             Ok(r)
-        }
-        "list_documents" => Ok(page(
-            store::list_documents(id.into())?
-                .iter()
-                .filter(|d| args["kind"].as_str().is_none_or(|k| d.kind == k))
-                .map(metadata)
-                .collect(),
-            args,
-        )),
-        "read_document" => {
-            let d = document(id, string(args, "documentId")?)?;
-            let revision = doc::revision(&d);
-            let offset = args["offset"].as_u64().unwrap_or(0);
-            if (offset > 0 || args.get("expectedRevision").is_some())
-                && args["expectedRevision"] != revision
-            {
-                return Err("VERSION_CONFLICT: reread document from offset 0".into());
-            }
-            let content = doc::parse(&d.content);
-            let blocks = content["content"].as_array().cloned().unwrap_or_default();
-            let mut r = page(blocks, args);
-            r["document"] = metadata(&d);
-            r["revision"] = json!(revision);
-            r["text"] = json!(doc::text(&json!({"content":r["items"]})));
-            Ok(r)
-        }
-        "search_documents" => {
-            let query = string(args, "query")?.to_lowercase();
-            let mut found = Vec::new();
-            for d in store::list_documents(id.into())? {
-                if args["kind"].as_str().is_some_and(|k| k != d.kind) {
-                    continue;
-                }
-                let text = doc::text(&doc::parse(&d.content));
-                let lower = text.to_lowercase();
-                if let Some(i) = lower
-                    .find(&query)
-                    .or_else(|| d.title.to_lowercase().contains(&query).then_some(0))
-                {
-                    let ci = lower[..i].chars().count();
-                    let snippet: String =
-                        text.chars().skip(ci.saturating_sub(30)).take(160).collect();
-                    let mut m = metadata(&d);
-                    m["snippet"] = json!(snippet);
-                    found.push(m);
-                }
-            }
-            Ok(page(found, args))
-        }
-        "get_references" => {
-            let d = document(id, string(args, "documentId")?)?;
-            let all = store::list_documents(id.into())?;
-            let incoming: Vec<_> = all
-                .iter()
-                .filter(|x| doc::references(&x.content).contains(&d.id))
-                .map(metadata)
-                .collect();
-            Ok(
-                json!({"outgoing":doc::references(&d.content),"backlinks":incoming,"flags":flag_occurrences(&doc::parse(&d.content)),"revision":doc::revision(&d)}),
-            )
         }
         _ => Err("INVALID_ARGUMENT: unknown tool".into()),
     }
@@ -396,7 +400,7 @@ fn write(name: &str, args: &Value) -> Result<Value> {
             return Err("NOT_FOUND: project".into());
         }
         let actual = if let Some(did) = args["documentId"].as_str() {
-            doc::revision(&document(id, did)?)
+            document(id, did)?.revision
         } else {
             snapshot_revision(&before)
         };
@@ -1041,11 +1045,19 @@ pub fn exercise_mcp() {
         .unwrap_err()
         .contains("VERSION_CONFLICT"));
     let before = document(&p.id, did).unwrap();
+    let cursor = execute("get_changes", &json!({"projectId":p.id})).unwrap()["cursor"].clone();
+    let check = || execute("get_changes", &json!({"projectId":p.id,"cursor":cursor}));
     let edit = operation(
         "edit_document",
         json!({"documentId":did,"edits":[{"index":1,"deleteCount":0,"blocks":[{"type":"paragraph","content":[{"type":"text","text":"新增段落"}]}]}]}),
     );
+    assert_eq!(check().unwrap()["items"][0]["changes"], json!(["updated"]));
+    assert_eq!(
+        doc::parse(&before.content)["content"][0],
+        doc::parse(&document(&p.id, did).unwrap().content)["content"][0]
+    );
     restore_from_ui(edit["operationId"].as_str().unwrap(), false).unwrap();
+    assert_eq!(check().unwrap()["total"], 0);
     assert_eq!(document(&p.id, did).unwrap().content, before.content);
     operation(
         "update_document",
@@ -1056,6 +1068,7 @@ pub fn exercise_mcp() {
         .contains("RECOVERY_CONFLICT"));
     let copy = restore_from_ui(edit["operationId"].as_str().unwrap(), true).unwrap();
     assert_ne!(copy["project"]["id"], p.id);
+    changes::check_paging(&p.id, copy["project"]["id"].as_str().unwrap(), did);
     let dir = operation("create_directory", json!({"title":"章节","kind":"body"}));
     operation(
         "move_document",
@@ -1073,6 +1086,7 @@ pub fn exercise_mcp() {
     restore_from_ui(del["operationId"].as_str().unwrap(), false).unwrap();
     assert!(document(&p.id, did).is_ok());
     let draft_before_deletion = document(&p.id, did).unwrap();
+    let before_delete = execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let deleted = operation("delete_project", json!({}));
     assert!(snapshot(&p.id).unwrap().is_null());
     assert!(
@@ -1090,6 +1104,12 @@ pub fn exercise_mcp() {
         .settings
         .projects
         .insert(p.id.clone(), "write".into());
+    assert!(execute(
+        "get_changes",
+        &json!({"projectId":p.id,"cursor":before_delete["cursor"]})
+    )
+    .unwrap_err()
+    .starts_with("CURSOR_INVALID"));
     drop(_guard);
     crate::mcp::exercise_http(&p.id);
 }

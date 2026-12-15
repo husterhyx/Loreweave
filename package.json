@@ -1,13 +1,14 @@
 {
   "name": "loreweave",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
+    "bench:mcp": "node scripts/bench-mcp.mjs",
     "test:watch": "vitest",
     "preview": "vite preview",
     "tauri": "tauri"
@@ -36,6 +37,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.1.0",
+    "js-tiktoken": "1.0.21",
     "jsdom": "^30.1.0",
     "typescript": "^5.9.0",
     "vite": "^7.2.0",

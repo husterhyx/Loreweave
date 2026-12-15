@@ -226,6 +226,11 @@ fn cleanup_unused_image_assets(_project_id: &str, _connection: &Connection) -> R
     Ok(())
 }
 pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
+    migrate_documents(connection)?;
+    crate::cloud_sync::install_journal(connection)
+}
+
+pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/001_initial.sql")).map_err(|error| error.to_string())?;
     let has_icon: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name = 'icon')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
     if !has_icon { connection.execute_batch(include_str!("../migrations/002_document_icons.sql")).map_err(|error| error.to_string())?; }
@@ -247,7 +252,6 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), String> {
         connection.execute_batch(include_str!("../migrations/006_directories.sql")).map_err(|error| error.to_string())?;
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('006-directories')", []).map_err(|error| error.to_string())?;
     }
-    crate::cloud_sync::install_journal(connection)?;
     Ok(())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
@@ -370,6 +374,7 @@ pub fn delete_project(project_id: String) -> Result<(), String> {
     if !path.join("project.json").is_file() { return Err("Project not found".into()); }
     crate::cloud_sync::prepare_local()?;
     let name = fs::read_to_string(path.join("project.json")).map_err(|error| error.to_string())?;
+    crate::mcp_service::changes::forget(&project_id)?;
     crate::cloud_sync::record_project(&project_id, &name, true)
 }
 
@@ -482,12 +487,19 @@ pub fn import_project(source_path: String) -> Result<Project, String> {
     Ok(Project { id, name: name.to_string() })
 }
 
+pub(crate) fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    Ok(Document {
+        id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?,
+        icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?,
+        sort_order: row.get(7)?, updated_at: row.get(8)?, revision: String::new(),
+    })
+}
 #[tauri::command]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
     let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, id").map_err(|error| error.to_string())?;
-    let mut documents = statement.query_map([], |row| Ok(Document { revision: String::new(), id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?, icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?, sort_order: row.get(7)?, updated_at: row.get(8)? }))
+    let mut documents = statement.query_map([], document_row)
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     for document in &mut documents { document.revision = crate::document_service::revision(document); }
     Ok(documents)
@@ -688,6 +700,9 @@ pub fn reorder_directories(project_id: String, kind: String, directory_ids: Vec<
 }
 
 #[cfg(test)]
+mod mcp_baseline;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -786,6 +801,7 @@ mod tests {
         assert!(list_projects().unwrap().is_empty());
         crate::cloud_sync::exercise_local_replica();
         crate::mcp_service::exercise_mcp();
+        mcp_baseline::check_example_reads();
         fs::remove_dir_all(root).unwrap();
     }
 }

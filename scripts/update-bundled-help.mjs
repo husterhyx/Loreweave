@@ -13,7 +13,7 @@ const settingsId = '0307e83c-3f95-4d7f-8909-dcd5829588d4';
 const faqId = '848fd3aa-b192-4848-9b71-c77e3c415d29';
 function save(id, content) {
   const serialized = JSON.stringify({ type: 'doc', content });
-  db.prepare('UPDATE documents SET content=?, updated_at=? WHERE id=? AND content<>?').run(serialized, '2026-12-08 00:00:00', id, serialized);
+  db.prepare('UPDATE documents SET content=?, updated_at=? WHERE id=? AND content<>?').run(serialized, '2026-12-15 00:00:00', id, serialized);
   db.prepare('DELETE FROM document_references WHERE source_document_id=?').run(id);
   const targets = new Set();
   function walk(node) {
@@ -64,6 +64,10 @@ try {
     p('提示待保存时，请暂停输入并检查保存状态；提示本地写入或云同步忙碌时，等待完成。遇到版本冲突应重新读取并核对内容，不要盲目重复提交。'),
     h('四、恢复 AI 修改'),
     p('MCP 写操作保留本地恢复记录，可在 AI 设置页查看。原位恢复需要通过冲突检查；已有后续修改时优先恢复为项目副本，再比较内容。MCP 恢复记录与云同步恢复记录分别管理。'),
+    h('五、让 AI 少读重复内容'),
+    p('查资料时可以让 AI 先获取精简目录或搜索结果，再按需读取大纲、文字或带引用和 Flag 的正文。一次最多可批量读取 10 篇。需要修改时，请让 AI 先取对应位置的完整富文本块。'),
+    p('开始写作前，可以请 AI 用 get_changes 建立基线并保留游标。下次带这个游标查询，就能看到期间新增、修改、移动、排序或删除的项目内容。所有分页处理成功后再换用新游标。'),
+    p('只比较已保存的内容。游标由客户端保留，只适用于这台电脑上的原项目。关闭服务、撤销授权、删除项目或游标过期后，需要重新建立基线。写作和自动保存不会触发模型调用。'),
     url('完整 MCP 工具与配置说明', 'https://github.com/husterhyx/Loreweave/blob/main/docs/mcp.md'),
   ]);
   const settings = JSON.parse(db.prepare('SELECT content FROM documents WHERE id=?').get(settingsId).content).content;

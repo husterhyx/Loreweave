@@ -1,0 +1,47 @@
+import { spawnSync } from "node:child_process";
+import { getEncoding } from "js-tiktoken";
+
+// Reuse the isolated integration fixture and the actual service serializers.
+const test = "project_store::tests::project_document_reference_image_and_backup_flow_round_trips";
+const result = spawnSync("cargo", [
+  "test", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--lib", test,
+  "--", "--exact", "--nocapture",
+], {
+  cwd: new URL("../", import.meta.url),
+  env: { ...process.env, LOREWEAVE_MCP_BENCH: "1" },
+  encoding: "utf8",
+  stdio: ["ignore", "pipe", "inherit"],
+  windowsHide: true,
+});
+if (result.error) throw result.error;
+const prefix = "MCP_SAMPLE=";
+const lines = result.stdout.split(/\r?\n/);
+const reports = lines.filter(line => line.startsWith(prefix));
+if (result.status !== 0 || reports.length !== 1) {
+  console.error(lines.filter(line => !line.startsWith(prefix)).join("\n"));
+  throw new Error("MCP 示例测试失败或未返回唯一的基准样本");
+}
+
+const samples = JSON.parse(reports[0].slice(prefix.length));
+const encoding = getEncoding("o200k_base");
+const rows = Object.entries(samples).map(([name, responses]) => {
+  let bytes = 0, tokens = 0;
+  for (const response of responses) {
+    // Each response is a separate message. Do not count the benchmark wrapper.
+    const text = JSON.stringify(response);
+    bytes += Buffer.byteLength(text);
+    tokens += encoding.encode(text, [], []).length;
+  }
+  return { name, responses: responses.length, bytes, tokens };
+});
+console.log("内置示例 · o200k_base · tools 为工具定义数组，单独计量");
+console.table(rows);
+const timing = lines.find(line => line.startsWith("MCP_TIMING="));
+if (!timing) throw new Error("未返回千篇文档性能样本");
+console.log("1,000 篇合成文档 · 预热后 20 次 · 微秒");
+console.table(JSON.parse(timing.slice("MCP_TIMING=".length)));
+const budgets = {compact:875, text:2636, semantic:3954, read_documents:3954};
+for (const [name, limit] of Object.entries(budgets)) {
+  const sample = rows.find(row => row.name === name);
+  if (!sample || sample.tokens > limit) throw new Error(name + " 超出目标或缺少数据");
+}

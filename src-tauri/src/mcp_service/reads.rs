@@ -1,0 +1,354 @@
+#[cfg(test)]
+mod tests;
+
+use super::{doc, err, flag_occurrences, metadata, page, store, string, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+const COLUMNS: &str = "id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at";
+const MAX_BYTES: usize = 64 * 1024;
+
+pub(super) fn lookup(c: &Connection, id: &str) -> Result<Option<store::Document>> {
+    let mut stmt = c
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM documents WHERE id=?1"))
+        .map_err(err)?;
+    let mut doc = stmt
+        .query_row([id], store::document_row)
+        .optional()
+        .map_err(err)?;
+    if let Some(d) = &mut doc {
+        d.revision = doc::revision(d);
+    }
+    Ok(doc)
+}
+
+fn bounds(args: &Value) -> (usize, usize) {
+    (
+        args["offset"].as_u64().unwrap_or(0) as usize,
+        args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize,
+    )
+}
+
+fn list(c: &Connection, args: &Value) -> Result<Value> {
+    let compact = args["view"] == "compact";
+    let kind = args["kind"].as_str();
+    let (offset, limit) = bounds(args);
+    let total: usize = c
+        .query_row(
+            "SELECT count(*) FROM documents WHERE ?1 IS NULL OR kind=?1",
+            [kind],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )
+        .map_err(err)?;
+    let cols = if compact { "id,title,kind" } else { COLUMNS };
+    let sql = format!(
+        "SELECT {cols} FROM documents WHERE ?1 IS NULL OR kind=?1
+         ORDER BY kind,directory_id,sort_order,id LIMIT ?2 OFFSET ?3"
+    );
+    let mut q = c.prepare(&sql).map_err(err)?;
+    let items = q
+        .query_map(
+            params![kind, limit as i64, offset.min(total) as i64],
+            |row| {
+                if compact {
+                    let id: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let kind: String = row.get(2)?;
+                    Ok(json!({"id":id,"title":title,"kind":kind}))
+                } else {
+                    let mut d = store::document_row(row)?;
+                    d.revision = doc::revision(&d);
+                    Ok(metadata(&d))
+                }
+            },
+        )
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    let next = offset.saturating_add(items.len());
+    Ok(json!({"items":items,"total":total,"nextOffset":(next<total).then_some(next)}))
+}
+
+fn search(c: &Connection, args: &Value) -> Result<Value> {
+    let query = string(args, "query")?.to_lowercase();
+    let compact = args["view"] == "compact";
+    let (offset, limit) = bounds(args);
+    let sql = format!(
+        "SELECT {COLUMNS} FROM documents WHERE ?1 IS NULL OR kind=?1
+         ORDER BY kind,directory_id,sort_order,id"
+    );
+    let mut q = c.prepare(&sql).map_err(err)?;
+    let mut rows = q.query([args["kind"].as_str()]).map_err(err)?;
+    let mut items = Vec::new();
+    let mut total = 0;
+    while let Some(row) = rows.next().map_err(err)? {
+        let mut d = store::document_row(row).map_err(err)?;
+        let content = doc::parse(&d.content);
+        let text = doc::text(&content);
+        let lower = text.to_lowercase();
+        let hit = lower.find(&query);
+        if hit.is_none() && !d.title.to_lowercase().contains(&query) {
+            continue;
+        }
+        total += 1;
+        if total <= offset || items.len() >= limit {
+            continue;
+        }
+        d.revision = doc::revision(&d);
+        let ci = lower[..hit.unwrap_or(0)].chars().count();
+        let snippet: String = text
+            .chars()
+            .skip(ci.saturating_sub(30))
+            .take(if compact { 96 } else { 160 })
+            .collect();
+        if !compact {
+            let mut item = metadata(&d);
+            item["snippet"] = json!(snippet);
+            items.push(item);
+            continue;
+        }
+        let mut item = json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision});
+        if let Some(pos) = hit {
+            // Count the same separators as the legacy plain-text renderer.
+            let mut end = 0;
+            let index = blocks(&content).iter().position(|b| {
+                end += doc::text(b).to_lowercase().len()
+                    + usize::from(matches!(
+                        b["type"].as_str(),
+                        Some("heading" | "paragraph" | "callout")
+                    ));
+                end > pos
+            });
+            item["blockIndex"] = json!(index);
+            item["snippet"] = json!(snippet);
+        } else {
+            item["titleOnly"] = json!(true);
+        }
+        items.push(item);
+    }
+    let next = offset.saturating_add(items.len());
+    Ok(json!({"items":items,"total":total,"nextOffset":(next<total).then_some(next)}))
+}
+
+fn blocks(v: &Value) -> &[Value] {
+    v["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+// Separate metadata from user-authored text. Never copy links' URLs or image src.
+fn render(v: &Value, index: usize, text: &mut String, refs: &mut Vec<Value>, semantic: bool) {
+    if semantic {
+        for mark in v["marks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(v))
+        {
+            let a = &mark["attrs"];
+            if let Some(id) = a["targetId"].as_str() {
+                match mark["type"].as_str() {
+                    Some("manualLink" | "documentReference") => {
+                        refs.push(json!({"block":index,"targetId":id}));
+                    }
+                    Some("flagToken" | "flagReference") => {
+                        refs.push(json!({
+                            "block":index, "targetId":id,
+                            "phase":a["phase"].as_str().unwrap_or("setup"),
+                            "tokenId":a["tokenId"]
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match v["type"].as_str() {
+        Some("image") => {
+            text.push_str("[图片]");
+            if semantic {
+                let a = &v["attrs"];
+                let mut image = json!({"block":index,"assetId":a["assetId"]});
+                for field in ["alt", "title"] {
+                    if let Some(s) = a[field].as_str().filter(|s| !s.is_empty()) {
+                        image[field] = json!(s);
+                    }
+                }
+                refs.push(image);
+            }
+        }
+        Some("hardBreak") => text.push('\n'),
+        Some("flagToken") => text.push_str(v["attrs"]["title"].as_str().unwrap_or("Flag")),
+        _ => text.push_str(v["text"].as_str().unwrap_or_default()),
+    }
+    for (i, child) in blocks(v).iter().enumerate() {
+        if i > 0
+            && matches!(
+                child["type"].as_str(),
+                Some(
+                    "paragraph"
+                        | "heading"
+                        | "callout"
+                        | "listItem"
+                        | "blockquote"
+                        | "bulletList"
+                        | "orderedList"
+                )
+            )
+        {
+            text.push('\n');
+        }
+        render(child, index, text, refs, semantic);
+    }
+}
+
+fn check_revision(d: &store::Document, args: &Value) -> Result<()> {
+    if (bounds(args).0 > 0 || args.get("expectedRevision").is_some())
+        && args["expectedRevision"] != d.revision
+    {
+        return Err("VERSION_CONFLICT: reread document from offset 0".into());
+    }
+    Ok(())
+}
+
+fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit: usize) -> Value {
+    let all = blocks(content);
+    let end = start.saturating_add(limit).min(all.len());
+    let mut out = json!({
+        "id":d.id, "title":d.title, "revision":d.revision, "offset":start, "total":all.len(),
+        "nextOffset":(end<all.len()).then_some(end)
+    });
+    let mut lines = Vec::new();
+    let mut refs = Vec::new();
+    for (index, b) in all.iter().enumerate().take(end).skip(start) {
+        if mode == "outline" {
+            if b["type"] == "heading" {
+                lines.push(json!({"block":index,"level":b["attrs"]["level"],"title":doc::text(b)}));
+            }
+        } else {
+            let mut text = String::new();
+            render(b, index, &mut text, &mut refs, mode == "semantic");
+            lines.push(Value::String(text));
+        }
+    }
+    if !refs.is_empty() {
+        out["refs"] = Value::Array(refs);
+    }
+    out[if mode == "outline" {
+        "headings"
+    } else {
+        "blocks"
+    }] = Value::Array(lines);
+    out
+}
+
+fn single(c: &Connection, args: &Value) -> Result<Value> {
+    let d = lookup(c, string(args, "documentId")?)?.ok_or("NOT_FOUND: document")?;
+    check_revision(&d, args)?;
+    let content = doc::parse(&d.content);
+    let mode = args["mode"].as_str().unwrap_or("full");
+    if mode == "full" {
+        let mut content = content;
+        let raw = content
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut result = page(raw, args);
+        result["document"] = metadata(&d);
+        result["revision"] = json!(d.revision);
+        result["text"] = json!(doc::text(&json!({"content":result["items"]})));
+        return Ok(result);
+    }
+    let (offset, limit) = bounds(args);
+    Ok(project(&d, &content, mode, offset, limit))
+}
+
+fn batch(c: &Connection, args: &Value) -> Result<Value> {
+    let requests = args["documents"]
+        .as_array()
+        .ok_or("INVALID_ARGUMENT: documents")?;
+    let mode = args["mode"].as_str().unwrap_or("semantic");
+    let mut ids = BTreeSet::new();
+    for request in requests {
+        let id = string(request, "documentId")?;
+        if id.len() > 128 || !ids.insert(id) {
+            return Err("INVALID_ARGUMENT: duplicate or oversized documentId".into());
+        }
+    }
+    // null is larger than every possible nextIndex (0..9).
+    let mut remaining = MAX_BYTES - json!({"items":[],"nextIndex":null}).to_string().len();
+    let mut items = vec![];
+    for request in requests {
+        let id = string(request, "documentId")?;
+        let item = match lookup(c, id)? {
+            None => json!({"id":id,"error":"NOT_FOUND"}),
+            Some(d) if check_revision(&d, request).is_err() => {
+                json!({"id":id,"error":"VERSION_CONFLICT"})
+            }
+            Some(d) => {
+                let (start, limit) = bounds(request);
+                let content = doc::parse(&d.content);
+                let total = blocks(&content).len();
+                if start > total {
+                    json!({"id":id,"error":"INVALID_OFFSET"})
+                } else {
+                    // Only retry shorter prefixes when the requested page exceeds the budget.
+                    let mut n = limit.min(total - start);
+                    let mut slice = project(&d, &content, mode, start, n);
+                    while n > 1 && slice.to_string().len() > remaining {
+                        n /= 2;
+                        slice = project(&d, &content, mode, start, n);
+                    }
+                    if items.is_empty() && slice.to_string().len() > remaining {
+                        json!({"id":id,"error":"BLOCK_TOO_LARGE","offset":start,"revision":d.revision,"retry":"read_document"})
+                    } else {
+                        slice
+                    }
+                }
+            }
+        };
+        let size = item.to_string().len();
+        if size > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(size + 1);
+        items.push(item);
+    }
+    let next = (items.len() < requests.len()).then_some(items.len());
+    Ok(json!({"items":items,"nextIndex":next}))
+}
+
+pub(super) fn execute(name: &str, id: &str, args: &Value) -> Result<Value> {
+    let mut c = store::open_database(id)?;
+    let tx = c.transaction().map_err(err)?;
+    match name {
+        "list_documents" => list(&tx, args),
+        "search_documents" => search(&tx, args),
+        "read_document" => single(&tx, args),
+        "read_documents" => batch(&tx, args),
+        "get_references" => {
+            let did = string(args, "documentId")?;
+            let d = lookup(&tx, did)?.ok_or("NOT_FOUND: document")?;
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM documents ORDER BY kind,directory_id,sort_order,id"
+                ))
+                .map_err(err)?;
+            let mut incoming = Vec::new();
+            for row in stmt.query_map([], store::document_row).map_err(err)? {
+                let mut source = row.map_err(err)?;
+                if doc::references(&source.content).contains(did) {
+                    source.revision = doc::revision(&source);
+                    incoming.push(metadata(&source));
+                }
+            }
+            Ok(
+                json!({"outgoing":doc::references(&d.content),"backlinks":incoming,"flags":flag_occurrences(&doc::parse(&d.content)),"revision":d.revision}),
+            )
+        }
+        _ => Err("INVALID_ARGUMENT: unknown tool".into()),
+    }
+}

@@ -23,7 +23,7 @@ pub fn root() -> Result<PathBuf> {
     {
         let p = project_store::projects_root()?.join(".sync-state");
         fs::create_dir_all(p.join("assets")).map_err(err)?;
-        return Ok(p);
+        Ok(p)
     }
     #[cfg(not(test))]
     {
@@ -395,6 +395,7 @@ fn materialize() -> Result<()> {
     for p in all.iter().filter(|e| e.kind == "project") {
         let path = project_store::project_path(&p.id)?;
         let Some(project) = live.iter().find(|e| e.kind == "project" && e.id == p.id) else {
+            crate::mcp_service::changes::forget(&p.id)?;
             continue;
         };
         fs::create_dir_all(path.join("assets")).map_err(err)?;
@@ -906,6 +907,13 @@ pub fn exercise_local_replica() {
             .unwrap(),
         before
     );
+    let previous = crate::mcp::runtime().lock().settings.clone();
+    crate::mcp::runtime().lock().settings = crate::mcp::Settings {
+        enabled: true,
+        projects: [(p.id.clone(), "read".into())].into(),
+        ..Default::default()
+    };
+    let checkpoint = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let mut remote = original.clone();
     remote.operation_id = uuid::Uuid::new_v4().to_string();
     remote.version.modified_ms += 1;
@@ -913,6 +921,9 @@ pub fn exercise_local_replica() {
     remote.payload["content"] = json!("远程更新");
     s.accept(&remote, false).unwrap();
     materialize().unwrap();
+    let changes = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id,"cursor":checkpoint["cursor"]})).unwrap();
+    crate::mcp::runtime().lock().settings = previous;
+    assert_eq!(changes["items"],json!([{"type":"document","id":doc.id,"changes":["updated"]}]));
     assert_eq!(
         project_store::list_documents(p.id.clone()).unwrap()[0].content,
         "远程更新"

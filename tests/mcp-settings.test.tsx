@@ -14,6 +14,19 @@ beforeEach(() => {
   });
 });
 describe("MCP connection settings", () => {
+  it("reports the backend's tool list separately from connection status", async () => {
+    mocks.invoke.mockResolvedValueOnce({
+      settings: { enabled: false, port: 39271, allowCreate: false, projects: {} },
+      running: false, error: null, url: "http://127.0.0.1:39271/mcp",
+      serverVersion: "1.4.0", tools: ["get_context", "list_memories", "propose_memory"],
+    });
+    render(<McpSettings projects={[]} beforeRestore={async () => {}} onChanged={async () => {}} />);
+    fireEvent.click(await screen.findByText("Loreweave 1.4.0 · 本机已注册 3 个工具"));
+    expect(screen.getByText("已停止")).toBeTruthy();
+    expect(screen.getByText("get_context")).toBeTruthy();
+    expect(screen.getByText("list_memories")).toBeTruthy();
+    expect(screen.getByText("propose_memory")).toBeTruthy();
+  });
   it("copies complete Codex and JSON configurations returned by the backend", async () => {
     render(<McpSettings projects={[]} beforeRestore={async () => {}} onChanged={async () => {}} />);
     fireEvent.click(await screen.findByText("复制 Codex 配置"));

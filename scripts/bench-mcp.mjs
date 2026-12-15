@@ -45,3 +45,16 @@ for (const [name, limit] of Object.entries(budgets)) {
   const sample = rows.find(row => row.name === name);
   if (!sample || sample.tokens > limit) throw new Error(name + " 超出目标或缺少数据");
 }
+
+const contexts = lines.filter(line => line.startsWith("MCP_CONTEXT="));
+if (contexts.length !== 2) throw new Error("缺少项目记忆测试样本");
+for (const [index, line] of contexts.entries()) {
+  const outputs = JSON.parse(line.slice("MCP_CONTEXT=".length));
+  console.log(index ? "千篇文档与千条记忆" : "示例项目与合成记忆");
+  console.table(Object.entries(outputs).map(([budget, output]) => {
+    const raw = JSON.stringify(output);
+    const tokens = encoding.encode(raw, [], []).length;
+    if (tokens > Number(budget) || Buffer.byteLength(raw) > 32768) throw new Error("上下文样本超过预算");
+    return { budget, tokens, estimate: output.estimatedTokens, omitted: output.omitted, question: !!output.openQuestions };
+  }));
+}

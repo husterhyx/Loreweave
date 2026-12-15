@@ -913,6 +913,10 @@ pub fn exercise_local_replica() {
         projects: [(p.id.clone(), "read".into())].into(),
         ..Default::default()
     };
+    let memory = crate::mcp_service::memory::project_library(p.id.clone()).unwrap();
+    let rev = project_store::list_documents(p.id.clone()).unwrap()[0].revision.clone();
+    crate::mcp_service::memory::save_library(p.id.clone(),memory["revision"].as_str().unwrap().into(),
+        json!({"type":"add","draft":{"kind":"summary","text":"本地专属摘要","documentId":doc.id,"sourceRevision":rev}})).unwrap();
     let checkpoint = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let mut remote = original.clone();
     remote.operation_id = uuid::Uuid::new_v4().to_string();
@@ -921,6 +925,10 @@ pub fn exercise_local_replica() {
     remote.payload["content"] = json!("远程更新");
     s.accept(&remote, false).unwrap();
     materialize().unwrap();
+    let library = crate::mcp_service::memory::project_library(p.id.clone()).unwrap();
+    assert_eq!(library["entries"][0]["text"],"本地专属摘要");
+    assert_eq!(library["entries"][0]["sourceState"],"stale");
+    assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属摘要")));
     let changes = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id,"cursor":checkpoint["cursor"]})).unwrap();
     crate::mcp::runtime().lock().settings = previous;
     assert_eq!(changes["items"],json!([{"type":"document","id":doc.id,"changes":["updated"]}]));

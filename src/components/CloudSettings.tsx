@@ -29,6 +29,7 @@ export default function CloudSettings({ synchronize }: { synchronize: () => Prom
       <button disabled={busy || status?.running || !status?.settings.enabled} onClick={() => void action(synchronize)}>立即同步</button>
       <button disabled={busy || !status?.settings.enabled} onClick={() => void action(async () => { setHistory(await cloudApi.history()); })}>恢复记录</button>
     </div>
+    <small>项目类型、创作说明、记忆和摘要仅保存在本机。换机请导出完整项目备份。</small>
     <p className="cloud-sync-status" role="status">{status?.running ? "正在同步…" : status?.settings.enabled ? "自动同步已启用" : "同步已关闭"} · 待同步 {status?.pending ?? 0} 项<br />上次成功：{status?.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : "尚未同步"}</p>
     {(message || status?.error) && <p className="cloud-message" role="status">{message || status?.error}</p>}
     {status?.epochChanged && <div className="cloud-reconcile"><b>服务器数据已恢复或地址已更换</b><p>继续前先备份本地同步索引。合并会保留本地修改；按云端重建会隐藏云端不存在的本地项目。</p>

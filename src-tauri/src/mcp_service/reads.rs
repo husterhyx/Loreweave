@@ -139,7 +139,7 @@ fn blocks(v: &Value) -> &[Value] {
 }
 
 // Separate metadata from user-authored text. Never copy links' URLs or image src.
-fn render(v: &Value, index: usize, text: &mut String, refs: &mut Vec<Value>, semantic: bool) {
+pub(super) fn render(v: &Value, index: usize, text: &mut String, refs: &mut Vec<Value>, semantic: bool) {
     if semantic {
         for mark in v["marks"]
             .as_array()

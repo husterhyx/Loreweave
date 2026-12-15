@@ -154,6 +154,9 @@ pub(super) fn check_example_reads() {
 
     // Emit only bundled sample data to the local benchmark process, never user data.
     if std::env::var_os("LOREWEAVE_MCP_BENCH").is_some() {
+        let contexts =
+            mcp_service::memory::benchmark(ID, first["document"]["id"].as_str().unwrap(), 12);
+        println!("MCP_CONTEXT={contexts}");
         let report = json!({
             "tools": [mcp_service::tools()],
             "list_documents": [list],
@@ -197,6 +200,8 @@ fn benchmark_lookup() {
         .settings
         .projects
         .insert(ID.into(), "read".into());
+    let contexts = mcp_service::memory::benchmark(ID, "doc-0999", 1000);
+    println!("MCP_CONTEXT={contexts}");
     let args = json!({"projectId":ID,"documentId":"doc-0999","mode":"text"});
     let measure = |f: &dyn Fn()| {
         f();
@@ -221,8 +226,16 @@ fn benchmark_lookup() {
         let value = mcp_service::execute("read_document", &args).unwrap();
         assert_eq!(value["id"], "doc-0999");
     });
+    let context = measure(&|| {
+        let value = mcp_service::execute(
+            "get_context",
+            &json!({"projectId":ID,"query":"员工结局","focusDocumentIds":["doc-0999"]}),
+        )
+        .unwrap();
+        assert!(value["rules"].is_array());
+    });
     println!(
         "\nMCP_TIMING={}",
-        json!({"legacy_scan":scan,"single":single})
+        json!({"legacy_scan":scan,"single":single,"context":context})
     );
 }

@@ -252,7 +252,7 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
         connection.execute_batch(include_str!("../migrations/006_directories.sql")).map_err(|error| error.to_string())?;
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('006-directories')", []).map_err(|error| error.to_string())?;
     }
-    Ok(())
+    connection.execute_batch(include_str!("../migrations/007_project_memory.sql")).map_err(|e| e.to_string())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
@@ -288,6 +288,12 @@ pub fn list_projects() -> Result<Vec<Project>, String> {
 
 #[tauri::command]
 pub fn create_project(name: String) -> Result<Project, String> {
+    create_typed_project(name, None)
+}
+
+#[tauri::command]
+pub fn create_typed_project(name: String, profile: Option<crate::mcp_service::memory::Profile>) -> Result<Project, String> {
+    let profile = profile.unwrap_or_default().validated()?;
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let trimmed = name.trim();
     if trimmed.is_empty() { return Err("Project name is required".into()); }
@@ -297,6 +303,7 @@ pub fn create_project(name: String) -> Result<Project, String> {
     fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
     let connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
     migrate(&connection)?;
+    profile.save(&connection)?;
     crate::cloud_sync::record_project(&id, trimmed, false)?;
     Ok(Project { id, name: trimmed.to_string() })
 }

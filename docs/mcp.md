@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.3.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.4.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -92,6 +92,59 @@ tool_timeout_sec = 120
 
 游标仅适用于本机原项目，调用方需自行保存。MCP 数据目录下的 `changes.sqlite` 存储标识、摘要哈希、层级、排序和分页信息，不另存正文，也不参与云同步。每项目最多保留 64 份清单，30 天未使用的记录在下次查询时清理。关闭服务、撤权和删除项目会使相应游标失效。遇到 `CURSOR_INVALID` 时，先建立新起点并重新核对当前项目，不要当作没有变化。新起点和与当前项目的比较都需在本机扫描已保存内容，长项目可能需要更多时间。
 
+## 项目记忆与写作上下文
+
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.4.0 共 32 个。若客户端仍显示 29 个，先检查服务是否运行、连接地址是否一致，再重新连接客户端并查询工具清单。可用只读工具 `list_memories` 验证新连接。仅能列出工具不代表服务当前在线。
+
+1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
+
+- 在侧栏「项目记忆」中记录原则、决策、偏好、否决方案和待解决问题。选中文字后点击「记」可带入原文摘录。按主题填写标签，例如“员工”。未指定来源和标签的原则、偏好、决策按全项目通用处理。
+- 在「本文记忆与摘要」中手写摘要和关键事件，或在「批量摘要」选最多 10 篇，将复制的请求交给有读写权限的外部 AI。复制请求仅包含指令、标识和已有摘要的替代版本，AI 执行时会读取所选文档。普通输入、保存、检索不调用模型。
+- 项目只读授权允许查询该项目的候选、已确认和历史资料。外部 AI 可在读写授权下提交候选。默认由作者在「待确认」中审核，可分别开启摘要、事件或待解决问题的自动接受。确认问题只表示它仍待解决。拒绝会归档。已确认记忆可编辑为新版本，旧版本留在历史中。
+- 标题、正文、重要引用和 Flag 变化时，相关记忆和摘要会提示复核，移位、排序和更换图标不影响摘要时效。来源已删除的条目仍可手动查阅。删除前请备份，历史及恢复副本可能保留早期内容。
+
+### get_context
+
+推荐在开始任务时调用。只读可用。例子中的 ID 替换为本项目真实值。
+
+```json
+{
+  "projectId": "项目ID",
+  "task": "continue_story",
+  "focusDocumentIds": ["当前章节ID"],
+  "query": "员工个人故事结束后是否留在旅店",
+  "maxTokens": 2000
+}
+```
+
+- `focusDocumentIds` 最多 10 个。同一项目内按来源、直接引用与 Flag、标签、关键词和项目类型选择已确认资料。返回项目类型、创作说明、焦点文档定位与版本，以及 `rules`、`story`、`rejected`、`openQuestions`。没有资料的分组会省略。可用 `read_document` 的 `outline` 或 `semantic` 补读，准备修改时仍须读完整目标块。
+- `stale` 是跳过的相关过期资料数量。相同内容既被决定又被否决，或相关条目使用同一“互斥:主题名”标签时，以 `conflicts` 列出记忆 ID。发现冲突先查来源，请作者裁定。不会自动判断任意自然语言之间的矛盾。
+- 预算为 500～6,000，默认 2,000。按序列化 JSON 字符估算，另有 32 KiB 上限。不同模型实际分词会有偏差。超限时按整条省略，查看 `omitted` 及首个可补读的 `nextMemoryId`。需要更多资料时可加大预算或缩小范围。
+- 同一任务在客户端已保留上次完整结果时，附带上次 `digest` 作为 `knownDigest`。若入选结果相同，只返回 `unchanged: true` 和摘要值，否则返回新结果。此优化减少回传量，仍在本机重新检索。`get_changes` 继续只比较项目、目录和文档。
+
+### list_memories
+
+只读。传入 `projectId`，可组合 `query`、`memoryId`、`documentId`、`kind` 和 `status`。状态有 `candidate`、`confirmed`、`superseded`、`archived`。默认包含所有状态，每页最多 10 条。用 `offset`、`limit` 和 `nextOffset` 翻页。查当前摘要时指定 `kind: "summary"`、`status: "confirmed"` 和文档 ID，并检查 `sourceState`。
+
+### propose_memory
+
+读写授权。一次提交 1～10 条，任一条校验失败则整批回滚。每次新操作使用新 UUID。普通候选示例如下。
+
+```json
+{
+  "projectId": "项目ID",
+  "operationId": "facc2c70-4926-445f-a1c8-13797c2b1d75",
+  "items": [
+    {"kind": "decision", "text": "多数员工完成个人故事后仍可留在旅店工作。", "tags": ["员工"]},
+    {"kind": "question", "text": "员工离别的具体比例仍待讨论。", "tags": ["员工"]}
+  ]
+}
+```
+
+- `kind` 可用 `principle`、`decision`、`preference`、`rejected`、`question`、`summary`、`event`。每条正文 1～1,200 字，最多 12 个标签，每个最多 32 字。
+- 关联来源时同时传 `documentId` 和文档读取返回的 `sourceRevision`，可传不超过 240 字的原文 `excerpt`。摘要和事件必须关联来源。每篇同时仅一条现行摘要。
+- 更新时提交同类型新条目，并传旧记忆 ID 为 `replaces` 及旧记忆的 `revision` 为 `replacesRevision`。不接受客户端传入确认状态。替代版本确认前保留现行内容。来源或旧版本变化时请重新检查。
+
 ## 工具与写入约定
 
 - 项目：`list_projects`、`get_project`、`create_project`、`rename_project`、`delete_project`。
@@ -99,9 +152,10 @@ tool_timeout_sec = 120
 - 文档：`list_documents`、`read_document`、`read_documents`、`create_document`、`update_document`、`edit_document`、`move_document`、`delete_document`、`reorder_documents`。
 - 检索：`search_documents`、`get_references`、`get_changes`。
 - 引用及 Flag：`insert_reference`、`remove_reference`、`insert_flag`、`update_flag`、`remove_flag`。
+- 记忆与上下文使用 `get_context`、`list_memories`、`propose_memory`。
 - 恢复：`list_recovery`、`restore_operation`。
 
-列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
+除记忆列表外，列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
 
 写操作使用唯一 UUID `operationId`。重试同一次请求时必须保留同一 ID 和参数。`get_project` 的版本用于项目、目录、创建文档和排序；文档读取返回的版本用于已有文档编辑、移动、删除及标记修改。
 
@@ -131,9 +185,9 @@ tool_timeout_sec = 120
 
 有本地待保存内容、正在保存或同步时，MCP 写入会被拒绝。版本变化也会拒绝写入，AI 应重新读取再决定如何修改。检查与提交之间恰好发生的输入通过保存版本校验保护，不会自动覆盖；应用提供草稿复制、保存副本和读取最新版本入口。冲突草稿额外保存在本机浏览器存储的 `loreweave-conflict-draft` 项中。
 
-恢复记录独立于云同步。当前实现按操作保存项目结构及文档快照；删除项目还额外创建含素材的完整备份。素材沿用现有保守保留机制。记录存在安装版 `%APPDATA%\Loreweave\mcp`，开发版存在仓库根目录 `mcp`，两者隔离。
+恢复记录独立于云同步。当前实现按操作保存项目结构、文档及本地记忆快照。项目类型和记忆变更也会更新项目版本，恢复早期快照时缺失的记忆字段不会清空现有记忆；删除项目还额外创建含素材的完整备份。素材沿用现有保守保留机制。记录存在安装版 `%APPDATA%\Loreweave\mcp`，开发版存在仓库根目录 `mcp`，两者隔离。
 
-「AI 功能 → 操作与恢复记录」可原位恢复或恢复为新项目。原位恢复会检查项目在该操作之后是否发生变化；有后续修改时必须恢复副本。恢复也记录为新操作，并进入现有云同步流程。已删除项目原位恢复后，不自动重新授予 MCP 权限。
+「AI 功能 → 操作与恢复记录」可原位恢复或恢复为新项目。原位恢复会检查项目在该操作之后是否发生变化；有后续修改时必须恢复副本。恢复也记录为新操作，其中只有原有的项目、目录、文档及素材进入云同步。已删除项目原位恢复后，不自动重新授予 MCP 权限。
 
 已完成记录保留 30 天，启动时清理过期记录，也可手动执行同一清理。中断记录不会自动清理；`prepared` 表示未确认完成，`committed` 表示数据库事务已提交但最终响应未登记完毕。这些状态不能盲目以新 operationId 重做，应查看记录及当前项目；恢复副本可保留旧内容。幂等记录过期后，不应重试旧 operationId。
 

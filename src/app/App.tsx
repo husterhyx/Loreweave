@@ -1,3 +1,5 @@
+import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
+import { initialProfile, validProfile } from "../lib/memory";
 import McpSettings from "../components/McpSettings";
 import { mcpApi } from "../lib/mcp-api";
 import { waitForMcpEditor, type EditorBusyReason } from "../lib/mcp-editor-ready";
@@ -14,6 +16,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChevronDown, ChevronLeft, ChevronRight, Folder, FolderOpen, GripVertical, Search, Trash2 } from "lucide-react";
 import {
   AlarmClock,
+  BookMarked,
   BookOpen,
   CalendarClock,
   CalendarDays,
@@ -47,6 +50,7 @@ import {
   NotebookPen,
   Palette,
   PenTool,
+  Plus,
   Scroll,
   ScrollText,
   Shield,
@@ -372,6 +376,8 @@ export default function App() {
   const sidebarNavRef = useRef<HTMLElement | null>(null);
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
+  const [newProfile, setNewProfile] = useState(initialProfile);
+  const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
   const [documentName, setDocumentName] = useState("");
@@ -500,7 +506,14 @@ export default function App() {
           .catch(error => setStatus(String(error)));
       });
       if (disposed) preflight(); else removers.push(preflight);
-      const changed = await listen("loreweave-mcp-changed", () => { void externalRefreshRef.current().catch(e => setStatus(String(e))); window.dispatchEvent(new Event("loreweave-local-saved")); });
+      const changed = await listen<{ memoryOnly?: boolean; projectId?: string }>("loreweave-mcp-changed", e => {
+        if (e.payload.memoryOnly && e.payload.projectId) {
+          window.dispatchEvent(new CustomEvent("loreweave-memory-changed", { detail: e.payload.projectId }));
+          return;
+        }
+        void externalRefreshRef.current().catch(e => setStatus(String(e)));
+        window.dispatchEvent(new Event("loreweave-local-saved"));
+      });
       if (disposed) changed(); else removers.push(changed);
     };
     void register().catch(() => {});
@@ -1134,6 +1147,7 @@ export default function App() {
     cloudEditGeneration.current += 1;
     persistCurrentWorkspace();
     await flushPendingSave();
+    setMemoryRequest(null);
     setProject(next);
     setStatus("正在读取文档…");
     const [rawItems, directoryItems, imageAssets] = await Promise.all([
@@ -1165,9 +1179,27 @@ export default function App() {
     prioritizeProject(next.id);
     setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
   }
+  useEffect(() => {
+    function memoryChanged(event: Event) {
+      const id = (event as CustomEvent<string>).detail;
+      if (project?.id === id) setStatus("AI 已提交项目记忆，可在项目记忆中查看");
+      void createAutomaticBackup(id);
+    }
+    window.addEventListener("loreweave-memory-changed", memoryChanged);
+    return () => window.removeEventListener("loreweave-memory-changed", memoryChanged);
+  });
+  async function openMemory(request: LibraryRequest) {
+    setProjectMenuOpen(false);
+    try {
+      await flushPendingSave();
+      await settleLocalWrites();
+      if (project) setMemoryRequest({ ...request, projectId: project.id });
+    } catch (e) { setStatus(String(e)); }
+  }
   async function createProject() {
-    if (!projectName.trim()) return;
-    const created = await projectApi.createProject(projectName.trim());
+    if (!projectName.trim() || !validProfile(newProfile)) return;
+    const created = await projectApi.createProject(projectName.trim(), newProfile);
+    setNewProfile(initialProfile);
     setProjects((items) => orderProjectsByRecency([...items, created]));
     setProjectName("");
     setDialog(null);
@@ -1950,7 +1982,7 @@ export default function App() {
           <div className="welcome-actions">
             <button
               className="primary-action"
-              onClick={() => setDialog("project")}
+              onClick={() => { setNewProfile(initialProfile); setDialog("project"); }}
             >
               ＋ 创建项目
             </button>
@@ -1966,8 +1998,9 @@ export default function App() {
               onChange={(event) => setProjectName(event.target.value)}
               placeholder="项目名称"
             />
+            <ProfileFields value={newProfile} change={setNewProfile}/>
             <button
-              className="primary-action"
+              className="primary-action" disabled={!projectName.trim() || !validProfile(newProfile)}
               onClick={() => void createProject()}
             >
               创建项目
@@ -1998,7 +2031,8 @@ export default function App() {
           </div>
           <button className="project-menu-trigger" title="项目管理" onClick={(event) => { event.stopPropagation(); setProjectMenuOpen((open) => !open); }}>⋯</button>
           {projectMenuOpen && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
-            <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setDialog("project"); }}>＋　新建项目</button>
+            <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setNewProfile(initialProfile); setDialog("project"); }}>＋　新建项目</button>
+            <button onClick={() => void openMemory({ tab: "profile" })}>⚙　项目设置</button>
             <button onClick={() => void exportCurrentProject()}>⇧　导出项目备份</button>
             <button onClick={() => void importProjectBackup()}>⇩　导入项目备份</button>
             <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
@@ -2012,8 +2046,9 @@ export default function App() {
           <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => { if (!open) setProjectPickerQuery(""); return !open; }); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
           {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); void selectProject(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
-        <div className="create">
-          <button onClick={() => openDocumentDialog()}>＋　新建文档</button>
+        <div className="create with-memory">
+          <button onClick={() => openDocumentDialog()}><Plus size={15} aria-hidden />新建文档</button>
+          <button className="memory-launcher" onClick={() => void openMemory({ tab: "all" })}><BookMarked size={14} aria-hidden />项目记忆</button>
         </div>
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -2328,6 +2363,7 @@ export default function App() {
               </div>
               <p className="meta">◷　{displayUpdatedAt(active.updatedAt)}</p>
               <RichEditor
+                onRemember={selection => void openMemory({ tab: "current", selection })}
                 documentId={active.id}
                 content={active.content}
                 preview={preview}
@@ -2372,6 +2408,7 @@ export default function App() {
           </header>
           {active ? (
             <>
+              <button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>本文记忆与摘要 <span>›</span></button>
               {outlineItems.length > 0 && <section className="document-outline">
                 <h2>☷　文档大纲 <small>{outlineItems.length}</small></h2>
                 <div className="outline-list">
@@ -2609,6 +2646,14 @@ export default function App() {
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
+      {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
+        documents={documents} activeId={activeId} request={memoryRequest}
+        onClose={() => setMemoryRequest(null)} onSaved={() => void createAutomaticBackup(project.id)}
+        onSource={(id, excerpt) => {
+          setMemoryRequest(null);
+          navigateToDocument(id, { preview: false });
+          if (excerpt) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: excerpt });
+        }}/>}
       {dialog === "project" && (
         <Dialog title="新建项目" onClose={() => setDialog(null)}>
           <input
@@ -2618,9 +2663,10 @@ export default function App() {
             placeholder="项目名称"
             onKeyDown={(event) => { if (event.key === "Enter") void createProject(); }}
           />
+          <ProfileFields value={newProfile} change={setNewProfile}/>
           <div className="project-dialog-actions">
             <button className="cancel-action" onClick={() => setDialog(null)}>取消</button>
-            <button className="primary-action" onClick={() => void createProject()}>创建项目</button>
+            <button className="primary-action" disabled={!projectName.trim() || !validProfile(newProfile)} onClick={() => void createProject()}>创建项目</button>
           </div>
         </Dialog>
       )}

@@ -4,13 +4,13 @@ const writes = new Set<Promise<unknown>>();
 export let localWriteGeneration = 0;
 export const hasLocalWrites = () => writes.size > 0;
 export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
-function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const mutating = /^(create_|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
+export function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const mutating = /^(create_|save_library|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
   const promise = tauriInvoke<T>(command, args);
   if (mutating) {
     localWriteGeneration++;
     writes.add(promise);
-    void promise.then(() => { writes.delete(promise); window.dispatchEvent(new Event("loreweave-local-saved")); }, () => { writes.delete(promise); });
+    void promise.then(() => { writes.delete(promise); if (command !== "save_library") window.dispatchEvent(new Event("loreweave-local-saved")); }, () => { writes.delete(promise); });
   }
   return promise;
 }
@@ -44,7 +44,7 @@ export const projectApi = {
   projectsRootPath: () => invoke<string>("projects_root_path"),
   consumeInitialWelcomeState: () => invoke<boolean>("consume_initial_welcome_state"),
   listProjects: () => invoke<Project[]>("list_projects"),
-  createProject: (name: string) => invoke<Project>("create_project", { name }),
+  createProject: (name: string, profile?: import("./memory").Profile) => invoke<Project>("create_typed_project", { name, profile }),
   exportProject: (projectId: string, destination: string) => invoke<void>("export_project", { projectId, destination }),
   createAutoBackup: (projectId: string, keepCount: number) => invoke<string>("create_auto_backup", { projectId, keepCount }),
   importProject: (sourcePath: string) => invoke<Project>("import_project", { sourcePath }),

@@ -1,5 +1,6 @@
 pub(crate) mod changes;
 mod reads;
+pub(crate) mod memory;
 
 use crate::{document_service as doc, project_store as store};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -107,6 +108,7 @@ pub fn is_write(name: &str) -> bool {
             | "read_document"
             | "read_documents"
             | "get_changes"
+            | "get_context" | "list_memories"
             | "search_documents"
             | "get_references"
             | "list_recovery"
@@ -119,6 +121,9 @@ pub fn tools() -> &'static [rmcp::model::Tool] {
 
 fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
+        ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
+        ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
+        ("get_context","Start writing with relevant confirmed memories and sources. Budget defaults to ~2000 tokens. Repeat with knownDigest to skip unchanged data.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
         ("get_project","Get project revision and summary. Use revision for directory/project operations.",vec!["projectId"]),
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
@@ -175,7 +180,10 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             properties.insert("limit".into(),json!({"type":"integer","minimum":1,"maximum":200}));
         }
         properties.insert("view".into(),json!({"type":"string","enum":["compact","full"]}));
+        memory::schema(name,&mut properties);
         let optional:&[&str]=match name {
+            "get_context"=> &["task","focusDocumentIds","query","maxTokens","knownDigest"],
+            "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
             "list_directories" => &["offset","limit"],
             "list_documents"|"search_documents"=> &["offset","limit","kind","view"],
@@ -211,7 +219,8 @@ pub fn snapshot(id: &str) -> Result<Value> {
     docs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut dirs = store::list_directories(id.into())?;
     dirs.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(json!({"project":project,"documents":docs,"directories":dirs}))
+    let library = memory::snapshot(&store::open_database(id)?)?;
+    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library}))
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
@@ -326,6 +335,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
             return Err("NOT_FOUND: project".into());
         }
         return match name {
+            "get_context" | "list_memories" => memory::read(id,args,name),
             "get_changes" => changes::query(id, args),
             _ => reads::execute(name, id, args),
         };
@@ -399,13 +409,15 @@ fn write(name: &str, args: &Value) -> Result<Value> {
         if before.is_null() {
             return Err("NOT_FOUND: project".into());
         }
-        let actual = if let Some(did) = args["documentId"].as_str() {
-            document(id, did)?.revision
-        } else {
-            snapshot_revision(&before)
-        };
-        if string(args, "expectedRevision")? != actual {
-            return Err("VERSION_CONFLICT: reread current state".into());
+        if name != "propose_memory" {
+            let actual = if let Some(did) = args["documentId"].as_str() {
+                document(id, did)?.revision
+            } else {
+                snapshot_revision(&before)
+            };
+            if string(args, "expectedRevision")? != actual {
+                return Err("VERSION_CONFLICT: reread current state".into());
+            }
         }
     }
     if name == "restore_operation" {
@@ -493,11 +505,12 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let documents = store::list_documents(id.into())?;
-    let assets: BTreeSet<String> = store::list_image_assets(id.into())?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
+    let (documents, assets) = if name == "propose_memory" {
+        (Vec::new(), BTreeSet::new())
+    } else {
+        let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
+        (store::list_documents(id.into())?, assets)
+    };
     let get_document = |did: &str| {
         documents
             .iter()
@@ -517,6 +530,7 @@ fn mutate_database(
     let tx = c.transaction().map_err(err)?;
     let mut result = json!({"ok":true,"operationId":op});
     match name {
+        "propose_memory" => result["items"] = memory::propose(&tx, a)?,
         "create_directory" => {
             let t = title(a, "title")?;
             let k = kind(a)?;
@@ -854,9 +868,12 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
     if !as_copy {
         let after = after
             .ok_or("RECOVERY_CONFLICT: interrupted operation can only be recovered as a copy")?;
-        if snapshot_revision(&current)
-            != snapshot_revision(&serde_json::from_str(&after).map_err(err)?)
-        {
+        let expected: Value = serde_json::from_str(&after).map_err(err)?;
+        let mut actual = current.clone();
+        if expected.get("library").is_none() {
+            if let Some(o) = actual.as_object_mut() { o.remove("library"); }
+        }
+        if snapshot_revision(&actual) != snapshot_revision(&expected) {
             return Err("RECOVERY_CONFLICT: later edits exist; recover as a copy".into());
         }
     }
@@ -914,6 +931,9 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
             d["id"].as_str().unwrap(),
             d["content"].as_str().unwrap_or(""),
         )?;
+    }
+    if let Some(library) = before.get("library") {
+        memory::restore(&tx, library)?;
     }
     tx.commit().map_err(err)?;
     if !as_copy {
@@ -1110,6 +1130,7 @@ pub fn exercise_mcp() {
     )
     .unwrap_err()
     .starts_with("CURSOR_INVALID"));
+    memory::exercise(&p.id, did, &hidden.id);
     drop(_guard);
     crate::mcp::exercise_http(&p.id);
 }

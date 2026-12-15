@@ -16,8 +16,13 @@ export default function McpSettings({ projects, beforeRestore, onChanged, onRest
   if (!state) return <div className="settings-info-card">{message || "正在读取 MCP 设置…"}</div>;
   const settings = state.settings;
   return <div className="mcp-settings settings-surface">
-    <div className="settings-panel-heading"><b>MCP · 连接 AI</b><p>让外部 AI 读取、搜索和编辑授权项目。Loreweave 打开时服务可用。</p></div>
+    <div className="settings-panel-heading"><b>MCP · 连接 AI</b><p>只读权限包含项目记忆与历史。读写权限还可提交候选、编辑文档。Loreweave 打开时服务可用。</p></div>
     <div className="mcp-service-card"><div className="mcp-section-title"><b>本机服务</b><span className={`mcp-status-badge ${state.running ? "is-running" : ""}`}>{state.running ? "运行中" : "已停止"}</span></div>
+    {state.tools && <details className="mcp-tool-list">
+      <summary>Loreweave {state.serverVersion} · 本机已注册 {state.tools.length} 个工具</summary>
+      <p>{state.running ? "若客户端显示的数量不同，请核对连接地址，重新连接后再查询工具列表。" : "服务已停止。启用后，客户端才能调用这些工具。"}</p>
+      <ul>{state.tools.map(name => <li key={name}><code>{name}</code></li>)}</ul>
+    </details>}
     <label className="settings-row"><span><b>启用 MCP 服务</b><small>{state.url}</small></span><input className="mcp-switch" type="checkbox" disabled={busy} checked={settings.enabled} onChange={e => void run(() => mcpApi.configure({ ...settings, enabled: e.target.checked }))} /></label>
     <div className="settings-row mcp-port-row"><label htmlFor="mcp-port"><b>本机端口</b><small>更改端口后需要重新复制配置</small></label><div className="mcp-port-controls"><input id="mcp-port" aria-label="MCP 端口" type="number" min={1024} max={65535} value={settings.port} onChange={e => setState({ ...state, settings: { ...settings, port: Number(e.target.value) } })} /><button disabled={busy} onClick={() => void run(() => mcpApi.configure(settings))}>应用端口</button></div></div>
     </div>

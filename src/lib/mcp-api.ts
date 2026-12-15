@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type McpSettings = { enabled: boolean; port: number; allowCreate: boolean; projects: Record<string, "read" | "write"> };
-export type McpStatus = { settings: McpSettings; running: boolean; error: string | null; url: string };
+export type McpStatus = { settings: McpSettings; running: boolean; error: string | null; url: string; serverVersion: string; tools: string[] };
 export type RecoveryRecord = { id: string; projectId: string; name: string; state: string; createdAt: number; bytes: number; documentCount: number };
 export const mcpApi = {
   status: () => invoke<McpStatus>("mcp_status"),

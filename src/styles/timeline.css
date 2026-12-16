@@ -352,7 +352,7 @@
   color: var(--mc-accent);
   padding: 3px 6px;
 }
-.tl-clock-picker select {
+.tl-clock-picker :is(select, .lw-picker) {
   grid-column: 1 / -1;
 }
 .tl-form-head {
@@ -366,6 +366,24 @@
 }
 .tl-form-head span {
   flex: 1;
+}
+.tl-extraction {
+  margin-bottom: 14px;
+}
+.timeline .tl-extraction button {
+  width: 100%;
+  color: var(--mc-accent);
+  background: var(--mc-card);
+  border: 1px solid var(--mc-line);
+  font-weight: 600;
+}
+.timeline .tl-extraction button:hover {
+  background: var(--mc-soft);
+  border-color: var(--mc-accent);
+}
+.tl-extraction small {
+  text-align: center;
+  color: var(--mc-muted);
 }
 .tl-panel fieldset {
   margin: 0;
@@ -394,6 +412,75 @@
 .tl-panel small {
   display: block;
   margin: 5px 0 10px;
+}
+.tl-relations summary span {
+  float: right;
+  margin-top: 1px;
+  color: var(--mc-muted);
+  font-size: 12px;
+}
+.tl-relations > small {
+  color: var(--mc-muted);
+  line-height: 1.7;
+}
+.tl-relation-heading,
+.tl-relation-actions,
+.tl-relation-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tl-relation-heading {
+  margin: 4px 0 7px;
+  min-height: 24px;
+  color: var(--mc-accent);
+}
+.tl-relation-heading b {
+  margin-right: auto;
+  color: var(--mc-ink);
+}
+.tl-relation-heading span,
+.tl-relation-heading button {
+  color: var(--mc-muted);
+  font-size: 12px;
+}
+.timeline .tl-relation-heading button {
+  padding: 2px 6px;
+  color: var(--mc-accent);
+}
+.tl-relations > .lw-picker + .tl-relation-heading {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--tl-hair);
+}
+.tl-relation-actions {
+  margin: 8px 0;
+}
+.tl-relation-actions button {
+  flex: none;
+}
+.tl-relation-item {
+  border-top: 1px solid var(--tl-hair);
+  padding: 10px 0;
+}
+.tl-relation-item > span {
+  flex: none;
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--mc-soft);
+  color: var(--mc-accent);
+}
+.tl-relation-item > div {
+  flex: 1;
+  min-width: 0;
+}
+.tl-relation-item small {
+  color: var(--mc-muted);
+  margin: 2px 0 0;
+}
+.tl-relation-item button:hover {
+  color: var(--mc-warning);
 }
 .tl-line {
   margin: 10px 0;

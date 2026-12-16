@@ -47,12 +47,12 @@ pub(in crate::mcp_service) fn schema(name: &str, p: &mut serde_json::Map<String,
     }
 }
 impl Event {
-    fn matches(&self, a: &Value) -> bool {
+    fn matches(&self, a: &Value, anchored: bool) -> bool {
         let q = a["query"].as_str().unwrap_or_default().to_lowercase();
         a["eventId"].as_str().is_none_or(|k| k == self.id)
             && a["documentId"]
                 .as_str()
-                .is_none_or(|k| self.docs().any(|id| id == k))
+                .is_none_or(|k| anchored || self.docs().any(|id| id == k))
             && a["participantId"]
                 .as_str()
                 .is_none_or(|k| self.participant_ids.iter().any(|v| v == k))
@@ -136,7 +136,17 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
     } else {
         b.ordered()?
     };
-    let rows: Vec<_> = list.into_iter().filter(|e| e.matches(a)).collect();
+    let document = a["documentId"].as_str();
+    let event = a["eventId"].as_str();
+    let usage = if !candidate && (document.is_some() || (timeline && event.is_some())) {
+        time::event_uses(c, document, event)?
+    } else {
+        BTreeMap::new()
+    };
+    let rows: Vec<_> = list
+        .into_iter()
+        .filter(|e| e.matches(a, usage.contains_key(&e.id)))
+        .collect();
     let limit = a["limit"].as_u64().unwrap_or(10) as usize;
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     let budget = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
@@ -168,6 +178,9 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
         if e.time_conflict(&b) {
             v["timeConflict"] = json!(true);
         }
+        if let Some(anchors) = usage.get(&e.id) {
+            v["timeAnchorsCount"] = json!(anchors.len());
+        }
         if !e.sources.is_empty() {
             let mut stale = 0;
             for s in &e.sources {
@@ -193,6 +206,9 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
     let n = out["items"].as_array().unwrap().len();
     for (i, e) in rows.iter().skip(offset).take(n).enumerate() {
         let mut extras = vec![];
+        if let Some(anchors) = usage.get(&e.id).filter(|_| timeline) {
+            extras.push(("timeAnchors", json!(anchors)));
+        }
         if timeline || a["eventId"].is_string() {
             if !e.people.is_empty() {
                 extras.push(("people", json!(e.people)))

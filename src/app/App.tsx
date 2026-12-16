@@ -1,12 +1,12 @@
 import SettingCard, { CoverImage } from "../components/SettingCard";
 import SettingForm, { SettingUsage } from "../components/SettingForm";
 import { blankSetting, settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
+import {useStoryTime,TimeChip,TimePanel} from "../components/StoryTime";
 import Timeline from "../components/Timeline";
 import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
 import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
 import { useReviews } from "../lib/reviews";
-import { MessageSquareText } from "lucide-react";
 import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
 import { initialProfile, validProfile } from "../lib/memory";
 import McpSettings from "../components/McpSettings";
@@ -403,7 +403,7 @@ export default function App() {
   useEffect(() => {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
   }, [project?.id]);
-  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string} | null>(null);
+  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean} | null>(null);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
@@ -559,6 +559,7 @@ export default function App() {
     return () => { disposed = true; removers.forEach(fn => fn()); };
   }, []);
   async function refreshExternalChanges() {
+    story.refresh();
     const generation = cloudEditGeneration.current;
     if (pendingSaveRef.current || hasLocalWrites()) { setStatus("AI 已修改项目；本地草稿保留，保存时将检查版本"); return; }
     const items = await projectApi.listProjects();
@@ -681,6 +682,10 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
+  const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,
+    navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
+    prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
+  });
   const activeBodyReadingIndex = active?.kind === "body" ? readingBodyDocuments.findIndex((document) => document.id === active.id) : -1;
   const previousBodyDocument = activeBodyReadingIndex > 0 ? readingBodyDocuments[activeBodyReadingIndex - 1] : null;
   const nextBodyDocument = activeBodyReadingIndex >= 0 && activeBodyReadingIndex < readingBodyDocuments.length - 1 ? readingBodyDocuments[activeBodyReadingIndex + 1] : null;
@@ -1253,7 +1258,7 @@ export default function App() {
     }
     const timelineChanged=(event:Event)=>{
       const id=(event as CustomEvent<string>).detail;
-      if(project?.id===id)setStatus("AI 已提交事件，可在时间线中查看");
+      if(project?.id===id)setStatus("时间线有更新，可查看事件和时间节点");
       void createAutomaticBackup(id);
     };
     window.addEventListener("loreweave-timeline-changed",timelineChanged);
@@ -1272,14 +1277,14 @@ export default function App() {
       setTimelineSession(current => openTimelineSession(current, project.id, request));
     }catch(e){setStatus(String(e))}
   }
-  async function openReviews(selection?:string, reviewId?:string) {
+  async function openReviews(selection?:string, reviewId?:string, local = false) {
     if (!project) return;
     try {
       await flushPendingSave();
       await settleLocalWrites();
       if (mcpBusyRef.current()) throw new Error("请先处理草稿或等待同步完成");
       reviews.reload();
-      setReviewRequest({ projectId: project.id, selection, reviewId });
+      setReviewRequest({ projectId: project.id, selection, reviewId, local });
     } catch(e) { setStatus(String(e)); }
   }
   async function openMemory(request: LibraryRequest) {
@@ -2194,10 +2199,7 @@ export default function App() {
         <button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
           <GitCommitVertical size={15} />时间线
         </button>
-        <button className="review-launch" onClick={() => void openReviews()}>
-          <MessageSquareText size={14} aria-hidden />审阅中心
-          <ReviewCounts model={reviews} />
-        </button>
+        <ReviewCounts model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)} />
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
           <input
@@ -2318,6 +2320,7 @@ export default function App() {
               <span>{project.name}</span><i>/</i>{active ? <><span>{kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
             </p>
           </div>
+          {active?.kind==="body"&&!preview&&<TimeChip model={story}/>}
           <div className="topbar-actions">
             <small className={`save-state ${statusTone(status)}`}>{status}</small>
             <div className="preferences">
@@ -2500,7 +2503,7 @@ export default function App() {
                   {active.setting.attributes.map(a=><div key={a.key}><b>{a.key}</b><span>{a.value}</span></div>)}
                 </details>}</div>
               </div>}
-              <RichEditor
+              <RichEditor key={active.id} story={active.kind==="body"?story:undefined}
                 onEvent={selection=>void openTimeline({selection})}
                 onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
                 onRemember={selection => void openMemory({ tab: "current", selection })}
@@ -2548,8 +2551,17 @@ export default function App() {
           </header>
           {active ? (
             <>
-              <button className="memory-inspector-link" onClick={()=>void openTimeline({documentId:active.id})}>{active.kind==="setting"?"相关事件与人物经历":"本文事件"}<span>›</span></button>
-              <button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>本文记忆与摘要 <span>›</span></button>
+              {!preview && (
+                <>
+                  {active.kind === "body" && <TimePanel model={story} />}
+                  <button className="memory-inspector-link" onClick={() => void openTimeline({ documentId: active.id })}>
+                    {active.kind === "setting" ? "相关事件与人物经历" : "本文事件"} <span>›</span>
+                  </button>
+                  <button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>
+                    本文记忆与摘要 <span>›</span>
+                  </button>
+                </>
+              )}
               {outlineItems.length > 0 && <section className="document-outline">
                 <h2>☷　文档大纲 <small>{outlineItems.length}</small></h2>
                 <div className="outline-list">
@@ -2630,6 +2642,7 @@ export default function App() {
                 {settingsTab === "appearance" && <>
                   <div className="settings-panel-heading"><b>外观与界面</b><p>字体与行距仍可通过顶部的 Aa 快捷按钮随时调整</p></div>
                   <label className="settings-row"><span><b>颜色主题</b><small>{themeMode === "auto" ? `根据本地时间自动切换，当前为${isDayTheme ? "日间模式" : "夜间模式"}` : "日间模式以白色为主，夜间模式沿用当前深色外观"}</small></span><select value={themeMode} onChange={(event) => updateThemeMode(event.target.value as ThemeMode)}><option value="dark">夜间模式</option><option value="light">日间模式</option><option value="auto">跟随时间</option></select></label>
+                  <label className="settings-row"><span><b>顶部显示故事时间</b><small>正文使用时间节点后，跟随光标显示当前时间</small></span><input type="checkbox" checked={story.show} onChange={e=>story.toggle(e.target.checked)}/></label>
                   <label className="settings-row"><span><b>启动时显示信息栏</b><small>记住右侧文档信息栏当前的显示偏好</small></span><input type="checkbox" checked={inspectorOpen} onChange={(event) => updateInspectorPreference(event.target.checked)} /></label>
                   <label className="settings-row"><span><b>减少界面动效</b><small>减弱页面进入与控件过渡动画</small></span><input type="checkbox" checked={reducedMotion} onChange={(event) => updateReducedMotion(event.target.checked)} /></label>
                 </>}
@@ -2779,12 +2792,14 @@ export default function App() {
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
+      {story.dialog}
       {timelineSession?.projectId === project.id && (
         <Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={activeId}
           request={timelineSession.request} paused={timelineSession.paused}
+          timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
           ready={() => !mcpBusyRef.current()} close={() => setTimelineSession({ ...timelineSession, paused: true })}
-          onSaved={() => void createAutomaticBackup(project.id)}
+          onSaved={changed=>{story.refresh();if(changed)void refreshExternalChanges();void createAutomaticBackup(project.id)}}
           locate={(id, q) => {
             navigateToDocument(id, { preview: false });
             if (q) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: q, exact: true });
@@ -2799,6 +2814,7 @@ export default function App() {
           if (excerpt) setSearchFocusRequest({id:++searchFocusSequenceRef.current, query:excerpt, exact:true});
         }}
         memory={draft=>{setReviewRequest(null); void openMemory({tab:"all",draft});}}
+        reviewMemory={reviewMemoryId=>void openMemory({tab:"all",reviewMemoryId})}
         onSaved={async data=>{
           reviews.update(data);
           void createAutomaticBackup(project.id);
@@ -2812,9 +2828,10 @@ export default function App() {
         }}/>}
       {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
         documents={documents} activeId={activeId} request={memoryRequest}
-        onEvent={m=>void openTimeline(m.event?{eventId:m.event.eventId}:{memory:m})}
-        onClose={() => setMemoryRequest(null)} onSaved={() => { reviews.reload(); void createAutomaticBackup(project.id); }}
+        onEvent={m=>{setReviewRequest(null);void openTimeline(m.event?{eventId:m.event.eventId}:{memory:m})}}
+        onClose={() => setMemoryRequest(null)} onSaved={() => { if(memoryRequest.reviewMemoryId)setMemoryRequest(null); reviews.reload(); void createAutomaticBackup(project.id); }}
         onSource={(id, excerpt) => {
+          setReviewRequest(null);
           setMemoryRequest(null);
           navigateToDocument(id, { preview: false });
           if (excerpt) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: excerpt });

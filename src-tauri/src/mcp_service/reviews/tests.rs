@@ -230,7 +230,7 @@ pub(crate) fn benchmark(id: &str) {
         b.checks.push(Check {
             document_id: id.clone(),
             revision: index.source(id).unwrap().revision.clone(),
-            fingerprint: index.signature(&b, id).unwrap(),
+            fingerprint: index.signature(&b, id, "").unwrap(),
             check: "consistency".into(),
             excerpt: String::new(),
             at: now(),
@@ -285,4 +285,85 @@ fn incremental_page_omits_unrelated_tagged_preferences_and_empty_results_skip_ru
     let out = queue(&c, json!({"documentId":"a","changedOnly":true}));
     assert_eq!(out["total"], 0);
     assert!(out["memories"].is_null());
+}
+
+fn decision(c: &Connection, t: &Thread, action: &str) -> Value {
+    let version = |id: &str| Source::load(c, id).unwrap().map(|s| s.revision);
+    json!({"type":action,"reviewId":t.id,"expectedRevision":t.revision(),
+        "reviewed":true,"documentRevision":version(&t.document_id),
+        "evidenceRevision":t.evidence_id.as_deref().and_then(version)})
+}
+#[test]
+fn recheck_keeps_accepted_text_and_undo_context_and_rejects_races() {
+    let c = fixture();
+    submit(&c, &json!({"items":[item(&c)]})).unwrap();
+    let mut b = Board::load(&c).unwrap();
+    let edit = || json!({"replacement":"看信","documentRevision":Source::load(&c,"a").unwrap().unwrap().revision});
+    change(&c, &mut b, 0, &edit(), false).unwrap();
+    let old = b.threads[0].source_revision.clone();
+    c.execute(
+        "UPDATE documents SET content=replace(content,'阿棠看信','她改为看信') WHERE id='a'",
+        [],
+    )
+    .unwrap();
+    let outdated = decision(&c, &b.threads[0], "recheck");
+    c.execute("UPDATE documents SET content='新的证据' WHERE id='b'", [])
+        .unwrap();
+    assert!(decide(&c, &mut b, &outdated)
+        .unwrap_err()
+        .starts_with("VERSION_CONFLICT"));
+    let before = edit();
+    let a = decision(&c, &b.threads[0], "recheck");
+    let row = &view(&c, &b).unwrap()["threads"][0];
+    assert_eq!(row["sourceChanged"], true);
+    assert_eq!(row["evidenceChanged"], true);
+    decide(&c, &mut b, &a).unwrap();
+    assert!(decide(&c, &mut b, &a).is_err());
+    b.save(&c).unwrap();
+    let mut b = Board::load(&c).unwrap();
+    let row = &view(&c, &b).unwrap()["threads"][0];
+    assert_eq!(row["status"], "accepted");
+    assert_eq!(row["applied"], "看信");
+    assert_eq!(row["sourceRevision"], old);
+    assert_eq!(row["stale"], false);
+    assert_eq!(row["replies"][1]["rechecked"], true);
+    assert_eq!(
+        read(&c, &json!({"reviewId":a["reviewId"]}), "list_reviews").unwrap()["stale"],
+        false
+    );
+    assert_eq!(before, edit());
+    assert!(change(&c, &mut b, 0, &edit(), true).is_err());
+    c.execute(
+        "UPDATE documents SET content='依据再次变化' WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(view(&c, &b).unwrap()["threads"][0]["stale"], true);
+}
+
+#[test]
+fn manual_resolution_acknowledges_missing_evidence_and_restoring_it_reflags() {
+    let c = fixture();
+    submit(&c, &json!({"items":[item(&c)]})).unwrap();
+    let mut b = Board::load(&c).unwrap();
+    c.execute("DELETE FROM documents WHERE id='b'", []).unwrap();
+    let mut a = decision(&c, &b.threads[0], "status");
+    a["status"] = json!("resolved");
+    a["text"] = json!("手动解决");
+    decide(&c, &mut b, &a).unwrap();
+    assert_eq!(view(&c, &b).unwrap()["threads"][0]["stale"], false);
+    c.execute(
+        "INSERT INTO documents(id,title,kind,content) VALUES('b','阿棠','setting','不识字')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(view(&c, &b).unwrap()["threads"][0]["stale"], true);
+    let a = decision(&c, &b.threads[0], "recheck");
+    c.execute("DELETE FROM documents WHERE id='a'", []).unwrap();
+    assert!(decide(&c, &mut b, &a).is_err());
+    let a = decision(&c, &b.threads[0], "recheck");
+    decide(&c, &mut b, &a).unwrap();
+    let v = view(&c, &b).unwrap();
+    assert_eq!(v["threads"][0]["stale"], false);
+    assert_eq!(v["threads"][0]["status"], "resolved");
 }

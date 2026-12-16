@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 mod query;
+pub(super) mod time;
 pub(super) use query::{read, schema};
 #[cfg(test)]
 pub(crate) mod tests;
@@ -69,6 +70,10 @@ struct Proposal {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Clock {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    color: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    periods: Vec<String>,
     id: String,
     name: String,
     mode: String,
@@ -86,6 +91,18 @@ pub(super) struct Board {
     events: Vec<Event>,
     pending: Vec<Proposal>,
     direct: bool,
+    #[serde(
+        rename = "directAnchors",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    direct_anchors: bool,
+    #[serde(
+        rename = "anchorProposals",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    anchor_proposals: Vec<Value>,
 }
 impl Default for Board {
     fn default() -> Self {
@@ -94,11 +111,15 @@ impl Default for Board {
                 id: "main".into(),
                 name: "故事时间".into(),
                 mode: "free".into(),
+                color: String::new(),
+                periods: vec![],
             }],
             views: vec![],
             events: vec![],
             pending: vec![],
             direct: false,
+            direct_anchors: false,
+            anchor_proposals: vec![],
         }
     }
 }
@@ -736,6 +757,31 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
             if !matches!(mode, "date" | "day" | "custom" | "order" | "free") {
                 return Err("时间体系无效".into());
             }
+            let color = a["color"].as_str().unwrap_or_default().to_string();
+            if !matches!(
+                &*color,
+                "" | "violet"
+                    | "blue"
+                    | "teal"
+                    | "green"
+                    | "amber"
+                    | "orange"
+                    | "rose"
+                    | "pink"
+                    | "slate"
+            ) {
+                return Err("INVALID_ARGUMENT: color".into());
+            }
+            let periods = serde_json::from_value::<Vec<String>>(
+                a.get("periods").cloned().unwrap_or(json!([])),
+            )
+            .map_err(err)?;
+            if periods.len() > 32
+                || periods.iter().collect::<BTreeSet<_>>().len() != periods.len()
+                || periods.iter().any(|s| required(s, 24).is_err())
+            {
+                return Err("请填写不重复的时段，最多 32 个，每个不超过 24 字".into());
+            }
             if b.clocks.iter().any(|x| x.name == name && x.id != a["id"]) {
                 return Err("时间线名称已存在".into());
             }
@@ -747,6 +793,12 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                     .ok_or("NOT_FOUND: timeline")?;
                 line.name = name.into();
                 line.mode = mode.into();
+                if a.get("color").is_some() {
+                    line.color = color
+                }
+                if a.get("periods").is_some() {
+                    line.periods = periods
+                }
                 for e in b.events.iter().filter(|e| e.timeline_id == id) {
                     e.validate(b)?;
                 }
@@ -756,6 +808,8 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                     id: selected.clone(),
                     name: name.into(),
                     mode: mode.into(),
+                    color,
+                    periods,
                 });
             }
         }
@@ -782,6 +836,10 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
             });
         }
         "removeView" => b.views.retain(|v| v.id != a["id"]),
+        "directAnchors" => {
+            b.direct_anchors = a["enabled"].as_bool().ok_or("INVALID_ARGUMENT: enabled")?
+        }
+        "acceptAnchors" | "rejectAnchors" => time::decide(c, b, a)?,
         "direct" => b.direct = a["enabled"].as_bool().ok_or("INVALID_ARGUMENT: enabled")?,
         _ => return Err("INVALID_ARGUMENT: action".into()),
     }

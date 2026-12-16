@@ -1,0 +1,682 @@
+//! Body-time state follows continuous reading order. Offsets are Unicode scalar
+//! positions in semantic blocks, never byte or ProseMirror offsets.
+use super::super::reads;
+use super::*;
+use rusqlite::params;
+
+type Pos = (usize, usize);
+type State = BTreeMap<String, Slot>;
+#[derive(Clone)]
+struct Slot {
+    now: Value,
+    previous: Option<Value>,
+}
+#[derive(Default)]
+struct Chapter {
+    initial: State,
+    changes: Vec<(Pos, Value, State)>,
+    mode: String,
+}
+#[derive(Default)]
+pub(in crate::mcp_service) struct Index {
+    clocks: BTreeSet<String>,
+    chapters: BTreeMap<String, Chapter>,
+    invalid: BTreeSet<String>,
+    closed: BTreeSet<String>,
+}
+fn field<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+fn event_label(e: &Event, clock: &Clock, phase: &str) -> String {
+    let date = |s: &str| {
+        if clock.mode == "day" {
+            format!("第 {s} 天")
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut label = if !e.start.is_empty() {
+        date(&e.start)
+    } else if let Some(n) = e.rank {
+        format!("顺序 {n}")
+    } else {
+        String::new()
+    };
+    if !e.end.is_empty() {
+        label.push_str(&format!(" – {}", date(&e.end)))
+    }
+    if !label.is_empty() {
+        label.push_str(" · ")
+    }
+    format!(
+        "{}{} · {}",
+        label,
+        e.title,
+        match phase {
+            "before" => "发生前",
+            "after" => "发生后",
+            _ => "进行中",
+        }
+    )
+}
+fn valid(mode: &str, value: &str) -> bool {
+    required(value, 120).is_ok()
+        && match mode {
+            "date" => valid_date(value),
+            "day" => value.parse::<i32>().is_ok(),
+            "order" => value
+                .parse::<i64>()
+                .is_ok_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991),
+            _ => true,
+        }
+}
+fn resolve(b: &Board, s: &Value, id: &str) -> Value {
+    let line = field(s, "timelineId");
+    let clock = b.clocks.iter().find(|t| t.id == line);
+    let mut v = json!({"timelineId":line,"name":clock.map_or(field(s,"name"),|c|&c.name),"sourceDocumentId":id,"anchorId":s["id"]});
+    let value = field(s, "value");
+    let mut label = value.to_owned();
+    if let Some(eid) = s["eventId"].as_str() {
+        v["eventId"] = json!(eid);
+        v["phase"] = s["phase"].clone();
+        if let (Some(clock), Some(e)) = (
+            clock,
+            b.get(eid).filter(|e| e.active() && e.timeline_id == line),
+        ) {
+            label = event_label(e, clock, field(s, "phase"));
+            if e.time_conflict(b) {
+                v["uncertain"] = json!(true)
+            }
+        } else {
+            v["uncertain"] = json!(true)
+        }
+    } else {
+        let mode = field(s, "mode");
+        if clock.is_none_or(|c| c.mode != mode) || !valid(mode, value) {
+            v["uncertain"] = json!(true)
+        }
+        label = match mode {
+            "day" => format!("第 {value} 天"),
+            "order" => format!("顺序 {value}"),
+            _ => label,
+        };
+    }
+    if let Some(d) = s["detail"].as_str().filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" · {d}"))
+    }
+    v["label"] = json!(label);
+    v
+}
+
+fn rendered(n: &Value) -> String {
+    let mut text = String::new();
+    reads::render(n, 0, &mut text, &mut vec![], false);
+    text
+}
+fn collect(n: &Value, offset: &mut usize, out: &mut Vec<(usize, Value)>) {
+    if n["type"] == "timeAnchor" {
+        out.push((*offset, n["attrs"]["stamp"].clone()));
+        return;
+    }
+    if let Some(children) = n["content"].as_array() {
+        for (i, ch) in children.iter().enumerate() {
+            if i > 0 && reads::separated(ch) {
+                *offset += 1
+            }
+            collect(ch, offset, out)
+        }
+    } else {
+        *offset += rendered(n).chars().count()
+    }
+}
+// Document filters follow explicit markers only. Inheriting a time from
+// another chapter does not make this chapter a source of the event.
+pub(super) fn event_uses(
+    c: &Connection,
+    document: Option<&str>,
+    event: Option<&str>,
+) -> Result<BTreeMap<String, Vec<Value>>> {
+    let mut uses = BTreeMap::<String, Vec<Value>>::new();
+    let sql = if document.is_some() {
+        "SELECT id,content FROM documents WHERE id=?1 AND kind='body'"
+    } else {
+        "SELECT d.id,d.content FROM documents d LEFT JOIN directories f ON d.directory_id=f.id
+         WHERE d.kind='body' AND instr(d.content,'\"timeAnchor\"')
+         ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id"
+    };
+    let mut stmt = c.prepare(sql).map_err(err)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(document))
+        .map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let id: String = row.get(0).map_err(err)?;
+        let raw: String = row.get(1).map_err(err)?;
+        if !raw.contains("\"timeAnchor\"") {
+            continue;
+        }
+        let doc = doc::parse(&raw);
+        for (block, n) in doc["content"].as_array().into_iter().flatten().enumerate() {
+            let mut marks = vec![];
+            collect(n, &mut 0, &mut marks);
+            for (pos, s) in marks {
+                let Some(e) = s["eventId"].as_str() else {
+                    continue;
+                };
+                if event.is_some_and(|id| id != e)
+                    || s["endOf"].is_string()
+                    || field(&s, "id").is_empty()
+                    || field(&s, "timelineId").is_empty()
+                {
+                    continue;
+                }
+                uses.entry(e.into()).or_default().push(json!({"documentId":id,"blockIndex":block,"offset":pos,"anchorId":s["id"],"phase":s["phase"]}))
+            }
+        }
+    }
+    Ok(uses)
+}
+
+impl Index {
+    pub(in crate::mcp_service) fn load(c: &Connection, b: &Board) -> Result<Self> {
+        Self::scan(c, b, None)
+    }
+    fn scan(c: &Connection, b: &Board, replace: Option<(&str, &Value)>) -> Result<Self> {
+        let mut index = Self {
+            clocks: b.clocks.iter().map(|t| t.id.clone()).collect(),
+            ..Self::default()
+        };
+        let mut state = State::new();
+        let mut paired = BTreeSet::new();
+        // Don't deserialize entire manuscripts just to compute inheritance.
+        let mut stmt=c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"') THEN d.content END FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body' ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let id: String = row.get(0).map_err(err)?;
+            let raw: Option<String> = row.get(1).map_err(err)?;
+            let doc = if let Some((_, doc)) = replace.filter(|(key, _)| *key == id) {
+                doc.clone()
+            } else {
+                raw.as_deref().map(doc::parse).unwrap_or_default()
+            };
+            let mode = match field(&doc["attrs"], "timeMode") {
+                "independent" => "independent",
+                "reset" => "reset",
+                _ => "continuous",
+            };
+            let outside = if mode != "continuous" {
+                std::mem::take(&mut state)
+            } else {
+                State::new()
+            };
+            let mut chapter = Chapter {
+                initial: state.clone(),
+                mode: mode.into(),
+                changes: vec![],
+            };
+            for (block, n) in doc["content"].as_array().into_iter().flatten().enumerate() {
+                let mut marks = vec![];
+                collect(n, &mut 0, &mut marks);
+                for (pos, s) in marks {
+                    let line = field(&s, "timelineId");
+                    let key = field(&s, "id");
+                    if line.is_empty() || key.is_empty() {
+                        continue;
+                    }
+                    let old = state.get(line);
+                    if let Some(end) = s["endOf"].as_str() {
+                        if let Some(slot) = old.filter(|v| v.now["anchorId"] == end) {
+                            index.closed.insert(end.into());
+                            // A restored time can be ended again, with no further fallback.
+                            if let Some(previous) = slot.previous.clone() {
+                                state.insert(
+                                    line.into(),
+                                    Slot {
+                                        now: previous,
+                                        previous: None,
+                                    },
+                                );
+                            } else {
+                                state.remove(line);
+                            }
+                        } else {
+                            index.invalid.insert(key.into());
+                        }
+                    } else {
+                        let now = resolve(b, &s, &id);
+                        if s["paired"] == true {
+                            paired.insert(key.to_owned());
+                        }
+                        state.insert(
+                            line.into(),
+                            Slot {
+                                now,
+                                previous: old.map(|v| v.now.clone()),
+                            },
+                        );
+                    }
+                    chapter.changes.push(((block, pos), s, state.clone()));
+                }
+            }
+            if mode == "independent" {
+                state = outside
+            }
+            index.chapters.insert(id, chapter);
+        }
+        index
+            .invalid
+            .extend(paired.difference(&index.closed).cloned());
+        Ok(index)
+    }
+    fn values(&self, state: &State, line: Option<&str>) -> Value {
+        Value::Array(
+            state
+                .iter()
+                .filter(|(k, _)| line.is_none_or(|id| k.as_str() == id))
+                .map(|(_, s)| {
+                    let mut v = s.now.clone();
+                    if self.invalid.contains(field(&v, "anchorId")) {
+                        v["uncertain"] = json!(true)
+                    }
+                    v
+                })
+                .collect(),
+        )
+    }
+    pub(in crate::mcp_service) fn fingerprint(
+        &self,
+        c: &Connection,
+        id: &str,
+        text: &str,
+        excerpt: &str,
+    ) -> Result<Option<String>> {
+        let Some(ch) = self.chapters.get(id) else {
+            return Ok(None);
+        };
+        if ch.initial.is_empty() && ch.changes.is_empty() {
+            return Ok(None);
+        }
+        // Review excerpts are plain text, rendered with a newline between blocks.
+        // A repeated excerpt cannot be located safely, so retain whole-chapter scope.
+        let range = if let Some(byte) = reviews::unique(text, excerpt) {
+            let from = text[..byte].chars().count();
+            let until = from + excerpt.chars().count();
+            let doc = doc::parse(&reads::lookup(c, id)?.ok_or("NOT_FOUND: document")?.content);
+            let mut offset = 0;
+            let mut bases = vec![];
+            for n in doc["content"].as_array().into_iter().flatten() {
+                bases.push(offset);
+                offset += rendered(n).chars().count() + 1
+            }
+            Some((from, until, bases))
+        } else {
+            None
+        };
+        Ok(self.digest(ch, range))
+    }
+    pub(in crate::mcp_service) fn document_times(&self) -> impl Iterator<Item = (&str, String)> {
+        self.chapters
+            .iter()
+            .filter_map(|(id, ch)| self.digest(ch, None).map(|hash| (id.as_str(), hash)))
+    }
+    fn digest(&self, ch: &Chapter, range: Option<(usize, usize, Vec<usize>)>) -> Option<String> {
+        let mut first = &ch.initial;
+        let mut rows = vec![];
+        for ((block, pos), s, state) in &ch.changes {
+            if let Some((from, until, bases)) = &range {
+                let offset = bases[*block] + pos;
+                if offset <= *from {
+                    first = state;
+                    continue;
+                }
+                if offset >= *until {
+                    break;
+                }
+            }
+            rows.push(json!([
+                block,
+                pos,
+                s["id"],
+                s["endOf"],
+                self.invalid.contains(field(s, "id")),
+                self.values(state, None)
+            ]))
+        }
+        if rows.is_empty() && first.is_empty() {
+            return None;
+        }
+        Some(doc::hash(&json!([self.values(first, None), rows])))
+    }
+    pub(in crate::mcp_service) fn query(
+        &self,
+        id: &str,
+        doc: &Value,
+        args: &Value,
+    ) -> Result<Value> {
+        let ch = self
+            .chapters
+            .get(id)
+            .ok_or("INVALID_ARGUMENT: time requires a body document")?;
+        let start = position(doc, args, false)?;
+        let end = range_end(doc, args, start)?;
+        let line = args["timelineId"].as_str();
+        if line.is_some_and(|l| !self.clocks.contains(l)) {
+            return Err("INVALID_ARGUMENT: timelineId".into());
+        }
+        let mut state = &ch.initial;
+        let mut rows = vec![];
+        let mut from = start;
+        let mut warnings = vec![];
+        for (pos, s, next) in &ch.changes {
+            if line.is_some_and(|l| s["timelineId"] != l) {
+                continue;
+            }
+            if *pos > start && *pos >= end {
+                break;
+            }
+            if *pos >= start && self.invalid.contains(field(s, "id")) {
+                warnings.push(s["id"].clone())
+            }
+            if *pos > from {
+                rows.push(json!({"from":from,"to":pos,"times":self.values(state,line)}));
+                from = *pos;
+            }
+            state = next
+        }
+        rows.push(json!({"from":from,"to":end,"times":self.values(state,line)}));
+        let mut out = json!({"documentId":id,"mode":ch.mode,"segments":rows});
+        if !warnings.is_empty() {
+            out["checkAnchors"] = json!(warnings)
+        }
+        if out.to_string().len() > 48 * 1024 {
+            return Err("INVALID_ARGUMENT: narrow time selection".into());
+        }
+        Ok(out)
+    }
+}
+fn position(doc: &Value, a: &Value, end: bool) -> Result<Pos> {
+    let (block, offset) = if end {
+        ("endBlockIndex", "endOffset")
+    } else {
+        ("blockIndex", "offset")
+    };
+    let i = a[block]
+        .as_u64()
+        .or_else(|| end.then(|| a["blockIndex"].as_u64().unwrap_or(0)))
+        .unwrap_or(0) as usize;
+    let pos = a[offset].as_u64().unwrap_or(0) as usize;
+    let n = doc["content"]
+        .get(i)
+        .ok_or("INVALID_ARGUMENT: blockIndex")?;
+    if pos > rendered(n).chars().count() {
+        return Err("INVALID_ARGUMENT: character offset".into());
+    }
+    Ok((i, pos))
+}
+fn range_end(doc: &Value, a: &Value, start: Pos) -> Result<Pos> {
+    if a.get("endOffset").is_none() && a.get("endBlockIndex").is_none() {
+        return Ok(start);
+    }
+    let end = position(doc, a, true)?;
+    if end <= start {
+        return Err("INVALID_ARGUMENT: end must follow start".into());
+    }
+    Ok(end)
+}
+pub(in crate::mcp_service) fn query(
+    c: &Connection,
+    id: &str,
+    doc: &Value,
+    args: &Value,
+) -> Result<Value> {
+    let b = Board::load(c)?;
+    Index::load(c, &b)?.query(id, doc, args)
+}
+pub(in crate::mcp_service) fn contains(n: &Value) -> bool {
+    n["type"] == "timeAnchor"
+        || n["content"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(contains))
+}
+
+fn insert(doc: &mut Value, (block, pos): Pos, stamp: &Value) -> Result<()> {
+    let b = &mut doc["content"][block];
+    if !matches!(
+        b["type"].as_str(),
+        Some("paragraph" | "heading" | "callout")
+    ) {
+        return Err("INVALID_ARGUMENT: expected inline-capable block".into());
+    }
+    if b.get("content").is_none() {
+        b["content"] = json!([])
+    }
+    let nodes = b["content"]
+        .as_array_mut()
+        .ok_or("INVALID_ARGUMENT: invalid content")?;
+    let mut offset = 0;
+    let mut index = 0;
+    while index < nodes.len() {
+        let n = &nodes[index];
+        if offset == pos && n["type"] != "timeAnchor" {
+            break;
+        }
+        let text = rendered(n);
+        let len = text.chars().count();
+        if pos < offset + len {
+            if n["type"] != "text" {
+                return Err("INVALID_ARGUMENT: cannot split inline token".into());
+            }
+            let mut right = n.clone();
+            let cut = text.char_indices().nth(pos - offset).unwrap().0;
+            right["text"] = json!(&text[cut..]);
+            nodes[index]["text"] = json!(&text[..cut]);
+            index += 1;
+            nodes.insert(index, right);
+            break;
+        }
+        index += 1;
+        offset += len
+    }
+    nodes.insert(index, json!({"type":"timeAnchor","attrs":{"stamp":stamp}}));
+    Ok(())
+}
+fn document(c: &Connection, req: &Value) -> Result<Value> {
+    let d = reads::lookup(c, string(req, "documentId")?)?.ok_or("NOT_FOUND: document")?;
+    if d.kind != "body" {
+        return Err("INVALID_ARGUMENT: time anchors require a body document".into());
+    }
+    if req["expectedRevision"] != d.revision {
+        return Err(conflict());
+    }
+    Ok(doc::parse(&d.content))
+}
+fn stamp(b: &Board, a: &Value) -> Result<Value> {
+    let line = string(a, "timelineId")?;
+    let clock = b
+        .clocks
+        .iter()
+        .find(|t| t.id == line)
+        .ok_or("INVALID_ARGUMENT: timelineId")?;
+    let mut s = json!({"id":uuid(),"name":clock.name,"mode":clock.mode,"timelineId":line,"inline":a["inline"]==true,"value":""});
+    if ["value", "eventId", "endOf"]
+        .iter()
+        .filter(|k| a.get(**k).is_some())
+        .count()
+        != 1
+        || a.get("phase").is_some() && a.get("eventId").is_none()
+    {
+        return Err("INVALID_ARGUMENT: supply one of value, eventId or endOf".into());
+    }
+    if let Some(end) = a["endOf"].as_str() {
+        if a.get("detail").is_some()
+            || a.get("endOffset").is_some()
+            || a.get("endBlockIndex").is_some()
+            || end.is_empty()
+        {
+            return Err("INVALID_ARGUMENT: endOf".into());
+        }
+        s["endOf"] = json!(end);
+    } else if let Some(id) = a["eventId"].as_str() {
+        let e = b
+            .get(id)
+            .filter(|e| e.timeline_id == line && e.active())
+            .ok_or("INVALID_ARGUMENT: confirmed eventId on same timeline required")?;
+        let phase = a["phase"].as_str().unwrap_or("during");
+        s["eventId"] = json!(id);
+        s["phase"] = json!(phase);
+        s["value"] = json!(event_label(e, clock, phase));
+    } else {
+        let value = string(a, "value")?.trim();
+        if !valid(&clock.mode, value) {
+            return Err(format!("INVALID_ARGUMENT: invalid {} time", clock.mode));
+        }
+        s["value"] = json!(value)
+    }
+    if let Some(d) = a["detail"].as_str() {
+        let time = d.len() == 5
+            && d.as_bytes()[2] == b':'
+            && d.bytes()
+                .enumerate()
+                .all(|(i, x)| i == 2 || x.is_ascii_digit())
+            && &d[..2] < "24"
+            && &d[3..] < "60";
+        if !time && !clock.periods.iter().any(|p| p == d) {
+            return Err("INVALID_ARGUMENT: detail must be HH:mm or a named period".into());
+        }
+        s["detail"] = json!(d)
+    }
+    Ok(s)
+}
+fn prepare(c: &Connection, b: &Board, a: &Value) -> Result<(Value, Value)> {
+    let id = string(a, "documentId")?;
+    let mut doc = document(c, a)?;
+    let mut items = vec![];
+    let mut actions = vec![];
+    let mut seen = BTreeSet::new();
+    for i in a["items"].as_array().ok_or("INVALID_ARGUMENT: items")? {
+        let start = position(&doc, i, false)?;
+        let end = range_end(&doc, i, start)?;
+        let mut s = stamp(b, i)?;
+        let line = field(&s, "timelineId").to_owned();
+        if !seen.insert((start, line.clone())) {
+            return Err("INVALID_ARGUMENT: duplicate timeline at position".into());
+        }
+        let mut item = json!({"blockIndex":start.0,"offset":start.1,"excerpt":rendered(&doc["content"][start.0]).chars().skip(start.1.saturating_sub(24)).take(70).collect::<String>()});
+        if start < end {
+            if !seen.insert((end, line.clone())) {
+                return Err("INVALID_ARGUMENT: duplicate endpoint".into());
+            }
+            s["paired"] = json!(true);
+            item["endBlockIndex"] = json!(end.0);
+            item["endOffset"] = json!(end.1);
+            actions.push((end,json!({"id":uuid(),"endOf":s["id"],"timelineId":line,"mode":s["mode"],"name":s["name"],"inline":s["inline"],"value":""})));
+        }
+        item["stamp"] = s.clone();
+        actions.push((start, s));
+        items.push(item)
+    }
+    actions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (pos, s) in &actions {
+        insert(&mut doc, *pos, s)?
+    }
+    let old = Index::load(c, b)?;
+    let next = Index::scan(c, b, Some((id, &doc)))?;
+    if !next.invalid.is_subset(&old.invalid) || !old.closed.is_subset(&next.closed) {
+        return Err("INVALID_ARGUMENT: crossing range or unmatched endOf on this timeline".into());
+    }
+    let mut deps = vec![];
+    for item in &items {
+        let start = position(&doc, item, false)?;
+        let end = range_end(&doc, item, start)?;
+        let line = field(&item["stamp"], "timelineId");
+        let chapter = &old.chapters[id];
+        let mut state = &chapter.initial;
+        for (pos, s, at) in &chapter.changes {
+            if *pos <= start {
+                state = at
+            } else if *pos < end && s["timelineId"] == line {
+                return Err("INVALID_ARGUMENT: range contains same-line anchor".into());
+            }
+        }
+        let prior = state.get(line);
+        // As in the editor, don't insert another range inside an existing pair.
+        if prior.is_some_and(|v| old.closed.contains(field(&v.now, "anchorId"))) {
+            return Err(
+                "INVALID_ARGUMENT: this timeline already has an end at a later position".into(),
+            );
+        }
+        deps.push(json!([
+            prior.map(|v| &v.now),
+            prior.and_then(|v| v.previous.as_ref())
+        ]))
+    }
+    Ok((
+        json!({"id":uuid(),"documentId":id,"expectedRevision":a["expectedRevision"],"items":items,"context":doc::hash(&json!(deps))}),
+        doc,
+    ))
+}
+fn write(c: &Connection, p: &Value, doc: &Value) -> Result<()> {
+    let id = string(p, "documentId")?;
+    c.execute(
+        "UPDATE documents SET content=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+        params![doc.to_string(), id],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+pub(super) fn decide(c: &Connection, b: &mut Board, a: &Value) -> Result<()> {
+    let i = b
+        .anchor_proposals
+        .iter()
+        .position(|p| p["id"] == a["id"])
+        .ok_or("NOT_FOUND: proposal")?;
+    let p = b.anchor_proposals.remove(i);
+    if a["type"] == "acceptAnchors" {
+        let mut input = p.clone();
+        for i in input["items"].as_array_mut().unwrap() {
+            let s = i["stamp"].take();
+            for k in [
+                "timelineId",
+                "inline",
+                "phase",
+                "eventId",
+                "endOf",
+                "detail",
+            ] {
+                if s.get(k).is_some() {
+                    i[k] = s[k].clone()
+                }
+            }
+            if s.get("eventId").is_none() && s.get("endOf").is_none() {
+                i["value"] = s["value"].clone()
+            }
+        }
+        let (proposal, doc) = prepare(c, b, &input)?;
+        if p["context"] != proposal["context"] {
+            return Err(conflict());
+        }
+        for (i, item) in proposal["items"].as_array().unwrap().iter().enumerate() {
+            for key in ["mode", "name", "value"] {
+                if item["stamp"][key] != p["items"][i]["stamp"][key] {
+                    return Err(conflict());
+                }
+            }
+        }
+        write(c, &p, &doc)?;
+    }
+    Ok(())
+}
+pub(in crate::mcp_service) fn propose(c: &Connection, a: &Value, full: bool) -> Result<Value> {
+    let mut b = Board::load(c)?;
+    let (p, doc) = prepare(c, &b, a)?;
+    if full && b.direct_anchors {
+        write(c, &p, &doc)?;
+        Ok(
+            json!({"status":"confirmed","anchorIds":p["items"].as_array().unwrap().iter().map(|x|&x["stamp"]["id"]).collect::<Vec<_>>()}),
+        )
+    } else {
+        let result = json!({"status":"candidate","proposalId":p["id"]});
+        b.anchor_proposals.push(p);
+        b.save(c)?;
+        Ok(result)
+    }
+}

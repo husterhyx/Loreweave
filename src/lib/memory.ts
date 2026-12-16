@@ -40,6 +40,7 @@ export type LibraryAction =
     sourceRevision?: string; replaces?: string; replacesRevision?: string;
   }; candidateId?: string }
   | { type: "profile"; profile: Profile }
+  | { type: "confirmSource"; id: string; sourceRevision: string }
   | { type: "accept" | "archive" | "delete"; id: string };
 
 export const libraryApi = {

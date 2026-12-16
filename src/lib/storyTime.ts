@@ -1,0 +1,233 @@
+import { dateLabel, type Board, type Clock, type StoryEvent } from "./timeline";
+import type { JSONContent } from "@tiptap/core";
+
+export const phases = { before: "发生前", during: "进行中", after: "发生后" };
+export const continuity = { continuous: "连续", reset: "重新起始", independent: "独立" };
+export type Mode = keyof typeof continuity;
+export type Stamp = {
+  id: string;
+  timelineId: string;
+  name: string;
+  mode: Clock["mode"];
+  value: string;
+  detail?: string;
+  eventId?: string;
+  phase?: keyof typeof phases;
+  endOf?: string;
+  inline?: boolean;
+  paired?: boolean;
+};
+export type Point = {
+  stamp: Stamp;
+  pos: number;
+  docId: string;
+  title: string;
+  name: string;
+  label: string;
+  warning?: string;
+  closedBy?: Point;
+};
+export type Current = { point: Point; previous?: Point };
+export type Times = Map<string, Current>;
+export type Chapter = { initial: Times; points: Point[]; states: Times[]; mode: Mode };
+type Body = { id: string; title: string; content: string };
+
+export function validValue(mode: Clock["mode"], value: string) {
+  if (!value.trim() || [...value].length > 120) return false;
+  if (mode === "date")
+    return (
+      /^\d{4}-\d\d-\d\d$/.test(value) &&
+      !value.startsWith("0000") &&
+      Number.isFinite(Date.parse(value)) &&
+      new Date(value).toISOString().slice(0, 10) === value
+    );
+  if (mode === "day" || mode === "order")
+    return (
+      /^[+-]?\d+$/.test(value) &&
+      Number.isSafeInteger(+value) &&
+      (mode === "order" || (+value >= -2147483648 && +value <= 2147483647))
+    );
+  return true;
+}
+export function eventTime(e: StoryEvent, c: Clock, phase: keyof typeof phases) {
+  const date = dateLabel(e, c);
+  return (date === "未排期" ? "" : date + " · ") + e.title + " · " + phases[phase];
+}
+export function stampLabel(s: Stamp) {
+  return s.endOf
+    ? "结束范围"
+    : s.eventId
+      ? s.value
+      : s.mode === "day"
+        ? "第 " + s.value + " 天"
+        : s.mode === "order"
+          ? "顺序 " + s.value
+          : s.value;
+}
+export function parseTime(content: string) {
+  const marks: { stamp: Stamp; pos: number }[] = [];
+  let mode: Mode = "continuous";
+  if (content.includes('"timeAnchor"') || content.includes('"timeMode"')) {
+    try {
+      const root = JSON.parse(content) as JSONContent;
+      if (root.attrs?.timeMode === "reset" || root.attrs?.timeMode === "independent")
+        mode = root.attrs.timeMode;
+      // ProseMirror positions use UTF-16 code units and two boundaries per container.
+      function visit(n: JSONContent, pos: number): number {
+        if (n.type === "text") return pos + (n.text?.length ?? 0);
+        if (n.type === "timeAnchor" && typeof n.attrs?.stamp?.timelineId === "string" && n.attrs.stamp.id)
+          marks.push({ pos, stamp: n.attrs.stamp });
+        if (["image", "timeAnchor", "flagToken", "hardBreak", "horizontalRule"].includes(n.type ?? ""))
+          return pos + 1;
+        return (n.content ?? []).reduce((p, c) => visit(c, p), pos + 1) + 1;
+      }
+      visit(root, -1);
+    } catch {
+      /* Plain legacy text has no markers. */
+    }
+  }
+  return { mode, marks };
+}
+const cache = new WeakMap<Body, ReturnType<typeof parseTime>>();
+export function storyTime(docs: Body[], board?: Board) {
+  const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
+  const events = new Map(board?.events.map((e) => [e.id, e]));
+  const chapters = new Map<string, Chapter>();
+  const paired: Point[] = [];
+  let state: Times = new Map();
+  for (const doc of docs) {
+    const parsed = cache.get(doc) ?? parseTime(doc.content);
+    cache.set(doc, parsed);
+    const { mode, marks } = parsed;
+    const outside = state;
+    if (mode !== "continuous") state = new Map();
+    const chapter: Chapter = { initial: state, points: [], states: [], mode };
+    chapters.set(doc.id, chapter);
+    for (const { pos, stamp: s } of marks) {
+      const line = s.timelineId,
+        clock = clocks.get(line),
+        event = s.eventId ? events.get(s.eventId) : undefined;
+      const p: Point = {
+        stamp: s,
+        pos,
+        docId: doc.id,
+        title: doc.title,
+        name: clock?.name ?? s.name,
+        label: stampLabel(s),
+      };
+      const last = state.get(line);
+      state = new Map(state);
+      if (s.endOf) {
+        if (last?.point.stamp.id !== s.endOf) {
+          p.warning = "未找到当前对应的开始节点，可能已切换时间或范围交叉";
+        } else {
+          last.point.closedBy = p;
+          p.label = last.previous ? "结束范围 · 恢复" + last.previous.label : "结束范围 · 回到未指定";
+          // The temporary range consumed its one fallback. The restored time
+          // remains active and may itself be ended, returning to unspecified.
+          if (last.previous) state.set(line, { point: last.previous });
+          else state.delete(line);
+        }
+      } else {
+        if (!clock) p.warning = "原时间线不可用";
+        else if (s.eventId) {
+          if (!event || event.progress === "discarded" || event.timelineId !== line)
+            p.warning = "原事件已删除、废弃或移至其他时间线";
+          else {
+            p.label = eventTime(event, clock, s.phase ?? "during");
+            if (event.timeConflict) p.warning = "关联事件存在时间冲突";
+          }
+        } else if (clock.mode !== s.mode || !validValue(s.mode, s.value))
+          p.warning = "时间表达已改变，请核对";
+        if (s.detail) p.label += " · " + s.detail;
+        if (s.paired) paired.push(p);
+        // A switch remembers exactly one value, not an implicit stack of all earlier starts.
+        state.set(line, { point: p, previous: last?.point });
+      }
+      chapter.points.push(p);
+      chapter.states.push(state);
+    }
+    if (mode === "independent") state = outside;
+  }
+  for (const p of paired) if (!p.closedBy) p.warning = p.warning ?? "缺少配对结束节点，请检查范围";
+  return chapters;
+}
+export function timeIndex(chapter: Chapter, pos: number) {
+  let l = 0,
+    r = chapter.points.length;
+  while (l < r) {
+    const m = (l + r) >> 1;
+    if (chapter.points[m].pos < pos) l = m + 1;
+    else r = m;
+  }
+  return l;
+}
+export function timesAt(chapter: Chapter | undefined, pos: number): Times {
+  if (!chapter) return new Map();
+  const l = timeIndex(chapter, pos);
+  return l ? chapter.states[l - 1] : chapter.initial;
+}
+export function pastEvents(board: Board, times: Times, settingId: string) {
+  // Resolve the reference event once per active timeline, not once per related event.
+  const context = new Map(
+    [...times].map(([id, { point }]) => {
+      const eventId = point.stamp.eventId;
+      const ref = eventId ? board.events.find((e) => e.id === eventId) : undefined;
+      const mode = board.clocks.find((c) => c.id === id)?.mode;
+      return [id, { point, ref, mode }] as const;
+    }),
+  );
+  return board.events.filter((e) => {
+    const line = context.get(e.timelineId);
+    if (
+      !line ||
+      line.point.warning ||
+      e.timeConflict ||
+      e.progress === "discarded" ||
+      !(e.placeId === settingId || e.participantIds?.includes(settingId) || e.documentIds.includes(settingId))
+    )
+      return false;
+    const {
+      point: { stamp: a },
+      ref,
+      mode,
+    } = line;
+    if (a.eventId === e.id) return a.phase === "after";
+    if (
+      ref?.relations.some((r) => r.target === e.id && r.kind === "after") ||
+      e.relations.some((r) => r.target === ref?.id && r.kind === "before")
+    )
+      return true;
+    const value = ref ? ref.start : a.value,
+      end = e.end || e.start;
+    if (mode === "order" && e.rank != null)
+      return ref ? ref.rank != null && e.rank < ref.rank : e.rank < Number(value);
+    if (!value || !end) return false;
+    return mode === "day" ? Number(end) < Number(value) : mode === "date" && end < value;
+  });
+}
+
+export function settingHistory(board: Board, times: Times, settingId: string, primary: string) {
+  // The board already respects explicit event ordering. Independent clocks have no shared dates.
+  const groups = [...times]
+    .sort(([a], [b]) => Number(b === primary) - Number(a === primary))
+    .map(([id, { point }]) => ({
+      id,
+      clock: board.clocks.find((c) => c.id === id),
+      when: point.name + " · " + (point.warning ? "待核对" : point.label),
+      events: [] as StoryEvent[],
+    }));
+  const byLine = new Map(groups.map((g) => [g.id, g]));
+  const past = pastEvents(board, times, settingId);
+  for (const event of past.reverse()) byLine.get(event.timelineId)?.events.push(event);
+  const recent: { id: string; time: string; title: string }[] = [];
+  for (const group of groups) {
+    for (const event of group.events.slice(0, 3 - recent.length)) {
+      const line = groups.length > 1 ? group.clock?.name + " · " : "";
+      recent.push({ id: event.id, time: line + dateLabel(event, group.clock), title: event.title });
+    }
+    if (recent.length === 3) break;
+  }
+  return { groups, when: groups.map((g) => g.when).join(" / ") || "时间未指定", total: past.length, recent };
+}
+export type SettingHistory = ReturnType<typeof settingHistory>;

@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.7.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.8.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -79,6 +79,7 @@ tool_timeout_sec = 120
 ```
 
 - `items` 按请求顺序返回。项目无权访问时整批拒绝。单篇失败会附带 `id` 和 `error`，例如 `NOT_FOUND`、`VERSION_CONFLICT` 或 `INVALID_OFFSET`。
+- 单篇 `time` 参数格式错误、位置越界、时间线不存在或文档不是正文时，该项返回 `error: "INVALID_ARGUMENT"` 和以 `time` 开头的 `message`，其余文档照常读取。只需修正失败项。文档数量、重复 ID、统一模式等批次参数出错时仍整批拒绝。
 - 工具结果的紧凑 JSON 上限为 64 KiB，按 UTF-8 字节计算。对于已返回的每篇，若 `nextOffset` 非空，使用它和本篇的版本续读。若顶层 `nextIndex` 非空，从原请求数组的该下标（从 0 开始）重送尚未读取的文档。两种续读可同时出现。
 - 遇到 `BLOCK_TOO_LARGE`，使用单篇 `read_document`，使用该项的 `offset` 和 `limit: 1`，并将该项的 `revision` 作为 `expectedRevision`。不要直接重试同一批请求。
 
@@ -90,11 +91,13 @@ tool_timeout_sec = 120
 
 项目、目录和文档可报告 `added`、`updated`、`deleted`。移动和排序分别标为 `moved`、`reordered`，可能与更新同时出现。比较基于两个时点的最终状态，能识别来自桌面、MCP、同步和恢复的改动。期间新增又删除、修改又完全还原的内容不会列出。
 
-游标仅适用于本机原项目，调用方需自行保存。MCP 数据目录下的 `changes.sqlite` 存储标识、摘要哈希、层级、排序和分页信息，不另存正文，也不参与云同步。每项目最多保留 64 份清单，30 天未使用的记录在下次查询时清理。关闭服务、撤权和删除项目会使相应游标失效。遇到 `CURSOR_INVALID` 时，先建立新起点并重新核对当前项目，不要当作没有变化。新起点和与当前项目的比较都需在本机扫描已保存内容，长项目可能需要更多时间。
+若正文的时间上下文发生变化，文档项的 `changes` 会包含 `timeContextChanged`，同时附带 `timeContextChanged: true`。例如交换前两章后，承接时间改变的第三章也会出现。仅继承时间变化不会标为 `updated`，文档版本保持原值，可按需用 `get_context` 复核时间。没有时间变化时省略该标记。旧游标缺少时间摘要，升级后首次比较可能额外列出已有时间的正文一次。
+
+游标仅适用于本机原项目，调用方需自行保存。MCP 数据目录下的 `changes.sqlite` 存储标识、摘要哈希（含正文时间）、层级、排序和分页信息，不另存正文，也不参与云同步。每项目最多保留 64 份清单，30 天未使用的记录在下次查询时清理。关闭服务、撤权和删除项目会使相应游标失效。遇到 `CURSOR_INVALID` 时，先建立新起点并重新核对当前项目，不要当作没有变化。新起点和与当前项目的比较都需在本机扫描已保存内容，长项目可能需要更多时间。
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.7.0 共 38 个。若客户端仍显示 29、32 或 35 个，先检查服务是否运行、连接地址是否一致，再重新连接客户端并查询工具清单。可用只读工具 `list_events` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.8.0 共 39 个。若客户端仍显示 29、32、35 或 38 个，先检查服务是否运行、连接地址是否一致，再重新连接客户端并查询工具清单。可用只读工具 `list_events` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -149,7 +152,8 @@ tool_timeout_sec = 120
 
 在侧栏「审阅中心」添加文档批注，或选中文字点「评」添加选区批注、待办、修改提醒。回复及处理记录保存在项目内。可把批注或回复转为独立的记忆草稿，核对后再保存。关闭 MCP 仍可使用。审阅资料随完整备份保存，暂不参与现有云同步。
 
-- 「本地检查」中可关闭保存后的自动检查或编辑器标记。检查失效引用、Flag 缺少铺垫或回收标记、已确认记忆来源过期或删除。侧栏仅显示数量。未回收的伏笔可以保留。
+- 侧栏与审阅中心顶部都能直接打开「本地检查」。检查按记忆来源变化、失效引用、Flag 缺少铺垫或回收标记分类，单独计数。点「复核记忆」打开对应条目，可对照原文、保存新版本或归档。已关联时间线的记忆在来源与摘录仍有效时可确认来源，保留原记忆 ID 与事件关联。可关闭保存后检查或原文标记。
+- 「待处理」按批注去重，包含 `status=pending` 或 `stale=true` 的所有条目。「待复核」仅筛选 `stale=true`。原有的已接受、手动解决、忽略等状态会同时保留。桌面端「确认复核」核对原文、依据和讨论版本，记录当前判断并保留原状态与正文。原文或依据再次改变会重新提示。对未决批注完成复核后仍需处理。MCP 的 `list_reviews` 按 `status` 查询仍匹配原处理状态。
 - 「请求 AI 审阅」支持选区、当前文档、增量和全项目专项检查。选择方向后复制请求给已连接的外部客户端。选区请求会包含所选原文。复制、保存、批注和本地检查均不会请求模型。让 AI 结合人物、世界观和剧情判断合理性时，由作者主动发起。
 - 已授权的客户端共用本机服务的项目权限。只读可查询资料、批注、回复和历史。读写建议（`suggest`）另外允许 `submit_review`、`propose_memory` 和 `propose_events`，提交的记忆和事件始终待确认。完整读写（`write`）还可按原规则直接编辑、删除及恢复。创建项目另设开关。没有给外部客户端提供代作者采纳或忽略的接口。
 - 查看批注时可定位正文和依据文档、暂缓、手动解决、忽略或重新打开。可以注明刻意安排、分支差异等原因。整篇对比合并同一文档的待处理建议，跳过重叠和无法定位的修改。可以逐条编辑后接受、拒绝或撤销。自动替换要求原文版本匹配、前后文字都能唯一定位，且在单个文本节点内。涉及链接、跨格式或多段重写时请对照建议手动处理。撤销会检查目标与相邻文字，不回滚无关正文。
@@ -248,7 +252,7 @@ tool_timeout_sec = 120
 
 带上次的 `digest` 作为 `knownDigest`，相同结果会返回 `unchanged`。需要增量时从首次查询开始设置 `changesOnly: true`，保留各页结果。正式事件页面在成员、顺序和分页信息不变时可返回 `delta: true`，按 `eventId` 替换该页相应的整条记录。进程只暂存最近 96 页的指纹。缓存缺失、页面变化或候选查询时可能返回完整页，以实际响应标志为准。摘要仅覆盖这一页。增删或重新排序后从首页重新核对后续页。
 
-`nextOffset` 表示有后续事件，`omittedDetails` 统计因预算省略的详情。必要时指定事件、提高预算或按来源补读。`get_context` 可传 `eventId` 优先查找，跳过已转换的重复记忆。过期来源会提示核对。`get_review_context` 会跟踪文档关联的正式事件和直接关系，事件变化后可通过 `changedOnly` 复查相关章节。文档变化游标 `get_changes` 不包含本地时间线。
+`nextOffset` 表示有后续事件，`omittedDetails` 统计因预算省略的详情。必要时指定事件、提高预算或按来源补读。`get_context` 可传 `eventId` 优先查找，跳过已转换的重复记忆。过期来源会提示核对。`get_review_context` 会跟踪文档关联的正式事件和直接关系，事件变化后可通过 `changedOnly` 复查相关章节。对于本地时间线，`get_changes` 会列出时间上下文受到影响的正文。查询事件本身的变更请使用 `get_timeline` 的 `knownDigest` 和 `changesOnly`。
 
 ### propose_events
 
@@ -276,6 +280,50 @@ tool_timeout_sec = 120
 
 默认在「时间线 → 待确认」审核，修改建议保留旧正式事件。可在详情面板底部直接确认或拒绝，查看长摘录时操作按钮保持可见。直接写入要求完整读写及「时间线 → 管理」单独开启。项目记忆的自动接受选项不影响该权限。保存或复制提取请求不调用模型。事件、候选和视图保存在本地，纳入项目备份，暂不扩展云同步。
 
+## 正文时间锚点
+
+### 按位置或选区读取
+
+`read_document` 和 `read_documents` 的 semantic 模式在 `refs` 中提供节点 ID、行文位置和时间线 ID。各读取模式的 `time` 只适用于正文。设定文档即使用 `mode: "setting"` 也不能传 `time`。批量读取在每个 `documents[]` 项里按需传 `time`。纯文字中不包含时间标签。若只需光标处的时间，用 `get_context` 的 `time` 参数，另加 `documentId`。这些读取不调用模型。
+
+```json
+{
+  "projectId": "项目ID",
+  "documentId": "正文ID",
+  "mode": "semantic",
+  "time": { "blockIndex": 0, "offset": 2, "endBlockIndex": 1, "endOffset": 5 }
+}
+```
+
+位置使用从 0 开始的顶层块序号和该块 semantic 文字的 Unicode 码点偏移。一个 emoji 可能由多个码点组成。不要使用字节数、UTF-16 长度或编辑器位置。时间节点宽度为 0，同一偏移按文中顺序应用。外层 `offset` 仍是文档分页参数。
+
+- 省略终点查单点。终点不计入选区，省略终点块时沿用起点块。可传 `time.timelineId` 限制为一条线。
+- `time.segments` 按切换位置分段，`from` 和 `to` 均为 `[块序号, 字符偏移]`。每段 `times` 仅列已指定的线，保留 `sourceDocumentId` 和 `anchorId`。缺失另一条线并不说明时间相同。遇到 `uncertain` 或 `checkAnchors` 请核对原文。
+- 章节模式为 `continuous`、`reset` 或 `independent`。同一条线先支持一层临时范围。每次切换只保留之前的一个时间，其他线的状态独立。临时范围结束后，恢复的时间可继续跨章继承。在后文用该线当前的 `anchorId` 作为 `endOf` 再次结束，这条线就回到未指定。已失效的起点或重复结束会报错。
+- `list_events` 和 `get_timeline` 用 `documentId` 筛选正式事件时，同时匹配原有资料关联和文中明确指向该事件的时间节点。可叠加 `eventId`。同一事件只返回一条，结束标记和仅从上文继承的时间不计入。
+- 命中的节点数 `timeAnchorsCount` 与事件的原文来源数 `sourcesCount` 分开。`get_timeline` 按预算返回 `timeAnchors` 位置，传 `documentId` 时只列本文节点，仅传 `eventId` 时列出各篇节点。普通摘录仍在 `sources`。若 `omittedDetails` 非零，可缩小范围或增大预算重试。
+- `get_context` 保留原有 `maxTokens` 与 `knownDigest`。时间段太多时缩小选区或指定单线。`get_review_context` 的增量复核包含继承和事件时间变化。无法唯一定位的摘录按整篇计算时间依赖。
+
+### propose_time_anchors
+
+一次向同一篇正文插入 1 至 10 项，按原始文档坐标提交。示例在相对天数时间线上为第一段前五个字符设置回忆。
+
+```json
+{
+  "projectId": "项目ID",
+  "documentId": "正文ID",
+  "expectedRevision": "最新文档版本",
+  "operationId": "本次操作的唯一UUID",
+  "items": [
+    { "timelineId": "main", "blockIndex": 0, "offset": 0, "endOffset": 5, "value": "5", "detail": "08:30" }
+  ]
+}
+```
+
+每项在 `value`、`eventId`、`endOf` 中选一个。日期采用 YYYY-MM-DD，相对天数和纯事件顺序采用整数字符串。事件必须是同线的正式有效事件，`phase` 可选 `before`、`during`（默认）或 `after`。用 `endOf` 指定当前有效的起点 ID，可跨连续章节结束。可选 `inline: true` 和 `detail`（HH:mm 或该线的命名时段）。只向可包含行内文字的顶层段落、标题或标注块写入，不拆开 Flag。
+
+只读拒绝。读写建议总是返回 `time.status="candidate"`，整批在「时间线 → 待确认」审核。完整读写还需作者单独开启「直接插入正文时间节点」才能返回 `confirmed`。确认时会再次校验正文版本、继承时间与事件。普通 `edit_document` 不可替换含节点的块，使用其他块或交给作者调整。失败时不写入部分节点，重试同一请求仍沿用原 `operationId`。
+
 ## 工具与写入约定
 
 - 项目：`list_projects`、`get_project`、`create_project`、`rename_project`、`delete_project`。
@@ -283,7 +331,7 @@ tool_timeout_sec = 120
 - 文档：`list_documents`、`read_document`、`read_documents`、`create_document`、`update_document`、`edit_document`、`move_document`、`delete_document`、`reorder_documents`。
 - 检索：`search_documents`、`get_references`、`get_changes`。
 - 引用及 Flag：`insert_reference`、`remove_reference`、`insert_flag`、`update_flag`、`remove_flag`。
-- 事件使用 `list_events`、`get_timeline`、`propose_events`。
+- 时间线使用 `list_events`、`get_timeline`、`propose_events`、`propose_time_anchors`。
 - 审阅使用 `get_review_context`、`list_reviews`、`submit_review`。
 - 记忆与上下文使用 `get_context`、`list_memories`、`propose_memory`。
 - 恢复：`list_recovery`、`restore_operation`。

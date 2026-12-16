@@ -5,7 +5,14 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { reviewPlugin } from "../src/components/reviewMarks";
 import ReviewCenter, { ReviewCounts } from "../src/components/ReviewCenter";
-import { checkLocal, compareDraft, plainText, reviewApi, type Review, type useReviews } from "../src/lib/reviews";
+import {
+  checkLocal,
+  compareDraft,
+  plainText,
+  reviewApi,
+  type Review,
+  type useReviews,
+} from "../src/lib/reviews";
 import type { ProjectDocument } from "../src/lib/project-api";
 import type { Memory } from "../src/lib/memory";
 
@@ -34,7 +41,8 @@ const thread: Review = {
 };
 const saved = vi.fn(),
   copy = vi.fn(),
-  memory = vi.fn();
+  memory = vi.fn(),
+  reviewMemory = vi.fn();
 beforeEach(() => {
   vi.resetAllMocks();
   HTMLDialogElement.prototype.showModal = function () {
@@ -50,12 +58,19 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
-function show(selection?: string, t = thread, extra: Review[] = [], enabled = true) {
+function show(
+  selection?: string,
+  t = thread,
+  extra: Review[] = [],
+  enabled = true,
+  issues: ReturnType<typeof checkLocal> = [],
+  local = false,
+) {
   const model = {
     board: { threads: [t, ...extra], checked: 0 },
     enabled,
     marks: true,
-    issues: [],
+    issues,
     error: "",
     setEnabled: vi.fn(),
     setMarks: vi.fn(),
@@ -74,27 +89,40 @@ function show(selection?: string, t = thread, extra: Review[] = [], enabled = tr
       onClose={vi.fn()}
       locate={vi.fn()}
       memory={memory}
+      reviewMemory={reviewMemory}
+      local={local}
     />,
   );
   return model;
 }
 it("matches sidebar and pending filter counts and keeps local checks separate", () => {
   const model = show(undefined, thread, [
-    { ...thread, id:"s", text:"需复核", status:"resolved", stale:true },
-    { ...thread, id:"a", text:"已采用", status:"accepted", stale:true },
+    { ...thread, id: "s", text: "需复核", status: "resolved", stale: true },
+    { ...thread, id: "a", text: "已采用", status: "accepted", stale: true },
   ]);
-  render(<ReviewCounts model={model} />);
-  expect(screen.getAllByText("待处理 2")).toHaveLength(2);
-  expect(screen.getAllByText("本地检查 0")).toHaveLength(2);
-  fireEvent.change(screen.getByLabelText("处理状态"), {target:{value:"pending"}});
+  const open = vi.fn();
+  const local = vi.fn();
+  render(<ReviewCounts model={model} onOpen={open} onLocal={local} />);
+  fireEvent.click(screen.getByRole("button", { name: "审阅中心 3" }));
+  expect(open).toHaveBeenCalledOnce();
+  expect(screen.getByRole("button", { name: "待处理 3" })).toBeTruthy();
+  expect(screen.getByText("待复核 2")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("处理状态"), { target: { value: "pending" } });
   expect(screen.getByText("需复核")).toBeTruthy();
-  expect(screen.queryByText("已采用")).toBeNull();
-  fireEvent.click(screen.getByRole("button", {name:"本地检查 0"}));
-  expect(screen.getByText("本地检查与显示")).toBeTruthy();
+  expect(screen.getByText("已采用")).toBeTruthy();
+  const buttons = screen.getAllByRole("button", { name: "本地检查 0" });
+  fireEvent.click(buttons[1]);
+  expect(local).toHaveBeenCalled();
+  fireEvent.click(buttons[0]);
+  expect(screen.getByText("暂无本地检查提示")).toBeTruthy();
+  expect(screen.queryByText("需复核")).toBeNull();
+  fireEvent.click(screen.getByText("批注与建议"));
+  fireEvent.click(screen.getByText("待复核 2"));
+  expect(document.querySelectorAll(".review-row")).toHaveLength(2);
 });
 it("distinguishes disabled checks from zero results", () => {
   show(undefined, thread, [], false);
-  fireEvent.click(screen.getByRole("button", {name:"本地检查已关闭"}));
+  fireEvent.click(screen.getByRole("button", { name: "本地检查已关闭" }));
   expect(screen.getByText("自动检查已关闭")).toBeTruthy();
 });
 it("creates an offline selection todo with a saved source version", async () => {
@@ -200,4 +228,50 @@ it("decorates a unique text range without changing serialized content", () => {
   expect(editor.view.dom.querySelector(".review-mark")?.textContent).toBe("读信");
   expect(editor.getJSON()).toEqual(before);
   editor.destroy();
+});
+
+it("counts and acknowledges approved, resolved and ignored stale reviews without undoing edits", async () => {
+  show(undefined, { ...thread, status: "accepted", applied: "看信", stale: true, sourceChanged: true }, [
+    { ...thread, id: "second", text: "新的线索", stale: true, status: "resolved" },
+    { ...thread, id: "third", text: "保持伏笔", stale: true, status: "ignored" },
+  ]);
+  expect(screen.getByText("待处理 3")).toBeTruthy();
+  expect(screen.getByText("待复核 3")).toBeTruthy();
+  for (const [index, id] of ["r", "second", "third"].entries()) {
+    fireEvent.click(document.querySelectorAll(".review-row")[index]);
+    fireEvent.click(screen.getByText("确认复核"));
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(index + 1));
+    expect(reviewApi.save).toHaveBeenLastCalledWith("p", {
+      type: "recheck",
+      reviewId: id,
+      expectedRevision: "r1",
+      reviewed: true,
+      documentRevision: "v1",
+      evidenceRevision: null,
+    });
+  }
+});
+it("opens the exact stale memory, distinguishes missing sources and filters local checks", () => {
+  const docs = [doc, { ...doc, kind: "flag" as const, id: "f" }];
+  const issues = checkLocal(docs, [
+    { id: "1", documentId: "a", status: "confirmed", sourceState: "stale", kind: "summary", text: "简介" },
+    { id: "2", documentId: "x", status: "confirmed", sourceState: "missing", kind: "question", text: "简介" },
+  ]);
+  show(undefined, thread, [], true, issues, true);
+  expect(screen.getByText("检查结果 · 3")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /记忆待复核/ }));
+  expect(screen.queryByText(/尚无/)).toBeNull();
+  expect(screen.getByText(/来源已删除/)).toBeTruthy();
+  fireEvent.click(screen.getAllByText("复核记忆")[1]);
+  expect(reviewMemory).toHaveBeenCalledWith("2");
+  expect(memory).not.toHaveBeenCalled();
+});
+it("lets a stale pending item be resolved in one step", async () => {
+  show(undefined, { ...thread, stale: true });
+  fireEvent.click(screen.getByText("标为已解决"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(reviewApi.save).toHaveBeenCalledWith(
+    "p",
+    expect.objectContaining({ type: "status", reviewed: true, status: "resolved", documentRevision: "v1" }),
+  );
 });

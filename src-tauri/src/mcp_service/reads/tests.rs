@@ -203,3 +203,68 @@ fn byte_budget_counts_escaped_json_and_resumes_without_losing_blocks() {
     assert_eq!(retry["items"][1]["id"], "b");
     assert!(retry.to_string().len() <= MAX_BYTES);
 }
+
+#[test]
+fn time_errors_stay_with_the_requested_document() {
+    let c = database();
+    for id in [
+        "first",
+        "past",
+        "bad_line",
+        "empty_range",
+        "profile",
+        "last",
+    ] {
+        insert(
+            &c,
+            id,
+            json!([{"type":"paragraph","content":[{"type":"text","text":"🐦归港"}]}]),
+        );
+    }
+    c.execute("UPDATE documents SET kind='setting' WHERE id='profile'", [])
+        .unwrap();
+    let response = batch(
+        &c,
+        &json!({"documents":[
+            {"documentId":"first","time":{"offset":1}},
+            {"documentId":"past","time":{"offset":4}},
+            {"documentId":"bad_line","time":{"timelineId":"missing"}},
+            {"documentId":"empty_range","time":{"offset":1,"endOffset":1}},
+            {"documentId":"profile","time":{}},
+            {"documentId":"missing"},
+            {"documentId":"last","time":{"offset":3}}
+        ]}),
+    )
+    .unwrap();
+    let rows = response["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[0]["blocks"][0], "🐦归港");
+    for (index, id) in ["past", "bad_line", "empty_range", "profile"]
+        .iter()
+        .enumerate()
+    {
+        let row = &rows[index + 1];
+        assert_eq!(row["id"], *id);
+        assert_eq!(row["error"], "INVALID_ARGUMENT");
+        assert!(row["message"].as_str().unwrap().contains("time"));
+        assert!(row.get("blocks").is_none());
+    }
+    assert_eq!(rows[5]["error"], "NOT_FOUND");
+    assert_eq!(rows[6]["time"]["segments"][0]["from"], json!([0, 3]));
+    assert!(response["nextIndex"].is_null());
+}
+
+#[test]
+fn time_is_body_only_even_for_setting_mode() {
+    let c = database();
+    insert(&c, "setting", json!([{"type":"paragraph"}]));
+    c.execute("UPDATE documents SET kind='setting' WHERE id='setting'", [])
+        .unwrap();
+    for mode in ["text", "semantic", "outline", "full", "setting"] {
+        let args = json!({"documentId":"setting","mode":mode,"time":{}});
+        assert!(single(&c, &args)
+            .unwrap_err()
+            .starts_with("INVALID_ARGUMENT: time"));
+    }
+    assert!(single(&c, &json!({"documentId":"setting","mode":"setting"})).is_ok());
+}

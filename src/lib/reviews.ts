@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke, type ProjectDocument } from "./project-api";
 import type { Memory } from "./memory";
-type StaleMemory = Pick<Memory, "documentId" | "sourceState" | "status" | "text">;
+type StaleMemory = Pick<Memory, "id" | "kind" | "documentId" | "sourceState" | "status" | "text">;
 
 export const states = {
   pending: "待处理",
@@ -25,14 +25,19 @@ export type Review = {
   replacement?: string;
   applied?: string;
   stale: boolean;
+  sourceChanged?: boolean;
+  evidenceChanged?: boolean;
   located: boolean;
-  replies: { text: string; at: number; author: string; from?: string; to?: string }[];
+  replies: { text: string; at: number; author: string; status?: string; from?: string; to?: string }[];
 };
 export type Board = { threads: Review[]; checked: number; selected?: string; document?: ProjectDocument };
 export function needsReview(t: Review) {
-  return t.status === "pending" || (t.stale && t.status !== "accepted");
+  return t.status === "pending" || t.stale;
 }
-export type Notice = { documentId: string | null; text: string; memory?: boolean };
+export type Notice = { documentId: string | null; text: string } & (
+  | { category: "reference" | "flag" }
+  | { category: "memory"; memoryId: string; kind: Memory["kind"]; missing: boolean }
+);
 export const reviewApi = {
   load: (projectId: string) => invoke<Board>("project_reviews", { projectId }),
   save: (projectId: string, action: Record<string, unknown>) =>
@@ -68,9 +73,15 @@ export function plainText(content: string) {
           (child, i) =>
             (i &&
             (n.type === "doc" ||
-              ["paragraph", "heading", "callout", "listItem", "blockquote", "bulletList", "orderedList"].includes(
-                child.type ?? "",
-              ))
+              [
+                "paragraph",
+                "heading",
+                "callout",
+                "listItem",
+                "blockquote",
+                "bulletList",
+                "orderedList",
+              ].includes(child.type ?? ""))
               ? "\n"
               : "") + render(child),
         )
@@ -157,21 +168,30 @@ export function checkLocal(
         phases.get(r.id)!.add(r.phase);
       }
     }
-    if (missing.size) issues.push({ documentId: d.id, text: "有 " + missing.size + " 个引用目标已失效" });
+    if (missing.size)
+      issues.push({
+        category: "reference",
+        documentId: d.id,
+        text: "有 " + missing.size + " 个引用目标已失效",
+      });
   }
   for (const d of docs.filter((d) => d.kind === "flag")) {
     const seen = phases.get(d.id);
     const absent = ["setup", "payoff"]
       .filter((key) => !seen?.has(key))
       .map((p) => (p === "setup" ? "铺垫" : "回收"));
-    if (absent.length) issues.push({ documentId: d.id, text: "Flag 尚无" + absent.join("、") + "标记" });
+    if (absent.length)
+      issues.push({ category: "flag", documentId: d.id, text: "Flag 尚无" + absent.join("、") + "标记" });
   }
   for (const m of memories)
     if (m.status === "confirmed" && ["missing", "stale"].includes(m.sourceState))
       issues.push({
         documentId: m.documentId,
-        memory: true,
-        text: (m.sourceState === "missing" ? "记忆来源已删除 · " : "记忆待复核 · ") + m.text.slice(0, 60),
+        category: "memory",
+        memoryId: m.id,
+        kind: m.kind,
+        missing: m.sourceState === "missing",
+        text: m.text,
       });
   return issues;
 }
@@ -251,7 +271,8 @@ export function useReviews(
         setError("");
         if (stale && !current.current.busy()) {
           const ids = new Set(changed);
-          const merged = changed && old ? [...old.stale.filter((m) => !ids.has(m.documentId!)), ...stale] : stale;
+          const merged =
+            changed && old ? [...old.stale.filter((m) => !ids.has(m.documentId!)), ...stale] : stale;
           lastCheck.current = { generation, versions, stale: merged };
           setIssues(checkLocal(current.current.docs, merged, cache.current));
         }

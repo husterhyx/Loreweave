@@ -1,5 +1,6 @@
 import { Check, ClockPlus, Pencil } from "lucide-react";
 import { modes, type Board, type Clock } from "../lib/timeline";
+import { typePalette } from "../lib/settings";
 import { choices } from "./EventEditor";
 
 const examples: Record<Clock["mode"], string> = {
@@ -35,8 +36,9 @@ export default function TimelineEditor({
 }: Props) {
   const current = board.clocks.find((c) => c.id === value.id);
   const duplicate = board.clocks.some((c) => c.id !== value.id && c.name === value.name.trim());
-  const outdated = original && (current?.name !== original.name || current.mode !== original.mode);
-  const unchanged = current && current.name === value.name.trim() && current.mode === value.mode;
+  const outdated = original && JSON.stringify(current) !== JSON.stringify(original);
+  const unchanged =
+    current && JSON.stringify(current) === JSON.stringify({ ...value, name: value.name.trim() });
   const disabled = busy || !value.name.trim() || duplicate || outdated || unchanged;
   return (
     <form
@@ -79,6 +81,25 @@ export default function TimelineEditor({
           </select>
         </label>
         <small>{examples[value.mode]}</small>
+        <label>
+          时间节点颜色
+          <select
+            data-type-color={value.color ?? "violet"}
+            style={{ color: "var(--type-ink)" }}
+            value={value.color ?? "violet"}
+            onChange={(e) => change({ ...value, color: e.target.value })}
+          >
+            {choices(typePalette)}
+          </select>
+        </label>
+        <label>
+          自定义时段（从早到晚）
+          <input
+            placeholder="如 清晨、午后、打烊后"
+            value={value.periods?.join("、") ?? ""}
+            onChange={(e) => change({ ...value, periods: e.target.value.split(/[、,，]/) })}
+          />
+        </label>
         {outdated ? (
           <small className="tl-alert" role="alert">
             原时间线已更改或删除，请取消后重新打开。

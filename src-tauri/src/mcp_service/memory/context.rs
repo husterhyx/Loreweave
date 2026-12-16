@@ -222,6 +222,14 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     let limit = args["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let mut out = json!({"projectType":lib.profile.project_type, "omitted":0,"stale":stale,
         "conflictCount":conflicts.len(),"estimatedTokens":9999,"digest":"0".repeat(64)});
+    if let Some(a) = args.get("time") {
+        let id = super::super::string(a, "documentId")?;
+        let d = super::super::reads::lookup(c, id)?.ok_or("NOT_FOUND: document")?;
+        out["time"] = super::super::events::time::query(c, id, &doc::parse(&d.content), a)?;
+        if !fits(&out, limit.saturating_sub(40)) {
+            return Err("INVALID_ARGUMENT: narrow time selection or increase maxTokens".into());
+        }
+    }
     if !lib.profile.custom_name.is_empty() {
         out["customName"] = json!(lib.profile.custom_name)
     }

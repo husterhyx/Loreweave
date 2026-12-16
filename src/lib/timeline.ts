@@ -18,7 +18,13 @@ export const links = {
   parallel: "跨线对应",
   causes: "导致此事发生",
 };
-export type Clock = { id: string; name: string; mode: keyof typeof modes };
+export type Clock = {
+  color?: string;
+  periods?: string[];
+  id: string;
+  name: string;
+  mode: keyof typeof modes;
+};
 export type Anchor = {
   documentId: string;
   sourceRevision: string;
@@ -70,6 +76,20 @@ export type Board = {
   clocks: Clock[];
   events: StoryEvent[];
   direct: boolean;
+  directAnchors?: boolean;
+  anchorProposals?: {
+    id: string;
+    documentId: string;
+    expectedRevision: string;
+    items: {
+      blockIndex: number;
+      offset: number;
+      endBlockIndex?: number;
+      endOffset?: number;
+      stamp: import("./storyTime").Stamp;
+      excerpt: string;
+    }[];
+  }[];
   pending: { id: string; base: string; event: StoryEvent }[];
   views: { id: string; name: string; filters: Filters }[];
 };
@@ -189,6 +209,7 @@ export function timelineRows(
   layout: string,
   docs: ProjectDocument[],
   collapsed: Set<string>,
+  timeLinks?: ReadonlyMap<string, readonly { docId: string }[]>,
 ): Occurrence[] {
   const byId = new Map(docs.map((d) => [d.id, d]));
   const doc = byId.get(f.documentId);
@@ -216,6 +237,7 @@ export function timelineRows(
           }),
         ].some((v) => v.toLowerCase().includes(q))) &&
       (!f.documentId ||
+        timeLinks?.get(e.id)?.some((p) => p.docId === f.documentId) ||
         e.sources.some((a) => a.documentId === f.documentId) ||
         e.documentIds.includes(f.documentId) ||
         e.participantIds?.includes(f.documentId) ||

@@ -277,6 +277,38 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
         b["events"]
     );
     assert!(execute("list_events", &json!({"projectId":copy.id})).is_err());
+
+    // Rechecking a linked memory must preserve the ID used by the timeline.
+    let c = store::open_database(&copy.id).unwrap();
+    c.execute("UPDATE documents SET title='离开之后' WHERE id=?1", [&a.id])
+        .unwrap();
+    let stale = memory::stale_memories(copy.id.clone(), Some(vec![a.id.clone()])).unwrap();
+    assert!(stale
+        .iter()
+        .any(|x| x["id"] == m["id"] && x["kind"] == "event"));
+    let lib = memory::project_library(copy.id.clone()).unwrap();
+    let confirm = |rev: &str| {
+        memory::save_library(
+            copy.id.clone(),
+            string(&lib, "revision").unwrap().into(),
+            json!({"type":"confirmSource","id":m["id"],"sourceRevision":rev}),
+        )
+    };
+    assert!(confirm("old").is_err());
+    let checked = confirm(&Source::load(&c, &a.id).unwrap().unwrap().revision).unwrap();
+    let row = checked["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == m["id"])
+        .unwrap();
+    assert_eq!(row["sourceState"], "current");
+    assert_eq!(row["event"]["eventId"], b["selected"]);
+    assert_eq!(row["text"], m["text"]);
+    assert!(!memory::stale_memories(copy.id.clone(), None)
+        .unwrap()
+        .iter()
+        .any(|x| x["id"] == m["id"]));
 }
 
 pub(crate) fn benchmark(id: &str, count: usize) {
@@ -614,4 +646,418 @@ fn timeline_ids_are_checked_against_the_project_before_status_and_paging() {
                 .contains("eventId")
         );
     }
+}
+
+#[test]
+fn time_switches_are_per_clock_and_cross_only_continuous_chapters() {
+    let c = fixture();
+    let mut board = Board {
+        direct_anchors: true,
+        ..Default::default()
+    };
+    apply(&c,&mut board,&json!({"type":"clock","id":"main","name":"旅店","mode":"day","periods":["清晨","午后"],"color":"green"})).unwrap();
+    let line = apply(
+        &c,
+        &mut board,
+        &json!({"type":"clock","name":"故乡","mode":"day"}),
+    )
+    .unwrap();
+    board.save(&c).unwrap();
+    let doc = |mode: &str| json!({"type":"doc","attrs":{"timeMode":mode},"content":[{"type":"paragraph","content":[{"type":"text","marks":[{"type":"bold"}],"text":"🐦故事发生在这里"}]}]});
+    c.execute("DELETE FROM documents", []).unwrap();
+    for (i, (id, mode)) in [
+        ("3", "continuous"),
+        ("side", "independent"),
+        ("4", "continuous"),
+        ("5", "continuous"),
+        ("6", "reset"),
+        ("7", "continuous"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        c.execute(
+            "INSERT INTO documents(id,kind,title,content,sort_order) VALUES(?1,'body',?1,?2,?3)",
+            rusqlite::params![id, doc(mode).to_string(), i as i64],
+        )
+        .unwrap();
+    }
+    let request = |id: &str, items: Value| json!({"documentId":id,"expectedRevision":Source::load(&c,id).unwrap().unwrap().revision,"items":items});
+    let submit = |id: &str, items: Value| time::propose(&c, &request(id, items), true);
+    let result=submit("3",json!([{"timelineId":"main","value":"60","offset":0},{"timelineId":line,"value":"1","offset":0},{"timelineId":"main","value":"5","offset":1,"detail":"清晨"}])).unwrap();
+    let start = &result["anchorIds"][2];
+    submit("side", json!([{"timelineId":"main","value":"99"}])).unwrap();
+    submit("4",json!([{"timelineId":line,"value":"2","offset":2},{"timelineId":"main","endOf":start,"offset":4}])).unwrap();
+    let query = |id: &str, a: Value| time::query(&c, id, &doc("continuous"), &a).unwrap();
+    let result = query("4", json!({"endOffset":6}));
+    let rows = result["segments"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let label = |r: &Value, id: &str| {
+        r["times"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["timelineId"] == id)
+            .unwrap()["label"]
+            .clone()
+    };
+    assert_eq!(label(&rows[0], "main"), "第 5 天 · 清晨");
+    assert_eq!(label(&rows[0], &line), "第 1 天");
+    assert_eq!(label(&rows[1], &line), "第 2 天");
+    assert_eq!(label(&rows[2], "main"), "第 60 天");
+    assert_eq!(label(&rows[2], &line), "第 2 天");
+    assert_eq!(
+        rows[2]["times"],
+        query("5", json!({}))["segments"][0]["times"]
+    );
+    assert_eq!(query("7", json!({}))["segments"][0]["times"], json!([]));
+    assert_eq!(
+        query("4", json!({"timelineId":line,"endOffset":6}))["segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(submit("4", json!([{"timelineId":"main","value":"8","offset":1}])).is_err());
+    assert!(submit("4", json!([{"timelineId":line,"endOf":start,"offset":6}])).is_err());
+    assert!(submit(
+        "5",
+        json!([{"timelineId":"main","value":"4","detail":"24:61"}])
+    )
+    .is_err());
+    assert!(submit(
+        "5",
+        json!([{"timelineId":"main","value":"4","detail":"凌晨"}])
+    )
+    .is_err());
+    assert!(submit("5", json!([{"timelineId":"main","value":"4","offset":77}])).is_err());
+    for id in ["4", "5", "6", "7", "side"] {
+        reviews::submit(&c,&json!({"items":[{"documentId":id,"sourceRevision":Source::load(&c,id).unwrap().unwrap().revision,"completed":true}]})).unwrap();
+    }
+    let state = |id: &str| {
+        reviews::read(&c, &json!({"documentId":id}), "get_review_context").unwrap()["documents"][0]
+            ["state"]
+            .clone()
+    };
+    assert_eq!(state("4"), "current");
+    for excerpt in ["故事", "这里"] {
+        reviews::submit(&c,&json!({"items":[{"documentId":"4","sourceRevision":Source::load(&c,"4").unwrap().unwrap().revision,"completed":true,"excerpt":excerpt}]})).unwrap();
+    }
+    let selection = |q: &str| {
+        reviews::read(
+            &c,
+            &json!({"documentId":"4","excerpt":q}),
+            "get_review_context",
+        )
+        .unwrap()["documents"][0]["state"]
+            .clone()
+    };
+    // Editing the source of the flashback changes chapter 4 but not chapter 5 after restoration.
+    let d = super::super::reads::lookup(&c, "3").unwrap().unwrap();
+    let mut content = doc::parse(&d.content);
+    let nodes = content["content"][0]["content"].as_array_mut().unwrap();
+    nodes
+        .iter_mut()
+        .find(|n| n["attrs"]["stamp"]["id"] == *start)
+        .unwrap()["attrs"]["stamp"]["value"] = json!("6");
+    c.execute(
+        "UPDATE documents SET content=?1 WHERE id='3'",
+        [content.to_string()],
+    )
+    .unwrap();
+    assert_eq!(state("4"), "recheck");
+    assert_eq!(selection("故事"), "recheck");
+    assert_eq!(selection("这里"), "current");
+    for id in ["5", "6", "7", "side"] {
+        assert_eq!(state(id), "current")
+    }
+}
+
+pub(crate) fn exercise_time(id: &str) {
+    let set = |p: &str| {
+        crate::mcp::runtime()
+            .lock()
+            .settings
+            .projects
+            .insert(id.into(), p.into());
+    };
+    let mut d = store::create_document(id.into(), "时间节点".into(), "body".into(), None).unwrap();
+    d.content=json!({"type":"doc","attrs":{"timeMode":"reset"},"content":[{"type":"paragraph","content":[{"type":"text","marks":[{"type":"bold"}],"text":"🐦他们再次见面。"}]}]}).to_string();
+    store::save_document(id.into(), d.clone()).unwrap();
+    let saved = || {
+        super::super::reads::lookup(&store::open_database(id).unwrap(), &d.id)
+            .unwrap()
+            .unwrap()
+    };
+    let save = |action: Value| {
+        let board = project_timeline(id.into()).unwrap();
+        save_timeline(
+            id.into(),
+            string(&board, "revision").unwrap().into(),
+            action,
+        )
+    };
+    let event = save(json!({"type":"save","event":{"title":"初见","start":"清晨"}})).unwrap()
+        ["selected"]
+        .clone();
+    let req = || json!({"projectId":id,"documentId":d.id,"operationId":uuid(),"expectedRevision":saved().revision,"items":[{"timelineId":"main","eventId":event,"blockIndex":0,"offset":1,"endOffset":5,"phase":"after","detail":"08:30"}]});
+    let tool = "propose_time_anchors";
+    set("read");
+    assert!(execute(tool, &req())
+        .unwrap_err()
+        .starts_with("PERMISSION_DENIED"));
+    set("write");
+    let rejected = execute(tool, &req()).unwrap();
+    assert_eq!(rejected["time"]["status"], "candidate");
+    save(json!({"type":"rejectAnchors","id":rejected["time"]["proposalId"]})).unwrap();
+    save(json!({"type":"directAnchors","enabled":true})).unwrap();
+    set("suggest");
+    let a = req();
+    let sent = execute(tool, &a).unwrap();
+    assert_eq!(sent["time"]["status"], "candidate");
+    assert_eq!(execute(tool, &a).unwrap(), sent);
+    assert!(!saved().content.contains("timeAnchor"));
+    let pending = execute(tool, &req()).unwrap();
+    save(json!({"type":"acceptAnchors","id":sent["time"]["proposalId"]})).unwrap();
+    assert!(
+        save(json!({"type":"acceptAnchors","id":pending["time"]["proposalId"]}))
+            .unwrap_err()
+            .contains("VERSION_CONFLICT")
+    );
+    save(json!({"type":"rejectAnchors","id":pending["time"]["proposalId"]})).unwrap();
+    set("write");
+    let body = execute(
+        "read_document",
+        &json!({"projectId":id,"documentId":d.id,"mode":"semantic","time":{"endOffset":8}}),
+    )
+    .unwrap();
+    assert_eq!(body["blocks"][0], "🐦他们再次见面。");
+    assert_eq!(body["timeMode"], "reset");
+    assert_eq!(body["refs"][0]["offset"], 1);
+    assert_eq!(body["refs"][1]["endOf"], body["refs"][0]["anchorId"]);
+    assert_eq!(
+        body["time"]["segments"][1]["times"][0]["label"],
+        "清晨 · 初见 · 发生后 · 08:30"
+    );
+    assert_eq!(body["time"]["segments"][2]["times"], json!([]));
+    let ctx = execute(
+        "get_context",
+        &json!({"projectId":id,"time":{"documentId":d.id,"endOffset":8}}),
+    )
+    .unwrap();
+    assert_eq!(ctx["time"], body["time"]);
+    let batch = execute(
+        "read_documents",
+        &json!({"projectId":id,"documents":[{"documentId":d.id,"time":{"endOffset":8}}]}),
+    )
+    .unwrap();
+    assert_eq!(batch["items"][0]["refs"], body["refs"]);
+    assert_eq!(batch["items"][0]["time"], body["time"]);
+    let reversed = execute("get_timeline", &json!({"projectId":id,"eventId":event})).unwrap();
+    assert_eq!(reversed["items"][0]["timeAnchors"][0]["documentId"], d.id);
+    for tool in ["get_timeline", "list_events"] {
+        let by_doc = execute(tool, &json!({"projectId":id,"documentId":d.id})).unwrap();
+        assert_eq!(by_doc["total"], 1);
+        assert_eq!(by_doc["items"][0]["eventId"], event);
+        assert_eq!(by_doc["items"][0]["timeAnchorsCount"], 1);
+        assert!(by_doc["items"][0].get("sourcesCount").is_none());
+    }
+    let before = saved();
+    let attempt = json!({"projectId":id,"documentId":d.id,"operationId":uuid(),"expectedRevision":before.revision,"edits":[{"index":0,"deleteCount":1,"blocks":[{"type":"paragraph"}]}]});
+    assert!(execute("edit_document", &attempt)
+        .unwrap_err()
+        .contains("protected time anchor"));
+    let mut direct = req();
+    direct["items"] = json!([{"timelineId":"main","value":"傍晚","blockIndex":0,"offset":6}]);
+    assert_eq!(
+        execute(tool, &direct).unwrap()["time"]["status"],
+        "confirmed"
+    );
+    assert_ne!(before.revision, saved().revision);
+    execute(
+        "restore_operation",
+        &json!({"projectId":id,"operationId":uuid(),"restoreId":direct["operationId"]}),
+    )
+    .unwrap();
+    assert_eq!(before.content, saved().content);
+    let copy = store::import_project(store::create_auto_backup(id.into(), 3).unwrap()).unwrap();
+    let restored = store::list_documents(copy.id)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == d.id)
+        .unwrap();
+    assert_eq!(restored.content, before.content);
+    let cursor = execute("get_changes", &json!({"projectId":id})).unwrap()["cursor"].clone();
+    save(json!({"type":"delete","id":event})).unwrap();
+    let delta = execute("get_changes", &json!({"projectId":id,"cursor":cursor})).unwrap();
+    let changed = delta["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == d.id)
+        .unwrap();
+    assert_eq!(changed["changes"], json!(["timeContextChanged"]));
+    assert_eq!(changed["timeContextChanged"], true);
+    let stale = execute(
+        "get_context",
+        &json!({"projectId":id,"time":{"documentId":d.id,"offset":3}}),
+    )
+    .unwrap();
+    assert_eq!(stale["time"]["segments"][0]["times"][0]["uncertain"], true);
+    save(json!({"type":"directAnchors","enabled":false})).unwrap();
+
+    let next = store::create_document(id.into(), "后文".into(), "body".into(), None).unwrap();
+    for bad in [
+        json!({"offset":-1}),
+        json!({"offset":100}),
+        json!({"unknown":1}),
+        json!(null),
+    ] {
+        let request = json!({"projectId":id,"documents":[{"documentId":d.id,"time":bad},{"documentId":next.id}]});
+        let result = execute("read_documents", &request).unwrap();
+        assert_eq!(result["items"][0]["error"], "INVALID_ARGUMENT");
+        assert_eq!(result["items"][1]["id"], next.id);
+        assert!(result["items"][1].get("error").is_none());
+        assert!(execute(
+            "read_document",
+            &json!({"projectId":id,"documentId":d.id,"time":bad})
+        )
+        .unwrap_err()
+        .starts_with("INVALID_ARGUMENT"));
+    }
+    for bad_request in [
+        json!({"documentId":d.id,"time":{},"offset":-1}),
+        json!({"documentId":d.id,"time":{},"unexpected":true}),
+    ] {
+        assert!(execute(
+            "read_documents",
+            &json!({"projectId":id,"documents":[bad_request]})
+        )
+        .unwrap_err()
+        .starts_with("INVALID_ARGUMENT"));
+    }
+}
+
+#[test]
+fn document_filter_includes_only_explicit_time_references_and_keeps_sources_distinct() {
+    let c = fixture();
+    let mut b = Board {
+        direct_anchors: true,
+        ..Board::default()
+    };
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"第三声钟响，渔船归港","sources":[source(&c)]}),
+    );
+    b.save(&c).unwrap();
+    for id in ["a", "b"] {
+        let revision = Source::load(&c, id).unwrap().unwrap().revision;
+        time::propose(
+            &c,
+            &json!({"documentId":id,"expectedRevision":revision,"items":[
+                {"timelineId":"main","blockIndex":0,"offset":0,"eventId":event},
+                {"timelineId":"main","blockIndex":0,"offset":2,"eventId":event,"phase":"after"}
+            ]}),
+            true,
+        )
+        .unwrap();
+    }
+    c.execute("INSERT INTO documents(id,kind,title,content,sort_order) VALUES('c','body','后文','此处只有继承时间',3)",[]).unwrap();
+    for name in ["get_timeline", "list_events"] {
+        for arg in [
+            json!({"documentId":"b"}),
+            json!({"documentId":"b","eventId":event}),
+            json!({"documentId":"a"}),
+        ] {
+            let reply = read(&c, &arg, name).unwrap();
+            assert_eq!(reply["total"], 1);
+            let item = &reply["items"][0];
+            assert_eq!(item["eventId"], event);
+            assert_eq!(item["timeAnchorsCount"], 2);
+            assert_eq!(item["sourcesCount"], 1);
+            if name == "get_timeline" {
+                let anchors = item["timeAnchors"].as_array().unwrap();
+                assert_eq!(anchors.len(), 2);
+                assert!(anchors.iter().all(|a| a["documentId"] == arg["documentId"]));
+            }
+        }
+        assert_eq!(
+            read(&c, &json!({"documentId":"c"}), name).unwrap()["total"],
+            0
+        );
+        assert_eq!(
+            read(&c, &json!({"documentId":"b","person":"其他人"}), name).unwrap()["total"],
+            0
+        );
+    }
+    assert_eq!(
+        read(&c, &json!({"eventId":event}), "get_timeline").unwrap()["items"][0]["timeAnchors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn restored_clock_can_end_in_the_next_chapter_without_affecting_another_clock() {
+    let c = fixture();
+    let mut board = Board {
+        direct_anchors: true,
+        ..Default::default()
+    };
+    let home = apply(
+        &c,
+        &mut board,
+        &json!({"type":"clock","name":"测试","mode":"free"}),
+    )
+    .unwrap();
+    board.save(&c).unwrap();
+    c.execute("UPDATE documents SET sort_order=2 WHERE id='b'", [])
+        .unwrap();
+    let submit = |id: &str, items: Value| {
+        time::propose(
+            &c,
+            &json!({
+                "documentId":id,"expectedRevision":Source::load(&c,id).unwrap().unwrap().revision,"items":items
+            }),
+            true,
+        )
+    };
+    let result = submit(
+        "a",
+        json!([
+            {"timelineId":"main","value":"旅店第60天","detail":"21:30"},
+            {"timelineId":home,"value":"故乡第1天","detail":"06:00"},
+            {"timelineId":home,"value":"回忆","offset":1,"endOffset":4}
+        ]),
+    )
+    .unwrap();
+    assert!(submit(
+        "a",
+        json!([{"timelineId":home,"value":"嵌套","offset":2,"endOffset":3}])
+    )
+    .is_err());
+    let origin = &result["anchorIds"][1];
+    let at = |offset: usize| {
+        let d = super::super::reads::lookup(&c, "b").unwrap().unwrap();
+        time::query(&c, "b", &doc::parse(&d.content), &json!({"offset":offset})).unwrap()
+            ["segments"][0]["times"]
+            .clone()
+    };
+    let before = at(0);
+    assert_eq!(before.as_array().unwrap().len(), 2);
+    assert!(before
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["anchorId"] == *origin && t["sourceDocumentId"] == "a"));
+    submit("b", json!([{"timelineId":home,"endOf":origin,"offset":1}])).unwrap();
+    assert_eq!(at(0), before);
+    let after = at(1);
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["label"], "旅店第60天 · 21:30");
+    assert!(submit("b", json!([{"timelineId":home,"endOf":origin,"offset":2}])).is_err());
+    assert_eq!(at(2), after);
 }

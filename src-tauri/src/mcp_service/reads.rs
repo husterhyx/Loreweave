@@ -233,6 +233,20 @@ fn blocks(v: &Value) -> &[Value] {
 }
 
 // Separate metadata from user-authored text. Never copy links' URLs or image src.
+pub(super) fn separated(child: &Value) -> bool {
+    matches!(
+        child["type"].as_str(),
+        Some(
+            "paragraph"
+                | "heading"
+                | "callout"
+                | "listItem"
+                | "blockquote"
+                | "bulletList"
+                | "orderedList"
+        )
+    )
+}
 pub(super) fn render(
     v: &Value,
     index: usize,
@@ -241,6 +255,19 @@ pub(super) fn render(
     semantic: bool,
 ) {
     if semantic {
+        if v["type"] == "timeAnchor" {
+            let s = &v["attrs"]["stamp"];
+            let mut marker = json!({"block":index,"offset":text.chars().count(),"anchorId":s["id"],"timelineId":s["timelineId"]});
+            for k in ["eventId", "phase", "endOf", "detail"] {
+                if let Some(val) = s.get(k) {
+                    marker[k] = val.clone()
+                }
+            }
+            if s.get("eventId").is_none() && s.get("endOf").is_none() {
+                marker["value"] = s["value"].clone()
+            }
+            refs.push(marker);
+        }
         for mark in v["marks"]
             .as_array()
             .into_iter()
@@ -284,20 +311,7 @@ pub(super) fn render(
         _ => text.push_str(v["text"].as_str().unwrap_or_default()),
     }
     for (i, child) in blocks(v).iter().enumerate() {
-        if i > 0
-            && matches!(
-                child["type"].as_str(),
-                Some(
-                    "paragraph"
-                        | "heading"
-                        | "callout"
-                        | "listItem"
-                        | "blockquote"
-                        | "bulletList"
-                        | "orderedList"
-                )
-            )
-        {
+        if i > 0 && separated(child) {
             text.push('\n');
         }
         render(child, index, text, refs, semantic);
@@ -333,6 +347,11 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
             lines.push(Value::String(text));
         }
     }
+    if mode == "semantic" {
+        if let Some(m) = content["attrs"]["timeMode"].as_str() {
+            out["timeMode"] = json!(m)
+        }
+    }
     if !refs.is_empty() {
         out["refs"] = Value::Array(refs);
     }
@@ -347,6 +366,9 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
 fn single(c: &Connection, args: &Value) -> Result<Value> {
     let d = lookup(c, string(args, "documentId")?)?.ok_or("NOT_FOUND: document")?;
     check_revision(&d, args)?;
+    if d.kind != "body" && args.get("time").is_some() {
+        return Err("INVALID_ARGUMENT: time requires a body document".into());
+    }
     if args["mode"] == "setting" {
         if d.kind != "setting" {
             return Err("INVALID_ARGUMENT: expected a setting".into());
@@ -356,6 +378,10 @@ fn single(c: &Connection, args: &Value) -> Result<Value> {
             "hasCover":d.setting.as_ref().is_some_and(|p|p.cover_asset_id.is_some())}));
     }
     let content = doc::parse(&d.content);
+    let time = args
+        .get("time")
+        .map(|a| super::events::time::query(c, &d.id, &content, a))
+        .transpose()?;
     let mode = args["mode"].as_str().unwrap_or("full");
     if mode == "full" {
         let mut content = content;
@@ -365,13 +391,84 @@ fn single(c: &Connection, args: &Value) -> Result<Value> {
             .map(std::mem::take)
             .unwrap_or_default();
         let mut result = page(raw, args);
+        if let Some(t) = time {
+            result["time"] = t
+        }
+        if let Some(m) = content["attrs"]["timeMode"].as_str() {
+            result["timeMode"] = json!(m)
+        }
         result["document"] = metadata(&d);
         result["revision"] = json!(d.revision);
         result["text"] = json!(doc::text(&json!({"content":result["items"]})));
         return Ok(result);
     }
     let (offset, limit) = bounds(args);
-    Ok(project(&d, &content, mode, offset, limit))
+    let mut result = project(&d, &content, mode, offset, limit);
+    if let Some(t) = time {
+        result["time"] = t
+    }
+    Ok(result)
+}
+
+fn batch_item(
+    c: &Connection,
+    request: &Value,
+    mode: &str,
+    time: Option<&(super::events::time::Index, Value)>,
+    remaining: usize,
+    first: bool,
+) -> Result<Value> {
+    let id = string(request, "documentId")?;
+    let Some(d) = lookup(c, id)? else {
+        return Ok(json!({"id":id,"error":"NOT_FOUND"}));
+    };
+    if check_revision(&d, request).is_err() {
+        return Ok(json!({"id":id,"error":"VERSION_CONFLICT"}));
+    }
+    let (start, limit) = bounds(request);
+    let content = doc::parse(&d.content);
+    let total = blocks(&content).len();
+    if start > total {
+        return Ok(json!({"id":id,"error":"INVALID_OFFSET"}));
+    }
+    let scope = match request.get("time").zip(time) {
+        Some((a, (idx, schema))) => {
+            match super::validate_arguments(schema, a).and_then(|_| idx.query(id, &content, a)) {
+                Ok(value) => Some(value),
+                Err(e) => {
+                    let Some(message) = e.strip_prefix("INVALID_ARGUMENT: ") else {
+                        return Err(e);
+                    };
+                    // An unrecognized parameter name can itself exceed the page budget.
+                    let detail: String = message.chars().take(160).collect();
+                    return Ok(
+                        json!({"id":id,"error":"INVALID_ARGUMENT","message":format!("time: {detail}")}),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    // Only retry shorter prefixes when the requested page exceeds the budget.
+    let mut n = limit.min(total - start);
+    let chunk = |n| {
+        let mut slice = project(&d, &content, mode, start, n);
+        if let Some(value) = &scope {
+            slice["time"] = value.clone()
+        }
+        slice
+    };
+    let mut slice = chunk(n);
+    while n > 1 && slice.to_string().len() > remaining {
+        n /= 2;
+        slice = chunk(n);
+    }
+    if first && slice.to_string().len() > remaining {
+        return Ok(
+            json!({"id":id,"error":"BLOCK_TOO_LARGE","offset":start,"revision":d.revision,"retry":"read_document"}),
+        );
+    }
+    Ok(slice)
 }
 
 fn batch(c: &Connection, args: &Value) -> Result<Value> {
@@ -386,38 +483,20 @@ fn batch(c: &Connection, args: &Value) -> Result<Value> {
             return Err("INVALID_ARGUMENT: duplicate or oversized documentId".into());
         }
     }
+    let time = if requests.iter().any(|r| r.get("time").is_some()) {
+        let b = super::events::Board::load(c)?;
+        Some((
+            super::events::time::Index::load(c, &b)?,
+            super::time_query_schema(),
+        ))
+    } else {
+        None
+    };
     // null is larger than every possible nextIndex (0..9).
     let mut remaining = MAX_BYTES - json!({"items":[],"nextIndex":null}).to_string().len();
     let mut items = vec![];
     for request in requests {
-        let id = string(request, "documentId")?;
-        let item = match lookup(c, id)? {
-            None => json!({"id":id,"error":"NOT_FOUND"}),
-            Some(d) if check_revision(&d, request).is_err() => {
-                json!({"id":id,"error":"VERSION_CONFLICT"})
-            }
-            Some(d) => {
-                let (start, limit) = bounds(request);
-                let content = doc::parse(&d.content);
-                let total = blocks(&content).len();
-                if start > total {
-                    json!({"id":id,"error":"INVALID_OFFSET"})
-                } else {
-                    // Only retry shorter prefixes when the requested page exceeds the budget.
-                    let mut n = limit.min(total - start);
-                    let mut slice = project(&d, &content, mode, start, n);
-                    while n > 1 && slice.to_string().len() > remaining {
-                        n /= 2;
-                        slice = project(&d, &content, mode, start, n);
-                    }
-                    if items.is_empty() && slice.to_string().len() > remaining {
-                        json!({"id":id,"error":"BLOCK_TOO_LARGE","offset":start,"revision":d.revision,"retry":"read_document"})
-                    } else {
-                        slice
-                    }
-                }
-            }
-        };
+        let item = batch_item(c, request, mode, time.as_ref(), remaining, items.is_empty())?;
         let size = item.to_string().len();
         if size > remaining {
             break;

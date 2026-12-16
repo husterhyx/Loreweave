@@ -33,6 +33,9 @@ fn kind(v: &Value) -> Result<&str> {
     Ok(k)
 }
 fn validate_arguments(schema: &Value, value: &Value) -> Result<()> {
+    if schema == true {
+        return Ok(());
+    }
     let matches = |t: &str| match t {
         "string" => value.is_string(),
         "integer" => value.as_u64().is_some(),
@@ -118,6 +121,14 @@ pub fn is_write(name: &str) -> bool {
             | "list_recovery"
     )
 }
+fn time_query_schema() -> Value {
+    let position = json!({"type":"integer","minimum":0});
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "timelineId":{"type":"string"},"blockIndex":position,"offset":position,
+        "endBlockIndex":position,"endOffset":position
+    }})
+}
+
 pub fn tools() -> &'static [rmcp::model::Tool] {
     static TOOLS: std::sync::OnceLock<Vec<rmcp::model::Tool>> = std::sync::OnceLock::new();
     TOOLS.get_or_init(build_tools)
@@ -127,8 +138,9 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
         ("get_review_context","Review queue by check (default consistency). Optional documentId/excerpt or changedOnly. Read omitted evidence on demand. Never marks complete.",vec!["projectId"]),
-        ("list_events","Filter story events, or fetch one eventId with sources. Defaults to confirmed non-discarded events.",vec!["projectId"]),
-        ("get_timeline","Ordered events by clock and person. changesOnly + knownDigest may return changed rows to replace by eventId.",vec!["projectId"]),
+        ("list_events","Filter confirmed active events. documentId includes sources and time anchors. eventId adds detail.",vec!["projectId"]),
+        ("get_timeline","Ordered events. documentId includes sources and time anchors. changesOnly + knownDigest may return rows to replace by eventId.",vec!["projectId"]),
+        ("propose_time_anchors","Insert body time changes. Unicode offsets within semantic block. Use value, confirmed eventId, or endOf anchor ID. Optional exclusive end makes a range. Reviewed by default.",vec!["projectId","operationId","documentId","expectedRevision","items"]),
         ("propose_events","Up to 10 new events (title) or patches (eventId,expectedRevision). Sources need documentId and sourceRevision. Pending unless direct writes enabled.",vec!["projectId","operationId","items"]),
         ("list_reviews","Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
         ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
@@ -139,8 +151,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
         ("read_document","setting for profile only, text to read, semantic for refs, outline for headings. Default full TipTap. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
-        ("read_documents","Read 1-10 docs in order; default semantic. Follow each nextOffset with revision and resume unread requests at nextIndex. 64 KiB.",vec!["projectId","documents"]),
-        ("get_changes","No cursor: baseline. Pass cursor for net changes; pageToken instead to continue. Save final cursor after success. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
+        ("read_documents","1-10 docs, semantic by default. Per-item time errors. Resume nextOffset with revision, unread docs at nextIndex. 64 KiB.",vec!["projectId","documents"]),
+        ("get_changes","No cursor: baseline. Pass cursor for net changes incl. timeContextChanged; pageToken alone to continue. Save final cursor. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
         ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
         ("get_references","Get outgoing links, backlinks and Flag occurrences.",vec!["projectId","documentId"]),
         ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
@@ -197,17 +209,31 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         memory::schema(name,&mut properties);
         reviews::schema(name,&mut properties);
         events::schema(name,&mut properties);
+        let mut time=time_query_schema();
+        if name=="propose_time_anchors"{
+            time["required"]=json!(["timelineId","blockIndex"]);
+            time["properties"].as_object_mut().unwrap().extend(json!({"value":{"type":"string"},"eventId":{"type":"string"},"phase":{"enum":["before","during","after"],"type":"string"},"detail":{"type":"string"},"endOf":{"type":"string"},"inline":{"type":"boolean"}}).as_object().unwrap().clone());
+            properties.insert("items".into(),json!({"type":"array","minItems":1,"maxItems":10,"items":time}));
+        }else{
+            if name=="get_context"{
+                time["properties"]["documentId"]=json!({"type":"string"});
+                time["required"]=json!(["documentId"]);
+            }
+            time["description"]=json!("Body only. Semantic block and Unicode offset (default 0), end exclusive.");
+            if name=="read_documents"{properties.get_mut("documents").unwrap()["items"]["properties"]["time"]=time;}
+            else {properties.insert("time".into(),time);}
+        }
         let optional:&[&str]=match name {
             "list_events"|"get_timeline"=> &["eventId","timelineId","person","participantId","placeId","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
             "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
             "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
-            "get_context"=> &["eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
+            "get_context"=> &["time","eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
             "get_project" => &["includeSettingTypes"],
             "list_directories" => &["offset","limit"],
             "list_documents"|"search_documents"=> &["offset","limit","kind","view","settingType","includeSummary"],
-            "read_document"=> &["offset","limit","expectedRevision","mode"],
+            "read_document"=> &["time","offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode"],
             "get_changes"=> &["cursor","pageToken","limit"],
             "create_document"=> &["directoryId","content","setting"],
@@ -226,7 +252,7 @@ fn permission(id: &str, name: &str) -> Result<()> {
     }
     match r.settings.projects.get(id).map(String::as_str) {
         Some("write") => Ok(()),
-        Some("suggest") if matches!(name,"submit_review"|"propose_memory"|"propose_events") => Ok(()),
+        Some("suggest") if matches!(name,"submit_review"|"propose_memory"|"propose_events"|"propose_time_anchors") => Ok(()),
         Some("read" | "suggest") if !is_write(name) => Ok(()),
         _ => Err("PERMISSION_DENIED: project is not authorized for this operation".into()),
     }
@@ -325,7 +351,13 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         .iter()
         .find(|t| t.name == name)
         .ok_or("INVALID_ARGUMENT: unknown tool")?;
-    validate_arguments(&Value::Object((*tool.input_schema).clone()), args)?;
+    let mut schema = Value::Object((*tool.input_schema).clone());
+    if name == "read_documents" {
+        // Validate each time selector in reads::batch alongside its document's bounds.
+        // All other fields remain subject to the published batch schema.
+        schema["properties"]["documents"]["items"]["properties"]["time"] = Value::Bool(true);
+    }
+    validate_arguments(&schema, args)?;
     if name == "list_projects" {
         let settings = crate::mcp::runtime().lock().settings.clone();
         if !settings.enabled {
@@ -543,7 +575,7 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review"|"propose_events") {
+    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
@@ -571,6 +603,10 @@ fn mutate_database(
         "propose_memory" => {
             let restricted = crate::mcp::runtime().lock().settings.projects.get(id).is_none_or(|p| p != "write");
             result["items"] = memory::propose(&tx, a, restricted)?;
+        }
+        "propose_time_anchors" => {
+            let full=crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p|p=="write");
+            result["time"]=events::time::propose(&tx,a,full)?;
         }
         "propose_events" => {
             let direct = crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p| p == "write");
@@ -670,6 +706,7 @@ fn mutate_database(
                 .get("content")
                 .cloned()
                 .unwrap_or(json!({"type":"doc","content":[{"type":"paragraph"}]}));
+            if events::time::contains(&content)||content["attrs"].get("timeMode").is_some_and(|x|!x.is_null()){return Err("INVALID_ARGUMENT: use propose_time_anchors".into())}
             doc::validate(&content, &documents, &assets)?;
             let icon = match k {
                 "setting" => "notebook-pen",
@@ -750,6 +787,9 @@ fn mutate_database(
                                 &documents,
                                 &assets,
                             )?;
+                        }
+                        if blocks[index..index+count].iter().any(events::time::contains)||replacements.iter().any(events::time::contains){
+                            return Err("INVALID_ARGUMENT: protected time anchor; edit other blocks or ask the author".into())
                         }
                         blocks.splice(index..index + count, replacements.clone());
                     }
@@ -1207,6 +1247,8 @@ pub fn exercise_mcp() {
     memory::exercise(&p.id, did, &hidden.id);
     reviews::tests::exercise(&p.id, &hidden.id);
     events::tests::exercise(&p.id, &hidden.id);
+    events::tests::exercise_time(&p.id);
+    changes::check_time_changes(&p.id);
     drop(_guard);
     crate::mcp::exercise_http(&p.id);
 }

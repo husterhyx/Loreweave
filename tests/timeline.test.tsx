@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { storyTime } from "../src/lib/storyTime";
 import Timeline from "../src/components/Timeline";
 import {
   blank,
@@ -67,14 +68,15 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
-function show(request: TimelineRequest = {}) {
+function show(request: TimelineRequest = {}, documents = docs, activeId: string | null = "a") {
   render(
     <Timeline
       projectId="p"
       projectName="旅店样例"
-      activeId="a"
-      docs={docs}
+      activeId={activeId}
+      docs={documents}
       request={request}
       close={close}
       locate={locate}
@@ -133,10 +135,38 @@ it("saves a title alone and protects an unfinished draft when closing", async ()
     expect.objectContaining({ type: "save", event: expect.objectContaining({ title: "故乡", sources: [] }) }),
   );
 });
+it("copies a document request only from a new event without saving the draft", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  show();
+  fireEvent.click(await screen.findByText("管理"));
+  expect(screen.queryByText(/事件提取请求/)).toBeNull();
+  fireEvent.click(screen.getByText("新建事件"));
+  fireEvent.change(screen.getByLabelText("事件名称"), { target: { value: "草稿" } });
+  fireEvent.click(screen.getByText("复制本文事件提取请求"));
+  await screen.findByText(/已复制，请发送/);
+  expect(writeText.mock.calls[0][0]).toContain("项目 p 的文档 a《告别》");
+  expect(writeText.mock.calls[0][0]).toContain("propose_events");
+  expect(screen.getByDisplayValue("草稿")).toBeTruthy();
+  expect(timelineApi.save).not.toHaveBeenCalled();
+});
+
+it("offers manual copy for recent chapters without a current document or clipboard access", async () => {
+  vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockRejectedValue(Error("denied")) } });
+  show({}, docs, null);
+  fireEvent.click(await screen.findByText("新建事件"));
+  fireEvent.click(screen.getByText("复制事件提取请求"));
+  const text = await screen.findByLabelText<HTMLTextAreaElement>("事件提取请求");
+  expect(text.readOnly).toBe(true);
+  expect(text.value).toContain("项目 p 的近期正文");
+  expect(timelineApi.save).not.toHaveBeenCalled();
+});
+
 it("attaches a selection to an existing event and preserves the draft on conflict", async () => {
   vi.mocked(timelineApi.save).mockRejectedValueOnce(Error("VERSION_CONFLICT"));
   show({ selection: "雨停了" });
   fireEvent.change(await screen.findByLabelText(/将选区加入/), { target: { value: "x" } });
+  expect(screen.queryByText(/事件提取请求/)).toBeNull();
   fireEvent.click(screen.getByText("保存事件"));
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect((screen.getByLabelText("事件名称") as HTMLInputElement).value).toBe(event.title);
@@ -204,6 +234,54 @@ it("saves a named view without editing any event", async () => {
     type: "view",
     name: "小禾的经历",
     filters: { ...cleanFilter, person: "小禾" },
+  });
+});
+
+it("stores IDs rather than query strings when searching long filter lists", async () => {
+  const settings = Array.from({ length: 55 }, (_, i) => ({
+    id: "d" + i,
+    title: "引航员" + i,
+    kind: "setting",
+    setting: {
+      base: "character",
+      custom: "",
+      summary: "",
+      aliases: [{ name: "船长" + i, auto: false }],
+      attributes: [],
+    },
+  })) as ProjectDocument[];
+  vi.mocked(timelineApi.load).mockResolvedValueOnce({
+    ...board,
+    events: settings.map((d, i) => ({
+      ...event,
+      id: "e" + i,
+      people: [d.title],
+      participantIds: [d.id],
+      tags: ["支线" + i],
+      documentIds: [d.id],
+    })),
+  });
+  show({}, settings);
+  fireEvent.click(await screen.findByText("筛选"));
+  for (const [label, query] of [
+    ["全部参与者", "船长54"],
+    ["全部文档", "引航员54"],
+    ["全部标签", "支线54"],
+  ]) {
+    const field = screen.getByLabelText(label);
+    fireEvent.change(field, { target: { value: query } });
+    fireEvent.keyDown(field, { key: "Enter" });
+  }
+  expect(screen.getByText("1 个事件")).toBeTruthy();
+  fireEvent.click(screen.getByText("保存视图"));
+  fireEvent.change(screen.getByLabelText("视图名称"), { target: { value: "引航员视角" } });
+  fireEvent.click(screen.getByText("保存当前筛选"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].filters).toEqual({
+    ...cleanFilter,
+    person: "id:d54",
+    documentId: "d54",
+    tag: "支线54",
   });
 });
 
@@ -391,13 +469,13 @@ it.each([true, false])(
     const manage = await screen.findByText("管理");
     fireEvent.click(manage);
     const toggle = screen.getByRole<HTMLInputElement>("checkbox", { name: /完整读写时允许/ });
-    const copy = screen.getByText(/事件提取请求/);
+    const edit = screen.getByRole("button", { name: /编辑时间线「旅店」/ });
     fireEvent.click(toggle);
     expect(toggle.checked).toBe(enabled);
     expect(screen.getByRole("dialog").getAttribute("aria-busy")).toBe("true");
     expect(document.querySelector(".tl-main")?.hasAttribute("inert")).toBe(false);
     expect(manage.matches(":disabled")).toBe(false);
-    expect(copy.matches(":disabled")).toBe(false);
+    expect(edit.matches(":disabled")).toBe(false);
     expect(toggle.closest("fieldset")?.disabled).toBe(false);
     fireEvent.click(toggle);
     expect(timelineApi.save).toHaveBeenCalledTimes(1);
@@ -405,7 +483,7 @@ it.each([true, false])(
     resolve({ ...board, revision: "v2", direct: enabled });
     await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
     expect(toggle.checked).toBe(enabled);
-    expect(screen.getByText(/事件提取请求/)).toBe(copy);
+    expect(screen.getByRole("button", { name: /编辑时间线「旅店」/ })).toBe(edit);
     expect(screen.getByRole("dialog").getAttribute("aria-busy")).toBe("false");
   },
 );
@@ -703,14 +781,17 @@ it("offers only eligible subtypes and preserves original event wording", async (
     />,
   );
   fireEvent.click(await screen.findByText("新建事件"));
-  const pick = screen.getByLabelText("关联参与者 1") as HTMLSelectElement;
-  expect(Array.from(pick.options, (x) => x.value).sort()).toEqual(["", "c", "g"]);
-  const place = screen.getByLabelText("关联地点") as HTMLSelectElement;
-  expect(Array.from(place.options, (x) => x.value)).toEqual(["", "l"]);
   fireEvent.change(screen.getByLabelText("事件名称"), { target: { value: "约定" } });
   fireEvent.change(screen.getByLabelText("人物"), { target: { value: "父亲" } });
-  fireEvent.change(pick, { target: { value: "c" } });
-  fireEvent.change(place, { target: { value: "l" } });
+  fireEvent.click(screen.getByLabelText("关联参与者 1"));
+  const people = within(screen.getByRole("listbox"));
+  expect(people.getAllByRole("option")).toHaveLength(3);
+  expect(people.getByText("渔民")).toBeTruthy();
+  fireEvent.click(people.getByText("林远"));
+  fireEvent.click(screen.getByLabelText("关联地点"));
+  const places = within(screen.getByRole("listbox"));
+  expect(places.getAllByRole("option")).toHaveLength(2);
+  fireEvent.click(places.getByText("海岬"));
   fireEvent.click(screen.getByText("保存事件"));
   await waitFor(() => expect(timelineApi.save).toHaveBeenCalled());
   expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
@@ -719,4 +800,215 @@ it("offers only eligible subtypes and preserves original event wording", async (
     place: "海岬",
     placeId: "l",
   });
+});
+
+it("searches beyond the first page by alias and type, keeps custom names and excludes linked people", async () => {
+  const settings = Array.from({ length: 150 }, (_, i) => ({
+    id: "s" + i,
+    title: "路人" + i,
+    kind: "setting",
+    setting: { base: "character", custom: "", summary: "", aliases: [], attributes: [] },
+  })) as ProjectDocument[];
+  settings.push(
+    {
+      ...settings[0],
+      id: "c",
+      title: "沈砚",
+      setting: { ...settings[0].setting!, custom: "引航员", aliases: [{ name: "老船长", auto: false }] },
+    },
+    {
+      ...settings[0],
+      id: "l",
+      title: "北堤灯塔",
+      setting: { ...settings[0].setting!, base: "place", aliases: [{ name: "旧灯塔", auto: true }] },
+    },
+  );
+  show({}, settings);
+  fireEvent.click(await screen.findByText("新建事件"));
+  const type = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  type("事件名称", "守夜");
+  type("人物", "父亲");
+  const person = screen.getByLabelText<HTMLInputElement>("关联参与者 1");
+  fireEvent.click(person);
+  expect(screen.getByRole("listbox").children.length).toBeLessThan(150);
+  type("关联参与者 1", "引航员");
+  expect(within(screen.getByRole("listbox")).getByText("沈砚")).toBeTruthy();
+  type("关联参与者 1", "船长");
+  expect(screen.getByText(/别名 老船长/)).toBeTruthy();
+  fireEvent.keyDown(person, { key: "Enter", isComposing: true });
+  expect(screen.getByRole("listbox")).toBeTruthy();
+  fireEvent.keyDown(person, { key: "Enter" });
+  expect(person.value).toContain("沈砚");
+  type("关联参与者 1", "未知");
+  fireEvent.keyDown(person, { key: "Escape" });
+  expect(person.value).toContain("沈砚");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "添加参与者" }));
+  type("关联参与者 2", "船长");
+  expect(screen.getByText("没有匹配项")).toBeTruthy();
+  fireEvent.blur(screen.getByLabelText("关联参与者 2"));
+  type("关联地点", "旧灯塔");
+  fireEvent.click(screen.getByText("北堤灯塔"));
+  fireEvent.click(screen.getByLabelText("关联地点"));
+  fireEvent.click(screen.getByText("仅保留文字"));
+  expect(timelineApi.save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
+    people: ["父亲"],
+    participantIds: ["c"],
+    place: "北堤灯塔",
+    placeId: "",
+  });
+});
+
+it("shows searchable fields for a single candidate and separates parent and relation changes", async () => {
+  show();
+  fireEvent.click(await screen.findByText("新建事件"));
+  const summary = screen.getByText(/父事件与先后关系/);
+  fireEvent.click(summary);
+  const parent = screen.getByPlaceholderText<HTMLInputElement>("搜索父事件");
+  const other = screen.getByPlaceholderText<HTMLInputElement>("搜索关联事件");
+  fireEvent.change(parent, { target: { value: "阿棠" } });
+  fireEvent.keyDown(parent, { key: "Enter" });
+  expect(parent.value).toContain("阿棠离开");
+  fireEvent.click(screen.getByText("设为独立事件"));
+  expect(parent.value).toBe("");
+  const add = screen.getByRole<HTMLButtonElement>("button", { name: "添加事件关系" });
+  expect(add.disabled).toBe(true);
+  function choose() {
+    fireEvent.change(other, { target: { value: "旅店" } });
+    fireEvent.click(within(screen.getByRole("listbox")).getByText("阿棠离开"));
+  }
+  choose();
+  fireEvent.change(screen.getByLabelText("关系类型"), { target: { value: "before" } });
+  fireEvent.click(add);
+  expect(screen.getByText("早于")).toBeTruthy();
+  expect(screen.getByText("旅店 · 第 60 天")).toBeTruthy();
+  expect(summary.textContent).toContain("1 条关系");
+  choose();
+  expect(add.disabled).toBe(true);
+  expect(screen.getByText("已添加这条关系。")).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("移除关系"));
+  expect(add.disabled).toBe(false);
+  expect(summary.textContent).not.toContain("1 条关系");
+  expect(timelineApi.save).not.toHaveBeenCalled();
+});
+
+it("explains why an event cannot link to itself if no other events exist", async () => {
+  show({ eventId: "x" });
+  fireEvent.click(await screen.findByText("编辑"));
+  fireEvent.click(screen.getByText(/父事件与先后关系/));
+  expect(screen.getByText(/还没有其他事件/)).toBeTruthy();
+  expect(screen.queryByLabelText("添加事件关系")).toBeNull();
+});
+
+it("distinguishes events by timeline and date when linking a parent or another event", async () => {
+  const events = Array.from({ length: 80 }, (_, n) => ({ ...event, id: "e" + n, start: String(n + 1) }));
+  vi.mocked(timelineApi.load).mockResolvedValueOnce({ ...board, events });
+  show({ selection: "海上起雾了" });
+  const chooseDay = (label: string, day: number) => {
+    const field = screen.getByLabelText(label);
+    fireEvent.change(field, { target: { value: "第 " + day + " 天" } });
+    expect(screen.getByRole("listbox").textContent).toContain("旅店 · 第 " + day + " 天");
+    fireEvent.keyDown(field, { key: "Enter" });
+  };
+  await screen.findByLabelText("将选区加入");
+  chooseDay("将选区加入", 80);
+  fireEvent.click(screen.getByText(/父事件与先后关系/));
+  chooseDay("父事件", 78);
+  chooseDay("关联事件", 79);
+  const relations = screen.getByLabelText("关联事件").closest("details")!;
+  fireEvent.click(within(relations).getByText("添加"));
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(saved).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
+    eventId: "e79",
+    parentId: "e77",
+    relations: [{ target: "e78", kind: "after" }],
+  });
+});
+
+it("saves time anchor permission independently of event permission", async () => {
+  vi.mocked(timelineApi.save).mockResolvedValueOnce({ ...board, directAnchors: true });
+  show();
+  fireEvent.click(await screen.findByText("管理"));
+  const toggle = screen.getByRole<HTMLInputElement>("checkbox", { name: /直接插入正文时间节点/ });
+  fireEvent.click(toggle);
+  expect(toggle.checked).toBe(true);
+  await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
+  expect(timelineApi.save).toHaveBeenCalledWith("p", "v", { type: "directAnchors", enabled: true });
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /完整读写时允许/ }).checked).toBe(false);
+});
+it("reviews a body time proposal when no event candidates are waiting", async () => {
+  vi.mocked(timelineApi.load).mockResolvedValueOnce({
+    ...board,
+    anchorProposals: [
+      {
+        id: "candidate",
+        documentId: "a",
+        expectedRevision: "r1",
+        items: [
+          {
+            stamp: { id: "id", timelineId: "main", name: "旅店", mode: "day", value: "3" },
+            blockIndex: 1,
+            offset: 2,
+            excerpt: "她挥挥手",
+          },
+        ],
+      },
+    ],
+  });
+  show();
+  fireEvent.click(await screen.findByText(/待确认 1/));
+  expect(screen.getByText("时间节点 · 告别")).toBeTruthy();
+  fireEvent.click(screen.getByText("确认插入 1 项"));
+  await waitFor(() => expect(saved).toHaveBeenCalledWith(true));
+  expect(timelineApi.save).toHaveBeenCalledWith("p", "v", { type: "acceptAnchors", id: "candidate" });
+});
+
+it("lists events linked only by time markers and jumps separately from sources", async () => {
+  const stamp = {
+    id: "only-anchor",
+    name: "旅店",
+    timelineId: "main",
+    mode: "day",
+    value: "第 60 天",
+    eventId: "x",
+    phase: "after",
+  };
+  const body = {
+    ...docs[0],
+    content: JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "timeAnchor", attrs: { stamp } }] }],
+    }),
+  };
+  const data = { ...board, events: [{ ...event, sources: [] }] };
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(data);
+  const chapters = storyTime([body], data);
+  const locateTime = vi.fn();
+  render(
+    <Timeline
+      projectId="p"
+      projectName="旅店样例"
+      activeId="a"
+      docs={[body]}
+      request={{ documentId: "a" }}
+      close={close}
+      locate={locate}
+      onSaved={saved}
+      ready={() => true}
+      timeChapters={chapters}
+      locateTime={locateTime}
+    />,
+  );
+  fireEvent.click(await screen.findByText("阿棠离开"));
+  expect(screen.getByText("原文来源 · 0")).toBeTruthy();
+  expect(screen.getByText("正文时间节点 · 1")).toBeTruthy();
+  fireEvent.click(screen.getByText(/告别 · 发生后/));
+  expect(locateTime).toHaveBeenCalledWith(chapters.get("a")!.points[0]);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(locate).not.toHaveBeenCalled();
 });

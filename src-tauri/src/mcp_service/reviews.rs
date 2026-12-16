@@ -64,7 +64,12 @@ impl Thread {
         let mut v = json!({"reviewId":self.id,"revision":self.revision(),"documentId":self.document_id,
             "status":self.status,"kind":self.kind,"text":self.text.chars().take(100).collect::<String>(),
             "stale":stale,"replyCount":self.replies.len()});
-        if let Some(last) = self.replies.iter().rev().find(|r| r["author"] == "author") {
+        if let Some(last) = self
+            .replies
+            .iter()
+            .rev()
+            .find(|r| r["author"] == "author" && r["rechecked"] != true)
+        {
             v["decision"] = json!(last["text"]
                 .as_str()
                 .unwrap_or("")
@@ -200,12 +205,19 @@ pub(super) fn context(text: &str, q: &str) -> (String, String) {
     )
 }
 
+// Real fingerprints are hashes. An author can acknowledge a missing source
+// without detaching its ID; restoring it later will trigger a fresh review.
+fn fingerprint(source: Option<&Source>) -> &str {
+    source.map_or("missing", |s| &s.fingerprint)
+}
+
 struct Index<'a> {
     c: &'a Connection,
     sources: BTreeMap<String, Option<Source>>,
     memories: BTreeMap<String, Vec<Value>>,
     global: String,
     events: BTreeMap<String, Vec<Value>>,
+    times: super::events::time::Index,
 }
 impl<'a> Index<'a> {
     fn new(c: &'a Connection) -> Result<Self> {
@@ -238,6 +250,7 @@ impl<'a> Index<'a> {
             c,
             sources: BTreeMap::new(),
             events: board.dependencies(c)?,
+            times: super::events::time::Index::load(c, &board)?,
             global: doc::hash(&json!(memories.get(""))),
             memories,
         })
@@ -251,20 +264,19 @@ impl<'a> Index<'a> {
     fn source(&mut self, id: &str) -> Result<&Source> {
         self.get(id)?.ok_or("NOT_FOUND: document".into())
     }
+    fn changed(&mut self, t: &Thread) -> Result<(bool, bool)> {
+        let source = fingerprint(self.get(&t.document_id)?) != t.fingerprint;
+        let evidence = match &t.evidence_id {
+            Some(id) => Some(fingerprint(self.get(id)?)) != t.evidence_hash.as_deref(),
+            None => false,
+        };
+        Ok((source, evidence))
+    }
     fn stale(&mut self, t: &Thread) -> Result<bool> {
-        if self
-            .get(&t.document_id)?
-            .is_none_or(|s| s.fingerprint != t.fingerprint)
-        {
-            return Ok(true);
-        }
-        if let Some(id) = &t.evidence_id {
-            return Ok(self.get(id)?.map(|s| &s.fingerprint) != t.evidence_hash.as_ref());
-        }
-        Ok(false)
+        Ok(self.changed(t)? != (false, false))
     }
     // The check follows directly linked settings, confirmed memories and explicit evidence.
-    fn signature(&mut self, b: &Board, id: &str) -> Result<String> {
+    fn signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
         let mut links = self.source(id)?.links.clone();
         links.insert(id.into());
         links.extend(
@@ -274,6 +286,14 @@ impl<'a> Index<'a> {
                 .filter_map(|t| t.evidence_id.clone()),
         );
         let mut deps = vec![json!(self.global)];
+        if let Some(time) = self.times.fingerprint(
+            self.c,
+            id,
+            &self.sources[id].as_ref().unwrap().text,
+            excerpt,
+        )? {
+            deps.push(json!(time))
+        }
         for t in b.threads.iter().filter(|t| t.document_id == id) {
             if t.author == "author" || t.replies.iter().any(|r| r["author"] == "author") {
                 deps.push(json!([
@@ -413,7 +433,7 @@ pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
         }
         let check = check_name(item)?;
         let q = excerpt(item, s)?;
-        let fingerprint = index.signature(&board, id)?;
+        let fingerprint = index.signature(&board, id, &q)?;
         board
             .checks
             .retain(|x| x.document_id != id || x.check != check || x.excerpt != q);
@@ -502,7 +522,7 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         }
         let state = match checks.get(&id) {
             None => "unchecked",
-            Some(x) if x.fingerprint == index.signature(&b, &id)? => "current",
+            Some(x) if x.fingerprint == index.signature(&b, &id, &selection)? => "current",
             _ => "recheck",
         };
         if state != "current" || a["changedOnly"] != true {
@@ -698,6 +718,63 @@ fn change(c: &Connection, b: &mut Board, i: usize, a: &Value, undo: bool) -> Res
     }
     Ok(json!(reads::lookup(c, &id)?))
 }
+// Only desktop decisions can acknowledge changes. Never rebase the original
+// undo context of an accepted edit, even when its excerpt still exists.
+fn decide(c: &Connection, b: &mut Board, a: &Value) -> Result<()> {
+    let i = b.find(a)?;
+    let t = &mut b.threads[i];
+    let keep = a["type"] == "recheck";
+    let (status, text) = if keep {
+        (t.status.clone(), "已复核，保留原处理状态")
+    } else {
+        if t.applied.is_some() {
+            return Err("请先撤销已应用的修改".into());
+        }
+        let status = string(a, "status")?;
+        if !matches!(status, "pending" | "deferred" | "resolved" | "ignored") {
+            return Err("INVALID_ARGUMENT: status".into());
+        }
+        (status.into(), bounded(a, "text", 500)?)
+    };
+    let source = Source::load(c, &t.document_id)?;
+    let evidence = t
+        .evidence_id
+        .as_ref()
+        .map(|id| Source::load(c, id))
+        .transpose()?
+        .flatten();
+    let version = |s: &Option<Source>| json!(s.as_ref().map(|s| &s.revision));
+    if a.get("documentRevision") != Some(&version(&source))
+        || (t.evidence_id.is_some() && a.get("evidenceRevision") != Some(&version(&evidence)))
+    {
+        return Err("VERSION_CONFLICT: 原文或依据已变化，请刷新后重新核对".into());
+    }
+    let current = fingerprint(source.as_ref());
+    let proof = t
+        .evidence_id
+        .as_ref()
+        .map(|_| fingerprint(evidence.as_ref()).to_owned());
+    let stale = t.fingerprint != current || t.evidence_hash != proof;
+    if stale != (a["reviewed"] == true) || (keep && !stale) {
+        return Err("VERSION_CONFLICT: 复核状态已变化，请刷新后重试".into());
+    }
+    t.fingerprint = current.into();
+    t.evidence_hash = proof;
+    if t.applied.is_none() {
+        if let Some(s) = source {
+            t.source_revision = s.revision;
+            (t.prefix, t.suffix) = context(&s.text, &t.excerpt);
+        }
+    }
+    t.status = status;
+    let mut reply = json!({"author":"author","text":text,"at":now(),"status":t.status});
+    if keep {
+        reply["rechecked"] = json!(true);
+    }
+    t.replies.push(reply);
+    Ok(())
+}
+
 fn view(c: &Connection, b: &Board) -> Result<Value> {
     let mut index = Index {
         c,
@@ -705,12 +782,18 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
         memories: BTreeMap::new(),
         global: String::new(),
         events: BTreeMap::new(),
+        times: Default::default(),
     };
     let mut rows = vec![];
     for t in b.threads.iter().rev() {
         let mut v = json!(t);
         v["revision"] = json!(t.revision());
-        v["stale"] = json!(index.stale(t)?);
+        let (source, evidence) = index.changed(t)?;
+        v["stale"] = json!(source || evidence);
+        if source || evidence {
+            v["sourceChanged"] = json!(source);
+            v["evidenceChanged"] = json!(evidence);
+        }
         v["located"] =
             json!(index
                 .get(&t.document_id)?
@@ -738,21 +821,7 @@ pub(crate) fn save_review(project_id: String, action: Value) -> Result<Value> {
     let mut selected = action["reviewId"].clone();
     match string(&action, "type")? {
         "add" | "reply" => selected = add(&tx, &mut b, &action, "author")?["reviewId"].clone(),
-        "status" => {
-            let i = b.find(&action)?;
-            let t = &mut b.threads[i];
-            if t.applied.is_some() {
-                return Err("请先撤销已应用的修改".into());
-            }
-            let status = string(&action, "status")?;
-            if !matches!(status, "pending" | "deferred" | "resolved" | "ignored") {
-                return Err("INVALID_ARGUMENT: status".into());
-            }
-            let text = bounded(&action, "text", 500)?;
-            t.status = status.into();
-            t.replies
-                .push(json!({"author":"author","text":text,"at":now(),"status":status}));
-        }
+        "status" | "recheck" => decide(&tx, &mut b, &action)?,
         "apply" | "undo" => {
             let i = b.find(&action)?;
             document = change(&tx, &mut b, i, &action, action["type"] == "undo")?;

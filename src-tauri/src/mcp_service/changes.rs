@@ -1,6 +1,6 @@
 //! Local, immutable checkpoints. The project database remains the source of truth.
 //! All callers hold DATA_LOCK, including authorization and deletion hooks.
-use super::{doc, err, store, Result};
+use super::{doc, err, events, store, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +19,9 @@ struct Entry {
     digest: String,
     directory: Option<String>,
     order: i64,
+    // Older checkpoints have no time hash. Keep their shape for untimed documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<String>,
 }
 type Manifest = BTreeMap<String, Entry>;
 
@@ -32,6 +35,7 @@ fn capture(id: &str) -> Result<Manifest> {
             digest: doc::hash(&json!(name)),
             directory: None,
             order: 0,
+            time: None,
         },
     );
     let mut c = store::open_database(id)?;
@@ -50,12 +54,20 @@ fn capture(id: &str) -> Result<Manifest> {
                 digest: doc::hash(&json!([title, kind])),
                 directory: None,
                 order: r.get(3).map_err(err)?,
+                time: None,
             },
         );
     }
-    let mut docs = tx.prepare(&format!("SELECT {} FROM documents",store::DOCUMENT_COLUMNS)).map_err(err)?;
+    let mut docs = tx
+        .prepare(&format!(
+            "SELECT {} FROM documents",
+            store::DOCUMENT_COLUMNS
+        ))
+        .map_err(err)?;
+    let mut timed = false;
     for row in docs.query_map([], store::document_row).map_err(err)? {
         let mut d = row.map_err(err)?;
+        timed |= d.kind == "body" && d.content.contains("\"timeAnchor\"");
         // Position is compared separately, so a move alone doesn't count as rewriting.
         let directory = d.directory_id.take();
         let order = std::mem::take(&mut d.sort_order);
@@ -65,8 +77,18 @@ fn capture(id: &str) -> Result<Manifest> {
                 digest: doc::revision(&d),
                 directory,
                 order,
+                time: None,
             },
         );
+    }
+    if timed {
+        let board = events::Board::load(&tx)?;
+        let times = events::time::Index::load(&tx, &board)?;
+        for (id, hash) in times.document_times() {
+            if let Some(entry) = entries.get_mut(&format!("document:{id}")) {
+                entry.time = Some(hash)
+            }
+        }
     }
     Ok(entries)
 }
@@ -88,6 +110,9 @@ fn diff(before: &Manifest, after: &Manifest) -> Vec<Value> {
                 if old.order != new.order {
                     kinds.push("reordered");
                 }
+                if old.time != new.time {
+                    kinds.push("timeContextChanged");
+                }
             }
             _ => continue,
         }
@@ -96,6 +121,9 @@ fn diff(before: &Manifest, after: &Manifest) -> Vec<Value> {
                 continue;
             };
             let mut item = json!({"type":entity,"id":id,"changes":kinds});
+            if kinds.contains(&"timeContextChanged") {
+                item["timeContextChanged"] = json!(true);
+            }
             if kinds.contains(&"moved") {
                 item["directoryId"] = json!(after[key].directory);
             }
@@ -338,4 +366,90 @@ pub(super) fn check_paging(id: &str, other: &str, did: &str) {
     assert!(changes(json!({"cursor":after["cursor"]}))
         .unwrap_err()
         .starts_with("CURSOR_INVALID"));
+}
+
+#[cfg(test)]
+pub(super) fn check_time_changes(id: &str) {
+    use super::execute;
+    let changes = |mut args: Value| {
+        args["projectId"] = json!(id);
+        execute("get_changes", &args).unwrap()
+    };
+    let directory = store::create_directory(id.into(), "时间增量测试".into(), "body".into())
+        .unwrap()
+        .id;
+    let mut ids = vec![];
+    for (i, mode) in [
+        "reset",
+        "reset",
+        "continuous",
+        "independent",
+        "reset",
+        "continuous",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut d = store::create_document(
+            id.into(),
+            format!("增量第{i}章"),
+            "body".into(),
+            Some(directory.clone()),
+        )
+        .unwrap();
+        let mut content = vec![];
+        if i < 2 {
+            content.push(json!({"type":"timeAnchor","attrs":{"stamp":{"id":format!("t{i}"),"timelineId":"main","mode":"free","name":"故事时间","value":format!("日期{i}")}}}));
+        }
+        content.push(json!({"type":"text","text":"潮起潮落"}));
+        d.content=json!({"type":"doc","attrs":{"timeMode":mode},"content":[{"type":"paragraph","content":content}]}).to_string();
+        ids.push(d.id.clone());
+        store::save_document(id.into(), d).unwrap();
+    }
+    let sort = |order: &[String]| {
+        store::reorder_documents(
+            id.into(),
+            "body".into(),
+            Some(directory.clone()),
+            order.to_vec(),
+        )
+        .unwrap()
+    };
+    sort(&ids);
+    let revision = || {
+        execute(
+            "read_document",
+            &json!({"projectId":id,"documentId":ids[2],"mode":"text","time":{}}),
+        )
+        .unwrap()
+    };
+    let original = revision();
+    let base = changes(json!({}))["cursor"].clone();
+    let mut swapped = ids.clone();
+    swapped.swap(0, 1);
+    sort(&swapped);
+    let next = revision();
+    assert_ne!(original["time"], next["time"]);
+    assert_eq!(original["revision"], next["revision"]);
+    let delta = changes(json!({"cursor":base}));
+    assert_eq!(delta["total"], 3);
+    let rows = delta["items"].as_array().unwrap();
+    for doc in &ids[0..2] {
+        let moved = rows.iter().find(|row| row["id"] == *doc).unwrap();
+        assert_eq!(moved["changes"], json!(["reordered"]));
+        assert!(moved.get("timeContextChanged").is_none());
+    }
+    let inherited = rows.iter().find(|item| item["id"] == ids[2]).unwrap();
+    assert_eq!(inherited["timeContextChanged"], true);
+    assert_eq!(inherited["changes"], json!(["timeContextChanged"]));
+    let unchanged = changes(json!({"cursor":delta["cursor"]}));
+    assert_eq!(unchanged["total"], 0);
+    assert_eq!(unchanged["cursor"], delta["cursor"]);
+    let page = changes(json!({"cursor":base,"limit":1}));
+    sort(&ids);
+    let rest = changes(json!({"pageToken":page["pageToken"]}));
+    assert_eq!(rest["items"], json!(&rows[1..]));
+    assert_eq!(rest["cursor"], delta["cursor"]);
+    assert_eq!(changes(json!({"cursor":base}))["total"], 0);
+    assert_eq!(changes(json!({"cursor":rest["cursor"]}))["total"], 3);
 }

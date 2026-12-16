@@ -10,7 +10,7 @@ const current: Memory = {
   sourceState:"current", excerpt:"赶早面", replaces:null, revision:"m1", author:"author", updatedAt:100,
 };
 const source = vi.fn();
-const doc = { id:"d", title:"早餐", revision:"d1" } as ProjectDocument;
+const doc = { id:"d", title:"早餐", revision:"d1",content:"赶早面" } as ProjectDocument;
 let data: Library;
 beforeEach(() => {
   vi.resetAllMocks();
@@ -46,6 +46,23 @@ it("keeps the selected excerpt and the version seen by the author",async()=>{
     type:"add", draft:expect.objectContaining({excerpt:"赶早面",text:"赶早面",documentId:"d",sourceRevision:"d1"}),
   })));
 });
+it("only clears an excerpt when a different source document is selected", async () => {
+  const documents = [doc, ...Array.from({length: 60}, (_, i) =>
+    ({...doc, kind:"body" as const, id:"chapter"+i, title:"章节"+i, revision:"r"+i}))];
+  render(<MemoryCenter request={{tab:"current",selection:"赶早面"}} projectId="p" projectName="旅店"
+    documents={documents} activeId="d" onClose={vi.fn()} onSource={source} onSaved={vi.fn()}/>);
+  const field = await screen.findByLabelText("来源");
+  fireEvent.change(field,{target:{value:"章节59"}});
+  fireEvent.keyDown(field,{key:"Escape"});
+  expect(screen.getByText("移除摘录")).toBeTruthy();
+  fireEvent.change(field,{target:{value:"章节59"}});
+  fireEvent.click(screen.getByText("章节59"));
+  expect(screen.queryByText("移除摘录")).toBeNull();
+  fireEvent.click(screen.getByText("保存并确认"));
+  await waitFor(()=>expect(libraryApi.save).toHaveBeenCalledWith("p","v1",expect.objectContaining({
+    draft:expect.objectContaining({documentId:"chapter59",sourceRevision:"r59",excerpt:null}),
+  })));
+});
 it("reviews an outdated source without targeting the old excerpt",async()=>{
   data.entries[0].sourceState="stale";
   data.entries[0].status="candidate";
@@ -79,4 +96,29 @@ it("copies a versioned summary request without including body text or submitting
   expect(prompt).not.toContain("第一天的故事");
   expect(libraryApi.save).not.toHaveBeenCalled();
   Reflect.deleteProperty(navigator,"clipboard");
+});
+
+it("opens a stale memory by ID and preserves the still valid excerpt and version",async()=>{
+  data.entries.push({...current,kind:"question",id:"selected",sourceState:"stale",revision:"s1"});
+  show({tab:"all",reviewMemoryId:"selected"});
+  expect(await screen.findByText("复核并保存新版本")).toBeTruthy();
+  expect(screen.getByText(/对照当前原文/)).toBeTruthy();
+  fireEvent.click(screen.getByText("保存并确认"));
+  await waitFor(()=>expect(libraryApi.save).toHaveBeenCalledWith("p","v1",expect.objectContaining({
+    draft:expect.objectContaining({replaces:"selected",replacesRevision:"s1",sourceRevision:"d1",excerpt:"赶早面"})
+  })));
+});
+
+it("reviews the source of a linked event in place",async()=>{
+  data.entries=[{...current,kind:"event",sourceState:"stale",event:{eventId:"e",title:"开门"}}];
+  show({tab:"all",reviewMemoryId:"m"});
+  fireEvent.click(await screen.findByText("确认来源仍适用"));
+  await waitFor(()=>expect(libraryApi.save).toHaveBeenCalledWith("p","v1",{type:"confirmSource",id:"m",sourceRevision:"d1"}));
+});
+it("does not authorize a missing or changed quote on a linked memory",async()=>{
+  data.entries=[{...current,kind:"event",sourceState:"stale",excerpt:"过期原文",event:{eventId:"e",title:"开门"}}];
+  show({tab:"all",reviewMemoryId:"m"});
+  await screen.findByText(/无法直接确认来源/);
+  expect(screen.queryByText("确认来源仍适用")).toBeNull();
+  expect(libraryApi.save).not.toHaveBeenCalled();
 });

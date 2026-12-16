@@ -21,7 +21,6 @@ import {
   Pencil,
   MapPin,
   Users,
-  Copy,
 } from "lucide-react";
 import {
   timelineApi,
@@ -44,8 +43,10 @@ import {
   type Clock,
   type Occurrence,
 } from "../lib/timeline";
+import { phases, type Point, type Chapter } from "../lib/storyTime";
 import type { ProjectDocument } from "../lib/project-api";
 import EventEditor, { choices } from "./EventEditor";
+import SearchSelect, { documentChoice } from "./SearchSelect";
 import TimelineEditor from "./TimelineEditor";
 import "../styles/memory.css";
 import "../styles/timeline.css";
@@ -55,11 +56,13 @@ type Props = {
   projectName: string;
   docs: ProjectDocument[];
   activeId: string | null;
+  timeChapters?: ReadonlyMap<string, Chapter>;
+  locateTime?: (point: Point) => void;
   request: TimelineRequest;
   paused?: boolean;
   close: () => void;
   ready: () => boolean;
-  onSaved: () => void;
+  onSaved: (documentChanged?: boolean) => void;
   locate: (id: string, q?: string) => void;
 };
 const layouts = [
@@ -69,12 +72,6 @@ const layouts = [
   ["tracks", "参与者对照", Columns3],
 ] as const;
 const unique = (values: string[]) => [...new Set(values)].sort((a, b) => a.localeCompare(b, "zh-CN"));
-const opts = (values: string[]) =>
-  values.map((v) => (
-    <option key={v} value={v}>
-      {v}
-    </option>
-  ));
 function Tracks({
   docs,
   rows,
@@ -217,7 +214,11 @@ function Details({
   select,
   locate,
   source,
+  timeLinks = [],
+  locateTime,
 }: {
+  timeLinks?: Point[];
+  locateTime?: Props["locateTime"];
   item: StoryEvent;
   board: Board;
   docs: ProjectDocument[];
@@ -300,6 +301,19 @@ function Details({
         );
       })}
       {!!item.memoryIds.length && <small>已关联 {item.memoryIds.length} 条关键事件记忆</small>}
+      {!!timeLinks.length && (
+        <>
+          <h4>正文时间节点 · {timeLinks.length}</h4>
+          {timeLinks.map((p) => (
+            <div key={p.stamp.id} className="tl-source">
+              <button onClick={() => locateTime?.(p)}>
+                {p.title} · {phases[p.stamp.phase ?? "during"]} {p.stamp.detail} {p.warning && " · 待核对"}
+                <ArrowUpRight size={13} />
+              </button>
+            </div>
+          ))}
+        </>
+      )}
       <h4>原文来源 · {item.sources.length}</h4>
       {!item.sources.length && <small>写到这里时，选中正文后点「事」，即可关联到这个事件。</small>}
       {item.sources.map((s, i) => (
@@ -331,7 +345,8 @@ function Timeline(props: Props) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [pendingDirect, setPendingDirect] = useState<boolean>();
-  const switching = pendingDirect !== undefined;
+  const [pendingAnchors, setPendingAnchors] = useState<boolean>();
+  const switching = pendingDirect !== undefined || pendingAnchors !== undefined;
   const [layout, setLayout] = useState("story");
   const [filters, setFilters] = useState({ ...cleanFilter, documentId: request.documentId ?? "" });
   const [more, setMore] = useState(!!request.documentId);
@@ -350,10 +365,10 @@ function Timeline(props: Props) {
   const [editing, setEditing] = useState<{ original: Clock; value: Clock }>();
   const [createdForEvent, setCreatedForEvent] = useState<string>();
   const clock = creating ?? editing?.value;
-  const dirtyEdit =
-    !!editing &&
-    (editing.value.name !== editing.original.name || editing.value.mode !== editing.original.mode);
-  const dirtyClock = creating ? !!creating.name.trim() || creating.mode !== "free" : dirtyEdit;
+  const dirtyEdit = !!editing && JSON.stringify(editing.value) !== JSON.stringify(editing.original);
+  const dirtyClock = creating
+    ? !!creating.name.trim() || creating.mode !== "free" || !!creating.periods || !!creating.color
+    : dirtyEdit;
   const [viewName, setViewName] = useState("");
   const [proposal, choose] = useState("");
   const [page, setPage] = useState(100);
@@ -364,9 +379,21 @@ function Timeline(props: Props) {
     positions: { element: HTMLElement; top: number; left: number }[];
     revisions: Map<string, string>;
   } | null>(null);
+  const timeLinks = useMemo(() => {
+    const map = new Map<string, Point[]>();
+    props.timeChapters?.forEach((ch) => {
+      for (const p of ch.points) {
+        const id = p.stamp.eventId;
+        if (!id || p.stamp.endOf) continue;
+        if (!map.has(id)) map.set(id, []);
+        map.get(id)!.push(p);
+      }
+    });
+    return map;
+  }, [props.timeChapters]);
   const rows = useMemo(
-    () => timelineRows(data?.events ?? [], filters, layout, docs, collapsed),
-    [data, filters, layout, docs, collapsed],
+    () => timelineRows(data?.events ?? [], filters, layout, docs, collapsed, timeLinks),
+    [data, filters, layout, docs, collapsed, timeLinks],
   );
   // Deep links and edits may point beyond the first rendered page.
   useEffect(() => {
@@ -499,7 +526,8 @@ function Timeline(props: Props) {
       },
     );
     const change = (e: Event) => {
-      if ((e as CustomEvent).detail === projectId) setNote("AI 已提交事件，请刷新查看。刷新会保留当前表单。");
+      if ((e as CustomEvent).detail === projectId)
+        setNote("AI 已提交时间线更新，请刷新查看。刷新会保留当前表单。");
     };
     window.addEventListener("loreweave-timeline-changed", change);
     return () => {
@@ -511,6 +539,7 @@ function Timeline(props: Props) {
     if (busy || switching) return;
     // Reflect the requested check immediately without dimming the rest of the workspace.
     if (action?.type === "direct") setPendingDirect(!!action.enabled);
+    else if (action?.type === "directAnchors") setPendingAnchors(!!action.enabled);
     else setBusy(true);
     setFault("");
     setNote("");
@@ -532,7 +561,7 @@ function Timeline(props: Props) {
         }
         return;
       }
-      props.onSaved();
+      props.onSaved(action.type === "acceptAnchors");
       ask("");
       if (action.type === "save") {
         edit(undefined);
@@ -540,7 +569,9 @@ function Timeline(props: Props) {
         setSeed(undefined);
         if (
           panel === "pending" ||
-          !timelineRows(b.events, filters, layout, docs, collapsed).some((r) => r.event.id === b.selected)
+          !timelineRows(b.events, filters, layout, docs, collapsed, timeLinks).some(
+            (r) => r.event.id === b.selected,
+          )
         ) {
           reset();
           setLayout("story");
@@ -577,7 +608,7 @@ function Timeline(props: Props) {
         const index = data?.pending.findIndex((p) => p.id === action.id) ?? 0;
         choose(b.pending[Math.min(Math.max(index, 0), b.pending.length - 1)]?.id ?? "");
         pane.current?.scrollTo?.(0, 0);
-        if (!b.pending.length) {
+        if (!b.pending.length && !b.anchorProposals?.length) {
           reset();
           pickEvent(b.selected);
         }
@@ -586,6 +617,7 @@ function Timeline(props: Props) {
       setFault(String(e));
     } finally {
       setPendingDirect(undefined);
+      setPendingAnchors(undefined);
       setBusy(false);
     }
   }
@@ -604,9 +636,12 @@ function Timeline(props: Props) {
     screen: "如 序幕 · 夜景",
     comic: "如 第一话 · 故乡",
   };
-  const docIndex = new Map(docs.map((d) => [d.id, d]));
-  const people = new Map(board?.events.flatMap((e) => actors(e, docIndex)).map((a) => [a.key, a] as const));
-  const tags = unique(board?.events.flatMap((e) => e.tags) ?? []);
+  const docIndex = useMemo(() => new Map(docs.map((d) => [d.id, d])), [docs]);
+  const people = useMemo(
+    () => new Map(board?.events.flatMap((e) => actors(e, docIndex)).map((a) => [a.key, a] as const)),
+    [board, docIndex],
+  );
+  const tags = useMemo(() => unique(board?.events.flatMap((e) => e.tags) ?? []), [board]);
   const filterOptions = (key: keyof Filters, label: string, options: React.ReactNode) => (
     <select aria-label={label} value={filters[key]} onChange={(e) => filter({ [key]: e.target.value })}>
       <option value="">{label}</option>
@@ -619,21 +654,6 @@ function Timeline(props: Props) {
       ? clockName(filters.timelineId)
       : undefined;
   const previous = board?.events.find((e) => e.id === candidate?.event.id);
-  const active = docs.find((d) => d.id === activeId);
-  const [copyText, setCopy] = useState("");
-  const copy = async () => {
-    const text =
-      "请用 Loreweave MCP 整理项目 " +
-      projectId +
-      (active ? " 的文档 " + active.id + "《" + active.title + "》" : " 的近期正文") +
-      "。先用 list_events 和 get_timeline 查重，按需读取来源。只提取重要事件，区分回忆与实际发生时间，保留不确定信息。用 propose_events 批量提交，引用原文和版本，不修改正文。";
-    try {
-      await navigator.clipboard.writeText(text);
-      setNote("已复制请求，请发送给已连接的 AI 客户端。");
-    } catch {
-      setCopy(text);
-    }
-  };
   return (
     <dialog
       className="memory-center timeline"
@@ -662,7 +682,7 @@ function Timeline(props: Props) {
               }}
             >
               <Inbox size={15} />
-              待确认 {board.pending.length}
+              待确认 {board.pending.length + (board.anchorProposals?.length ?? 0)}
             </button>
             <button
               disabled={!!draft || !!clock || busy}
@@ -771,15 +791,13 @@ function Timeline(props: Props) {
             {panel !== "pending" && (
               <>
                 <div className="tl-bar tl-filters">
-                  {filterOptions(
-                    "timelineId",
-                    "全部时间线",
-                    board.clocks.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    )),
-                  )}
+                  <SearchSelect
+                    label="全部时间线"
+                    empty="全部时间线"
+                    value={filters.timelineId}
+                    options={board.clocks.map((c) => ({ id: c.id, label: c.name }))}
+                    change={(timelineId) => filter({ timelineId })}
+                  />
                   <label className="tl-search">
                     <Search size={15} />
                     <input
@@ -796,28 +814,34 @@ function Timeline(props: Props) {
                 </div>
                 {more && (
                   <div className="tl-more">
-                    {filterOptions(
-                      "person",
-                      "全部参与者",
-                      [...people.values()].map((a) => (
-                        <option key={a.key} value={a.key}>
-                          {a.label}
-                          {a.group ? " · 群体" : !a.id ? " · 未关联" : ""}
-                        </option>
-                      )),
-                    )}
-                    {filterOptions("tag", "全部标签", opts(tags))}
+                    <SearchSelect
+                      label="全部参与者"
+                      empty="全部参与者"
+                      value={filters.person}
+                      options={[...people.values()].map((a) => {
+                        const doc = docIndex.get(a.id);
+                        return doc
+                          ? { ...documentChoice(doc), id: a.key }
+                          : { id: a.key, label: a.label, detail: a.id ? "设定已删除" : "未关联" };
+                      })}
+                      change={(person) => filter({ person })}
+                    />
+                    <SearchSelect
+                      label="全部标签"
+                      empty="全部标签"
+                      value={filters.tag}
+                      options={tags.map((tag) => ({ id: tag, label: tag }))}
+                      change={(tag) => filter({ tag })}
+                    />
                     {filterOptions("progress", "未废弃", choices(stages))}
                     {filterOptions("importance", "全部级别", choices(levels))}
-                    {filterOptions(
-                      "documentId",
-                      "全部文档",
-                      docs.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.title}
-                        </option>
-                      )),
-                    )}
+                    <SearchSelect
+                      label="全部文档"
+                      empty="全部文档"
+                      value={filters.documentId}
+                      options={docs.map(documentChoice)}
+                      change={(documentId) => filter({ documentId })}
+                    />
                     {filterOptions(
                       "range",
                       "全部范围",
@@ -849,12 +873,50 @@ function Timeline(props: Props) {
             <div className="tl-scroll" ref={scroll}>
               {panel === "pending" ? (
                 <div className="tl-queue">
-                  {!candidate ? (
-                    <div className="tl-empty">
-                      <Inbox />
-                      <h2>没有待确认的事件</h2>
-                      <small>外部 AI 提交的候选会在这里集中显示。</small>
+                  {board.anchorProposals?.map((p) => (
+                    <div className="story-proposal" key={p.id}>
+                      <b>时间节点 · {docs.find((d) => d.id === p.documentId)?.title ?? "正文已删除"}</b>
+                      {p.items.map(({ stamp: s, blockIndex, offset, endBlockIndex, endOffset, excerpt }) => (
+                        <div key={s.id}>
+                          <strong>
+                            {s.name} ·{" "}
+                            {s.endOf
+                              ? "结束范围"
+                              : s.eventId
+                                ? s.value
+                                : s.mode === "day"
+                                  ? "第 " + s.value + " 天"
+                                  : s.value}{" "}
+                            {s.detail}
+                          </strong>
+                          <small>
+                            第 {blockIndex + 1} 块 · 字符 {offset}
+                            {endBlockIndex != null &&
+                              " 至第 " + (endBlockIndex + 1) + " 块 · 字符 " + endOffset}
+                          </small>
+                          <div>{excerpt}</div>
+                        </div>
+                      ))}
+                      <button disabled={busy} onClick={() => save({ type: "rejectAnchors", id: p.id })}>
+                        拒绝
+                      </button>
+                      <button
+                        disabled={busy}
+                        className="memory-primary"
+                        onClick={() => save({ type: "acceptAnchors", id: p.id })}
+                      >
+                        确认插入 {p.items.length} 项
+                      </button>
                     </div>
+                  ))}
+                  {!candidate ? (
+                    board.anchorProposals?.length ? null : (
+                      <div className="tl-empty">
+                        <Inbox />
+                        <h2>没有待确认的事件</h2>
+                        <small>外部 AI 提交的候选会在这里集中显示。</small>
+                      </div>
+                    )
                   ) : (
                     board.pending.map((p) => (
                       <button
@@ -979,6 +1041,12 @@ function Timeline(props: Props) {
                                 <MapPin size={13} /> {e.place}
                               </span>
                             )}
+                            {!source && timeLinks.has(e.id) && (
+                              <span>
+                                <Clock3 size={13} />
+                                {timeLinks.get(e.id)!.length} 处时间节点
+                              </span>
+                            )}
                             {!source && !!e.sources.length && (
                               <span>
                                 <BookOpen size={13} /> {e.sources.length} 处原文
@@ -1025,6 +1093,8 @@ function Timeline(props: Props) {
                   ...(clock.id && { id: clock.id }),
                   name: clock.name.trim(),
                   mode: clock.mode,
+                  ...(clock.color && { color: clock.color }),
+                  ...(clock.periods && { periods: clock.periods.map((s) => s.trim()).filter(Boolean) }),
                 })
               }
             />
@@ -1038,6 +1108,7 @@ function Timeline(props: Props) {
             >
               {draft ? (
                 <EventEditor
+                  projectId={projectId}
                   board={board}
                   docs={docs}
                   initial={draft}
@@ -1135,19 +1206,20 @@ function Timeline(props: Props) {
                         <label className="tl-check">
                           <input
                             type="checkbox"
+                            checked={pendingAnchors ?? board.directAnchors ?? false}
+                            onChange={(e) => save({ type: "directAnchors", enabled: e.target.checked })}
+                          />
+                          直接插入正文时间节点（仅完整读写）
+                        </label>
+                        <label className="tl-check">
+                          <input
+                            type="checkbox"
                             checked={pendingDirect ?? board.direct}
                             onChange={(e) => save({ type: "direct", enabled: e.target.checked })}
                           />
                           完整读写时允许直接写入正式事件
                         </label>
-                        <small>默认先审核。读写建议权限始终只生成候选。仅复制请求，不会自动调用模型。</small>
-                        <button onClick={copy}>
-                          <Copy size={14} />
-                          复制{active ? "本文" : ""}事件提取请求
-                        </button>
-                        {copyText && (
-                          <textarea readOnly value={copyText} onFocus={(e) => e.target.select()} />
-                        )}
+                        <small>默认先审核。读写建议权限始终只生成候选。</small>
                       </>
                     ) : panel === "view" ? (
                       <>
@@ -1190,6 +1262,11 @@ function Timeline(props: Props) {
                             item={current}
                             docs={docs}
                             source={anchor}
+                            timeLinks={panel === "browse" ? timeLinks.get(current.id) : undefined}
+                            locateTime={(point) => {
+                              pause();
+                              props.locateTime?.(point);
+                            }}
                             select={pickEvent}
                             locate={locate}
                           />

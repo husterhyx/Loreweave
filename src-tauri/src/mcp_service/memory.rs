@@ -215,6 +215,9 @@ impl Source {
             }
             reads::render(b, i, &mut text, &mut refs, true);
         }
+        // Anchors have their own scope-sensitive review dependency. Their presence
+        // alone does not invalidate source excerpts, memories or ordinary links.
+        refs.retain(|r|r.get("anchorId").is_none());
         let links = refs
             .iter()
             .filter_map(|r| r["targetId"].as_str().map(str::to_owned))
@@ -427,7 +430,7 @@ pub(crate) fn stale_memories(
         let m: Entry = serde_json::from_str(&row.map_err(err)?).map_err(err)?;
         let state = sources.state(&m)?;
         if matches!(state, "stale" | "missing") {
-            out.push(json!({"documentId":m.document_id,"status":"confirmed","sourceState":state,"text":m.text.chars().take(60).collect::<String>()}));
+            out.push(json!({"id":m.id,"kind":m.kind,"documentId":m.document_id,"status":"confirmed","sourceState":state,"text":m.text.chars().take(100).collect::<String>()}));
         }
     }
     Ok(out)
@@ -478,6 +481,23 @@ pub(crate) fn save_library(
                         return Err("请先复核变化的来源并编辑记忆".into());
                     }
                     confirm(&tx, &mut lib, &mut m)?;
+                }
+                // Linked events keep referring to this exact memory ID. A review
+                // can refresh its source, but must not fork or edit the event.
+                "confirmSource" if m.status == "confirmed" && m.kind == "event" => {
+                    if super::events::Board::load(&tx)?.linked(&m.id).is_none() {
+                        return Err("VERSION_CONFLICT: 事件关联已变化，请重新打开".into());
+                    }
+                    let source = Source::load(&tx, m.document_id.as_deref().ok_or("缺少来源文档")?)?
+                        .ok_or("来源文档已删除")?;
+                    if source.revision != string(&action, "sourceRevision")?
+                        || m.excerpt.as_ref().is_some_and(|q| !source.text.contains(q))
+                    {
+                        return Err("VERSION_CONFLICT: 原文版本或摘录已变化，请重新核对".into());
+                    }
+                    m.fingerprint = Some(source.fingerprint);
+                    m.source_revision = Some(source.revision);
+                    m.transition(&tx, "confirmed")?;
                 }
                 "archive" if matches!(m.status.as_str(), "candidate" | "confirmed") => {
                     m.transition(&tx, "archived")?

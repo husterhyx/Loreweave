@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, BookMarked, Check, FileText, History, Inbox, Plus, RefreshCw, Search, Settings2, X } from "lucide-react";
 import { kinds, libraryApi, projectTypes, statuses, validProfile, type Kind, type Library, type LibraryAction, type Memory, type Profile } from "../lib/memory";
+import { plainText } from "../lib/reviews";
 import type { ProjectDocument } from "../lib/project-api";
+import SearchSelect, { documentChoice } from "./SearchSelect";
 import "../styles/memory.css";
 
 export function ProfileFields({ value, change }: { value: Profile; change: (v: Profile) => void }) {
@@ -16,7 +18,7 @@ export function ProfileFields({ value, change }: { value: Profile; change: (v: P
 }
 
 export type LibraryTab = "all" | "current" | "pending" | "history" | "batch" | "profile";
-export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: string };
+export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: string; reviewMemoryId?: string };
 type Props = {
   projectId: string; projectName: string; documents: ProjectDocument[]; activeId: string | null;
   request: LibraryRequest; onClose: () => void; onSaved: () => void;
@@ -32,6 +34,7 @@ const auxiliary: Kind[] = ["summary", "event", "question"];
 
 export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onSource, onEvent }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
+  const focusId = request.reviewMemoryId;
   const [library, setLibrary] = useState<Library>();
   const [profile, setProfile] = useState<Profile>();
   const [tab, setTab] = useState(request.tab);
@@ -53,6 +56,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
   const findDoc = (id: string | null) => documents.find(d => d.id === id);
   const pending = entries.filter(m => m.status === "candidate").length;
   const visible = entries.filter(m => {
+    if (focusId) return m.id === focusId && m.status === "confirmed" && stale(m);
     if (tab === "pending") return m.status === "candidate";
     if (tab === "history") return ["archived","superseded"].includes(m.status);
     return m.status === "confirmed" && (tab !== "current" || m.documentId === activeId);
@@ -64,7 +68,13 @@ export default function MemoryCenter({ projectId, projectName, documents, active
     node.showModal();
     let disposed = false;
     void libraryApi.load(projectId).then(data => {
-      if (!disposed) { setLibrary(data); setProfile(data.profile); }
+      if (disposed) return;
+      setLibrary(data); setProfile(data.profile);
+      if (focusId) {
+        const m = data.entries.find(entry => entry.id === focusId && entry.status === "confirmed");
+        if (!m || !stale(m)) setNotice("这条记忆已更新，无需复核。");
+        else if (!m.event) edit(m);
+      }
     }, e => { if (!disposed) setError(String(e)); });
     function changed(event: Event) {
       if ((event as CustomEvent<string>).detail === projectId) setNotice("AI 已提交新资料，请点击右上角刷新。");
@@ -100,7 +110,9 @@ export default function MemoryCenter({ projectId, projectName, documents, active
     setEditing(m ?? "new"); setText(m?.text ?? ""); setTags(m?.tags.join("，") ?? "");
     setKind(m?.kind ?? suggested);
     setSource(m ? m.documentId ?? "" : tab === "current" ? activeId ?? "" : "");
-    setQuote(m && !stale(m) ? m.excerpt ?? "" : "");
+    const doc = m && findDoc(m.documentId);
+    const keepQuote = focusId && doc && m?.excerpt && plainText(doc.content).includes(m.excerpt);
+    setQuote(m && (!stale(m) || keepQuote) ? m.excerpt ?? "" : "");
     setError(""); setNotice(""); setPendingDelete(undefined);
     panel.current?.scrollTo?.(0, 0);
   }
@@ -118,16 +130,17 @@ export default function MemoryCenter({ projectId, projectName, documents, active
       replaces: parent?.id, replacesRevision: parent?.revision,
     } });
   }
+  const missingSummary = !!focusId && original?.kind === "summary" && !findDoc(original.documentId);
   const profileName = library && (library.profile.customName || projectTypes[library.profile.projectType]);
-  return <dialog ref={modal} aria-label="项目记忆" className="memory-center" onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
-    <header><BookMarked size={19}/><strong>项目记忆</strong><span title={projectName}>{projectName} · {profileName}</span>
-      <button title="刷新资料" disabled={busy} onClick={() => void update()}><RefreshCw size={15}/></button>
+  return <dialog ref={modal} aria-label={focusId ? "复核记忆" : "项目记忆"} className="memory-center" onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
+    <header><BookMarked size={19}/><strong>{focusId ? "复核记忆" : "项目记忆"}</strong><span title={projectName}>{projectName} · {profileName}</span>
+      {focusId ? <button disabled={busy} onClick={onClose}>返回本地检查</button> : <button title="刷新资料" disabled={busy} onClick={() => void update()}><RefreshCw size={15}/></button>}
       <button title="关闭" disabled={busy} onClick={onClose}><X size={18}/></button>
     </header>
-    <div className="memory-body">
-      <nav>{tabs.map(([id,label,Icon]) => <button key={id} disabled={busy || (id === "current" && !activeId)} aria-pressed={id === tab} onClick={() => switchTab(id)}>
+    <div className="memory-body" style={focusId ? {gridTemplateColumns:"minmax(0,1fr)"} : undefined}>
+      {!focusId && <nav>{tabs.map(([id,label,Icon]) => <button key={id} disabled={busy || (id === "current" && !activeId)} aria-pressed={id === tab} onClick={() => switchTab(id)}>
         <Icon size={15}/>{label}{id === "pending" && pending > 0 && <b>{pending}</b>}
-      </button>)}<small>仅保存在本机<br/>包含在项目备份中</small></nav>
+      </button>)}<small>仅保存在本机<br/>包含在项目备份中</small></nav>}
       <div className="memory-main" ref={panel}>
         {error && <p className="memory-alert" role="alert">{error}</p>}
         {notice && <small role="status">{notice}</small>}
@@ -144,36 +157,44 @@ export default function MemoryCenter({ projectId, projectName, documents, active
         </> : tab === "batch" ? <SummaryBatch projectId={projectId} documents={documents} entries={entries}/> : editing ? <>
           <h3>{original ? "复核并保存新版本" : "新建记忆"}</h3>
           {original && stale(original) && <p className="memory-alert">原文已变化或删除，请核对来源后再保存。{original.excerpt && "原摘录为“" + original.excerpt + "”"}</p>}
+          {missingSummary && <p>这篇文档已删除，摘要可以归档。归档后仍可在项目记忆的历史记录中查看。</p>}
+          {focusId && findDoc(source) && <details className="review-memory-source">
+            <summary>对照当前原文 · {findDoc(source)?.title}</summary>
+            <blockquote>{plainText(findDoc(source)!.content)}</blockquote>
+          </details>}
           <div className="memory-inputs">
             <label>类型<select value={kind} disabled={!!original} onChange={e => setKind(e.target.value as Kind)}>
               {Object.entries(kinds).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
             </select></label>
-            <label>来源<select value={source} disabled={original?.status === "confirmed" && kind === "summary" && !!findDoc(source)} onChange={e => { setSource(e.target.value); setQuote(""); }}>
-              <option value="">{requiresSource ? "请选择来源文档" : "项目通用"}</option>
-              {source && !findDoc(source) && <option value={source}>原文已删除</option>}
-              {documents.map(d => <option key={d.id} value={d.id}>{d.title}</option>)}
-            </select></label>
+            <label>来源<SearchSelect label="来源" value={source}
+              disabled={missingSummary || (original?.status === "confirmed" && kind === "summary" && !!findDoc(source))}
+              empty={requiresSource ? "请选择来源文档" : "项目通用"} missing="原文已删除"
+              options={documents.map(documentChoice)} change={id => { setSource(id); setQuote(""); }} />
+            </label>
           </div>
           {quote && <blockquote>{quote}<button onClick={() => setQuote("")}>移除摘录</button></blockquote>}
           {parent && <details><summary>将替代当前版本，旧内容保留在历史记录中</summary><p>{parent.text}</p></details>}
           {Array.from(text).length > 1200 && <p className="memory-alert">所选内容超过 1200 字，请先精简后再保存。</p>}
           <label>内容<textarea autoFocus rows={6} value={text} placeholder="记录创作结论、原因或尚待解决的问题" onChange={e => setText(e.target.value)}/></label>
           <label>主题标签<input placeholder="用逗号分隔，例如员工，结局" value={tags} onChange={e => setTags(e.target.value)}/></label>
-          <div className="memory-actions"><button onClick={() => {setEditing(null); setError("");}}>取消</button>
+          <div className="memory-actions">
+            {focusId && original && <button disabled={busy} onClick={()=>void update({type:"archive",id:original.id})}>归档这条记忆</button>}
+            <button disabled={busy} onClick={() => {if(focusId) onClose(); else {setEditing(null); setError("");}}}>取消</button>
             <button disabled={busy || !text.trim() || Array.from(text).length > 1200 || (requiresSource && !findDoc(source))} className="memory-primary" onClick={saveDraft}>保存并确认</button></div>
         </> : <>
-          <div className="memory-tools">
+          {!focusId && <div className="memory-tools">
             <label><Search size={15}/><input type="search" placeholder="搜索内容、标签或文档" value={query} onChange={e => setQuery(e.target.value)}/></label>
             <select aria-label="筛选记忆类型" value={filter} onChange={e => setFilter(e.target.value)}>
               <option value="">所有类型</option>{Object.entries(kinds).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
             </select>
             <button disabled={busy} className="memory-primary" onClick={() => edit()}><Plus size={15}/>新建记忆</button>
-          </div>
+          </div>}
           {tab === "current" && <div className="memory-actions"><strong>{findDoc(activeId)?.title}</strong>
             <button onClick={() => edit(undefined, "summary")}>写摘要</button><button onClick={() => edit(undefined,"event")}>记事件</button></div>}
           {tab === "pending" && <small>确认后才会用于写作上下文。确认待解决问题会将它保留为问题。</small>}
-          {!visible.length && <div className="memory-empty"><BookMarked size={28}/><b>{query || filter ? "没有匹配的记忆" : tab === "pending" ? "暂无待确认资料" : tab === "history" ? "暂无历史版本" : "这里还没有记忆"}</b>
+          {!focusId && !visible.length && <div className="memory-empty"><BookMarked size={28}/><b>{query || filter ? "没有匹配的记忆" : tab === "pending" ? "暂无待确认资料" : tab === "history" ? "暂无历史版本" : "这里还没有记忆"}</b>
             {(tab === "all" || tab === "current") && <small>可以新建记忆，也可以在编辑器中选中文字后添加。</small>}</div>}
+          {focusId && visible[0]?.event && <p>这条记忆已关联时间线。核对后可以保留关联并确认来源，事件内容不会改变。若不再需要这条记忆，可以将它归档。</p>}
           {visible.map(m => {
             const doc = findDoc(m.documentId);
             const prior = entries.find(p => p.id === m.replaces);
@@ -182,11 +203,18 @@ export default function MemoryCenter({ projectId, projectName, documents, active
                 <span>{m.author === "mcp" ? "外部 AI" : "作者"} · {new Date(m.updatedAt).toLocaleDateString()}</span>
                 {stale(m) && <strong>{m.sourceState === "missing" ? "来源已删除" : "原文已变化"} · 待复核</strong>}
               </div>
-              {m.event ? <><p>{m.event.title} {m.event.start&&" · "+m.event.start}</p><details><summary>查看原始记忆</summary><p>{m.text}</p></details></>:<p>{m.text}</p>}
+              {focusId && m.event && <>
+                <p>{m.text}</p>
+                {doc && <details className="review-memory-source" open><summary>对照当前原文 · {doc.title}</summary><blockquote>{plainText(doc.content)}</blockquote></details>}
+                {doc && m.excerpt && !plainText(doc.content).includes(m.excerpt) && <p className="memory-alert">当前原文已不包含原摘录，无法直接确认来源。</p>}
+              </>}
+              {m.event ? <><p>{m.event.title} {m.event.start&&" · "+m.event.start}</p>{!focusId && <details><summary>查看原始记忆</summary><p>{m.text}</p></details>}</>:<p>{m.text}</p>}
               {!!m.tags.length && <small>{m.tags.map(t => "#" + t).join("  ")}</small>}
               {m.excerpt && <blockquote>{m.excerpt}</blockquote>}
               {prior && <details><summary>查看{m.status === "candidate" ? "拟替代的内容" : "上一版"}</summary><p>{prior.text}</p></details>}
               <div className="memory-actions">
+                {focusId && m.event && doc?.revision && (!m.excerpt || plainText(doc.content).includes(m.excerpt)) &&
+                  <button className="memory-primary" disabled={busy} onClick={()=>void update({type:"confirmSource",id:m.id,sourceRevision:doc.revision!})}>确认来源仍适用</button>}
                 {onEvent&&m.kind==="event"&&m.status==="confirmed"&&<button disabled={busy} onClick={()=>onEvent(m)}>{m.event?"查看时间线":"转为或关联事件"}</button>}
                 {doc && <button className="memory-source" title={doc.title} onClick={() => onSource(doc.id, stale(m) ? undefined : m.excerpt ?? undefined)}>{doc.title}<ArrowUpRight size={13}/></button>}
                 {pendingDelete === m.id ? <><span>确定永久删除？</span><button onClick={() => setPendingDelete(undefined)}>取消</button>

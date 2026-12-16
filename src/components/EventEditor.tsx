@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
-import { Plus, X } from "lucide-react";
-import { matchesSetting, typeLabel } from "../lib/settings";
+import { useEffect, useMemo, useState } from "react";
+import { Copy, GitBranch, ListTree, Plus, X } from "lucide-react";
+import { matchesSetting } from "../lib/settings";
+import SearchSelect, { documentChoice, type Choice } from "./SearchSelect";
 import type { ProjectDocument } from "../lib/project-api";
 import {
   blank,
+  dateLabel,
   eventInput,
   levels,
   stages,
   roles,
-  links,
   modes,
   type Board,
   type StoryEvent,
@@ -44,7 +45,7 @@ function BindingRow({
   index = 0,
 }: {
   value: Binding;
-  options: ProjectDocument[];
+  options: Choice[];
   change: (v: Binding) => void;
   remove?: () => void;
   place?: boolean;
@@ -52,13 +53,6 @@ function BindingRow({
 }) {
   const selected = options.find((d) => d.id === value.id);
   const missing = value.id && !selected;
-  const sorted = options
-    .slice()
-    .sort(
-      (a, b) =>
-        Number(matchesSetting(b, value.name)) - Number(matchesSetting(a, value.name)) ||
-        a.title.localeCompare(b.title, "zh"),
-    );
   return (
     <div>
       <div className="lw-binding">
@@ -67,30 +61,27 @@ function BindingRow({
           maxLength={120}
           value={value.name}
           required={!!value.id}
-          placeholder={place ? "地点名称" : value.id ? "事件中的称谓" : "输入称谓或直接选择"}
+          placeholder={place ? "地点名称" : "事件中的称谓"}
           onChange={(e) => change({ ...value, name: e.target.value })}
         />
-        <select
-          aria-label={place ? "关联地点" : "关联参与者 " + (index + 1)}
+        <SearchSelect
+          linked
+          label={place ? "关联地点" : "关联参与者 " + (index + 1)}
+          placeholder={place ? "搜索地点" : "搜人物或群体"}
+          options={options}
           value={value.id}
-          onChange={(e) => {
-            const id = e.target.value;
+          empty="仅保留文字"
+          missing="待重新关联"
+          prefer={value.name}
+          change={(id) => {
             const target = options.find((d) => d.id === id);
             change({
               id,
               name:
-                target && (!value.name.trim() || selected?.title === value.name) ? target.title : value.name,
+                target && (!value.name.trim() || selected?.label === value.name) ? target.label : value.name,
             });
           }}
-        >
-          <option value="">仅保留文字</option>
-          {missing && <option value={value.id}>待重新关联</option>}
-          {sorted.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.title} · {typeLabel(d)}
-            </option>
-          ))}
-        </select>
+        />
         {remove && (
           <button type="button" title="移除此参与者" onClick={remove}>
             <X size={14} />
@@ -101,7 +92,172 @@ function BindingRow({
     </div>
   );
 }
+type RelationKind = StoryEvent["relations"][number]["kind"];
+const relationLabels: Record<RelationKind, string> = {
+  before: "本事件早于所选事件",
+  after: "本事件晚于所选事件",
+  same: "两件事同时发生",
+  parallel: "两件事跨线对应",
+  causes: "本事件导致所选事件",
+};
+const relationTags: Record<RelationKind, string> = {
+  before: "早于",
+  after: "晚于",
+  same: "同时",
+  parallel: "跨线",
+  causes: "导致",
+};
+
+function EventRelations({
+  draft,
+  options,
+  patch,
+}: {
+  draft: StoryEvent;
+  options: Choice[];
+  patch: (values: Partial<StoryEvent>) => void;
+}) {
+  const [target, setTarget] = useState("");
+  const [kind, setKind] = useState<RelationKind>("after");
+  const { parentId, relations } = draft;
+  const byId = useMemo(() => new Map(options.map((e) => [e.id, e])), [options]);
+  const duplicate = relations.some((r) => r.target === target && r.kind === kind);
+  return (
+    <details className="tl-relations">
+      <summary>
+        父事件与先后关系
+        <span>
+          {[parentId && "已设父事件", relations.length ? relations.length + " 条关系" : ""]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+      </summary>
+      {!options.length && !parentId && !relations.length ? (
+        <small>还没有其他事件。再创建一个事件后，就可以设置父事件和先后关系。</small>
+      ) : (
+        <>
+          <div className="tl-relation-heading">
+            <ListTree size={15} />
+            <b>父事件</b>
+            {parentId ? (
+              <button type="button" onClick={() => patch({ parentId: "" })}>
+                设为独立事件
+              </button>
+            ) : (
+              <span>独立事件</span>
+            )}
+          </div>
+          <SearchSelect
+            label="父事件"
+            placeholder="搜索父事件"
+            empty="独立事件"
+            options={options}
+            value={parentId}
+            change={(parentId) => patch({ parentId })}
+          />
+          <div className="tl-relation-heading">
+            <GitBranch size={15} />
+            <b>事件关系</b>
+          </div>
+          <SearchSelect
+            label="关联事件"
+            placeholder="搜索关联事件"
+            empty={target ? "清除选择" : undefined}
+            options={options}
+            value={target}
+            change={setTarget}
+          />
+          <div className="tl-relation-actions">
+            <select
+              aria-label="关系类型"
+              value={kind}
+              onChange={(e) => setKind(e.target.value as RelationKind)}
+            >
+              {choices(relationLabels)}
+            </select>
+            <button
+              type="button"
+              className="memory-primary"
+              aria-label="添加事件关系"
+              disabled={!byId.has(target) || duplicate}
+              onClick={() => {
+                patch({ relations: [...relations, { target, kind }] });
+                setTarget("");
+              }}
+            >
+              <Plus size={14} /> 添加
+            </button>
+          </div>
+          {duplicate && <small role="status">已添加这条关系。</small>}
+          {relations.map((r, i) => {
+            const event = byId.get(r.target);
+            return (
+              <div className="tl-relation-item" key={r.kind + ":" + r.target}>
+                <span title={relationLabels[r.kind]}>{relationTags[r.kind]}</span>
+                <div>
+                  <b>{event?.label ?? "原事件已不可用"}</b>
+                  <small>{event?.detail}</small>
+                </div>
+                <button
+                  type="button"
+                  aria-label="移除关系"
+                  title={"移除与「" + (event?.label ?? "原事件") + "」的关系"}
+                  onClick={() => patch({ relations: relations.filter((_, j) => j !== i) })}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            );
+          })}
+        </>
+      )}
+    </details>
+  );
+}
+
+function ExtractionRequest({ projectId, active }: { projectId: string; active?: ProjectDocument }) {
+  const [state, setState] = useState<"idle" | "copied" | "manual">("idle");
+  const text =
+    "请用 Loreweave MCP 整理项目 " +
+    projectId +
+    (active ? " 的文档 " + active.id + "《" + active.title + "》" : " 的近期正文") +
+    "。先用 list_events 和 get_timeline 查重，按需读取来源。只提取重要事件，区分回忆与实际发生时间，保留不确定信息。用 propose_events 批量提交，引用原文和版本，不修改正文。";
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setState("copied");
+    } catch {
+      setState("manual");
+    }
+  }
+  return (
+    <div className="tl-extraction">
+      <button type="button" onClick={copy}>
+        <Copy size={14} />
+        复制{active ? "本文" : ""}事件提取请求
+      </button>
+      <small role="status">
+        {state === "copied"
+          ? "已复制，请发送给已连接的 AI 客户端。"
+          : state === "manual"
+            ? "无法自动复制，请手动复制下方请求。"
+            : "仅复制请求，不会自动调用 AI。"}
+      </small>
+      {state === "manual" && (
+        <textarea
+          aria-label="事件提取请求"
+          rows={4}
+          readOnly
+          value={text}
+          onFocus={(e) => e.target.select()}
+        />
+      )}
+    </div>
+  );
+}
+
 type Props = {
+  projectId: string;
   board: Board;
   docs: ProjectDocument[];
   initial: StoryEvent;
@@ -114,6 +270,7 @@ type Props = {
   save: (action: Record<string, unknown>) => void;
 };
 export default function EventEditor({
+  projectId,
   board,
   docs,
   initial,
@@ -148,32 +305,47 @@ export default function EventEditor({
     return item;
   }
   const [draft, set] = useState(() => seed(initial));
-  const timelineSelect = useRef<HTMLSelectElement>(null);
   useEffect(() => {
     if (!createdTimelineId) return;
     set((d) => ({ ...d, timelineId: createdTimelineId }));
-    timelineSelect.current?.focus();
+    document.getElementById("event-timeline")?.focus();
   }, [createdTimelineId]);
   const [people, setPeople] = useState(() => initialBindings(draft));
-  const candidates = docs.filter(
-    (d) => d.kind === "setting" && (d.setting?.base === "character" || d.setting?.base === "group"),
-  );
+  const { candidates, places } = useMemo(() => {
+    const candidates: Choice[] = [],
+      places: Choice[] = [];
+    for (const d of docs) {
+      if (d.kind !== "setting") continue;
+      const base = d.setting?.base;
+      if (base === "character" || base === "group") candidates.push(documentChoice(d));
+      if (base === "place") places.push(documentChoice(d));
+    }
+    const names = new Intl.Collator("zh", { numeric: true });
+    const byName = (a: Choice, b: Choice) => names.compare(a.label, b.label);
+    return { candidates: candidates.sort(byName), places: places.sort(byName) };
+  }, [docs]);
+  const used = new Set(people.map((p) => p.id));
   const linked = people.flatMap((a) =>
     a.id ? [{ id: a.id, name: a.name.trim() }] : split(a.name).map((name) => ({ name, id: "" })),
   );
   const [tags, setTags] = useState(draft.tags.join("、"));
   const [docQuery, setDocQuery] = useState("");
-  const [target, setTarget] = useState("");
-  const [relation, setRelation] = useState<keyof typeof links>("after");
+  const [showDocs, setShowDocs] = useState(false);
   const patch = (v: Partial<StoryEvent>) => set((d) => ({ ...d, ...v }));
   const clock = board.clocks.find((c) => c.id === draft.timelineId) ?? board.clocks[0];
   const outdated = !!draft.id && board.events.find((e) => e.id === draft.id)?.revision !== draft.revision;
-  const events = board.events.filter((e) => e.id !== draft.id);
-  const options = events.map((e) => (
-    <option key={e.id} value={e.id}>
-      {e.title} · {board.clocks.find((c) => c.id === e.timelineId)?.name}
-    </option>
-  ));
+  const events = useMemo(() => {
+    const clocks = new Map(board.clocks.map((c) => [c.id, c]));
+    return board.events.map((e) => {
+      const line = clocks.get(e.timelineId);
+      return {
+        id: e.id,
+        label: e.title,
+        detail: [line?.name, dateLabel(e, line)].filter(Boolean).join(" · "),
+      };
+    });
+  }, [board]);
+  const options = useMemo(() => events.filter((e) => e.id !== draft.id), [events, draft.id]);
   const selection = !!request?.selection;
   const changeAnchor = (index: number, values: Partial<Anchor>) =>
     patch({ sources: draft.sources.map((s, i) => (i === index ? { ...s, ...values } : s)) });
@@ -222,6 +394,7 @@ export default function EventEditor({
         </button>
       </div>
       <fieldset disabled={busy}>
+        {!draft.id && <ExtractionRequest key={activeId} projectId={projectId} active={active} />}
         {outdated && (
           <div role="alert" className="tl-notice">
             原事件已有新版本或被删除，草稿已保留。
@@ -244,24 +417,18 @@ export default function EventEditor({
             <blockquote>{request?.selection || memory?.text}</blockquote>
             <label>
               {memory ? "关联关键事件记忆" : "将选区加入"}
-              <select
+              <SearchSelect
+                label={memory ? "关联关键事件记忆" : "将选区加入"}
+                options={events}
+                empty="＋ 创建新事件"
                 value={draft.id}
-                onChange={(e) => {
-                  const item = seed(
-                    board.events.find((x) => x.id === e.target.value) ?? blank(initial.timelineId),
-                  );
+                change={(id) => {
+                  const item = seed(board.events.find((x) => x.id === id) ?? blank(initial.timelineId));
                   set(item);
                   setTags(item.tags.join("、"));
                   setPeople(initialBindings(item));
                 }}
-              >
-                <option value="">＋ 创建新事件</option>
-                {board.events.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    {x.title}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
           </>
         )}
@@ -282,18 +449,13 @@ export default function EventEditor({
             <Plus size={13} />
             新建时间线
           </button>
-          <select
-            ref={timelineSelect}
+          <SearchSelect
             id="event-timeline"
+            label="所属时间线"
             value={draft.timelineId}
-            onChange={(e) => patch({ timelineId: e.target.value })}
-          >
-            {board.clocks.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} · {modes[c.mode]}
-              </option>
-            ))}
-          </select>
+            options={board.clocks.map((c) => ({ id: c.id, label: c.name, detail: modes[c.mode] }))}
+            change={(timelineId) => patch({ timelineId })}
+          />
         </div>
         <div className="tl-pair">
           {clock.mode !== "order" && time("start")}
@@ -310,7 +472,11 @@ export default function EventEditor({
         <div className="lw-binding-list">
           <div className="lw-field-head">
             <b>参与者</b>
-            <button type="button" onClick={() => setPeople([...people, { name: "", id: "" }])}>
+            <button
+              type="button"
+              aria-label="添加参与者"
+              onClick={() => setPeople([...people, { name: "", id: "" }])}
+            >
               <Plus size={14} /> 添加
             </button>
           </div>
@@ -319,17 +485,17 @@ export default function EventEditor({
               key={i}
               value={a}
               index={i}
-              options={candidates.filter((d) => d.id === a.id || !people.some((x) => x.id === d.id))}
+              options={candidates.filter((d) => d.id === a.id || !used.has(d.id))}
               change={(v) => setPeople(people.map((b, j) => (j === i ? v : b)))}
               remove={people.length > 1 ? () => setPeople(people.filter((_, j) => j !== i)) : undefined}
             />
           ))}
-          <small>可选人物或群体，事件中保留原称谓。未关联时可用顿号分隔多人。</small>
+          <small>右侧可搜名称、别名或类型。关联后保留左侧称谓。只写文字时可用顿号分隔多人。</small>
           <b>地点</b>
           <BindingRow
             place
             value={{ name: draft.place, id: draft.placeId ?? "" }}
-            options={docs.filter((d) => d.kind === "setting" && d.setting?.base === "place")}
+            options={places}
             change={(v) => patch({ place: v.name, placeId: v.id })}
           />
         </div>
@@ -393,51 +559,7 @@ export default function EventEditor({
             />
           </label>
         </details>
-        <details>
-          <summary>父事件与先后关系 · {draft.relations.length}</summary>
-          <label>
-            父事件
-            <select value={draft.parentId} onChange={(e) => patch({ parentId: e.target.value })}>
-              <option value="">独立事件</option>
-              {options}
-            </select>
-          </label>
-          {draft.relations.map((r, i) => (
-            <div className="tl-line" key={i}>
-              {links[r.kind]} · {events.find((x) => x.id === r.target)?.title}
-              <button
-                type="button"
-                aria-label="移除关系"
-                onClick={() => patch({ relations: draft.relations.filter((_, j) => j !== i) })}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          ))}
-          <label>
-            此事件与另一事件的关系
-            <select value={relation} onChange={(e) => setRelation(e.target.value as keyof typeof links)}>
-              {choices(links)}
-            </select>
-          </label>
-          <div className="tl-line">
-            <select aria-label="关联事件" value={target} onChange={(e) => setTarget(e.target.value)}>
-              <option value="">选择事件</option>
-              {options}
-            </select>
-            <button
-              type="button"
-              disabled={!target || draft.relations.some((r) => r.target === target && r.kind === relation)}
-              onClick={() => {
-                patch({ relations: [...draft.relations, { target, kind: relation }] });
-                setTarget("");
-              }}
-            >
-              <Plus size={14} />
-              添加
-            </button>
-          </div>
-        </details>
+        <EventRelations key={draft.id} draft={draft} options={options} patch={patch} />
         <details open={selection || undefined}>
           <summary>原文来源 · {draft.sources.length}</summary>
           {draft.sources.map((s, i) => (
@@ -488,7 +610,7 @@ export default function EventEditor({
             </button>
           )}
         </details>
-        <details>
+        <details onToggle={(e) => setShowDocs(e.currentTarget.open)}>
           <summary>关联设定、文档与 Flag · {draft.documentIds.length}</summary>
           <input
             type="search"
@@ -498,25 +620,26 @@ export default function EventEditor({
             onChange={(e) => setDocQuery(e.target.value)}
           />
           <div className="tl-docs">
-            {docs
-              .filter((d) => matchesSetting(d, docQuery))
-              .map((d) => (
-                <label key={d.id}>
-                  <input
-                    type="checkbox"
-                    checked={draft.documentIds.includes(d.id)}
-                    onChange={(e) =>
-                      patch({
-                        documentIds: e.target.checked
-                          ? [...draft.documentIds, d.id]
-                          : draft.documentIds.filter((id) => id !== d.id),
-                      })
-                    }
-                  />
-                  {d.kind === "flag" ? "⚑ " : ""}
-                  {d.title}
-                </label>
-              ))}
+            {showDocs &&
+              docs
+                .filter((d) => matchesSetting(d, docQuery))
+                .map((d) => (
+                  <label key={d.id}>
+                    <input
+                      type="checkbox"
+                      checked={draft.documentIds.includes(d.id)}
+                      onChange={(e) =>
+                        patch({
+                          documentIds: e.target.checked
+                            ? [...draft.documentIds, d.id]
+                            : draft.documentIds.filter((id) => id !== d.id),
+                        })
+                      }
+                    />
+                    {d.kind === "flag" ? "⚑ " : ""}
+                    {d.title}
+                  </label>
+                ))}
           </div>
         </details>
       </fieldset>

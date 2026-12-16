@@ -69,3 +69,15 @@ for (const line of reviews) {
     return {budget, tokens:count(first), docs:first.documents.length, total:first.total, omitted:first.omittedDetails, repeat:count(repeat), us};
   }));
 }
+
+const timelines = lines.filter(line => line.startsWith("MCP_EVENTS="));
+if (timelines.length !== 2) throw new Error("缺少时间线样本");
+for (const line of timelines) {
+  const {count,saveUs,reports} = JSON.parse(line.slice("MCP_EVENTS=".length));
+  console.log(count+" 个事件，首次存储 "+saveUs+" 微秒");
+  console.table(Object.entries(reports).map(([budget,r])=>{
+    const n = x => encoding.encode(JSON.stringify(x), [], []).length;
+    if(!r.repeat.unchanged || r.changed.unchanged || n(r.first)>Number(budget) || n(r.changed)>Number(budget)) throw new Error("时间线预算或摘要校验失败");
+    return {budget,first:n(r.first),repeat:n(r.repeat),changed:n(r.changed),items:r.first.items.length,omitted:r.first.omittedDetails,queryUs:r.queryUs,updateUs:r.updateUs};
+  }));
+}

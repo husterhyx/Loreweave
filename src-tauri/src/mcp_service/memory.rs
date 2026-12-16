@@ -34,7 +34,7 @@ const AUTO: &[&str] = &["summary", "event", "question"];
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Profile {
-    project_type: String,
+    pub(super) project_type: String,
     #[serde(default)]
     custom_name: String,
     #[serde(default)]
@@ -81,7 +81,7 @@ impl Profile {
         .map_err(err)?;
         Ok(())
     }
-    fn load(c: &Connection) -> Result<Self> {
+    pub(super) fn load(c: &Connection) -> Result<Self> {
         let raw: Option<String> = c
             .query_row(
                 "SELECT data FROM project_profile WHERE singleton=1",
@@ -169,8 +169,10 @@ impl Library {
     fn view(&self, c: &Connection) -> Result<Value> {
         let mut sources = Sources::new(c);
         let mut v = json!(self);
+        let board=super::events::Board::load(c)?;
         v["revision"] = json!(doc::hash(&v));
         for (i, m) in self.entries.iter().enumerate() {
+            if let Some(event)=board.linked(&m.id){v["entries"][i]["event"]=event;}
             v["entries"][i]["sourceState"] = json!(sources.state(m)?);
             v["entries"][i]["revision"] = json!(m.revision());
         }
@@ -544,6 +546,7 @@ pub(super) fn read(id: &str, args: &Value, name: &str) -> Result<Value> {
     if name == "get_context" {
         return context::build(&c, &lib, args);
     }
+    let board=super::events::Board::load(&c)?;
     let mut sources = Sources::new(&c);
     let q = args["query"].as_str().unwrap_or("").to_lowercase();
     let mut items = vec![];
@@ -572,6 +575,7 @@ pub(super) fn read(id: &str, args: &Value, name: &str) -> Result<Value> {
         let mut item = json!({"id":e.id,"kind":e.kind,"status":e.status,"text":e.text,"tags":e.tags,"author":e.author,
             "revision":e.revision(),"replaces":e.replaces,"documentId":e.document_id,"sourceState":sources.state(e)?,
             "sourceRevision":e.source_revision,"excerpt":e.excerpt});
+        if let Some(event)=board.linked(&e.id){item["event"]=event;}
         item.as_object_mut()
             .unwrap()
             .retain(|_, v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));

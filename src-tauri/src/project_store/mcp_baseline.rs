@@ -158,6 +158,7 @@ pub(super) fn check_example_reads() {
             mcp_service::memory::benchmark(ID, first["document"]["id"].as_str().unwrap(), 12);
         println!("MCP_CONTEXT={contexts}");
         mcp_service::reviews::tests::benchmark(ID);
+    mcp_service::events::tests::benchmark(ID, if ID == "mcp-scale-fixture" {1000} else {12});
         let report = json!({
             "tools": [mcp_service::tools()],
             "list_documents": [list],
@@ -204,6 +205,7 @@ fn benchmark_lookup() {
     let contexts = mcp_service::memory::benchmark(ID, "doc-0999", 1000);
     println!("MCP_CONTEXT={contexts}");
     mcp_service::reviews::tests::benchmark(ID);
+    mcp_service::events::tests::benchmark(ID, if ID == "mcp-scale-fixture" {1000} else {12});
     let args = json!({"projectId":ID,"documentId":"doc-0999","mode":"text"});
     let measure = |f: &dyn Fn()| {
         f();

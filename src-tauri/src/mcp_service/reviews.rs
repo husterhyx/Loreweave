@@ -179,14 +179,14 @@ fn excerpt(a: &Value, source: &Source) -> Result<String> {
     }
     Ok(q.into())
 }
-fn unique(text: &str, q: &str) -> Option<usize> {
+pub(super) fn unique(text: &str, q: &str) -> Option<usize> {
     if q.is_empty() {
         return None;
     }
     let i = text.find(q)?;
     (text.rfind(q) == Some(i)).then_some(i)
 }
-fn context(text: &str, q: &str) -> (String, String) {
+pub(super) fn context(text: &str, q: &str) -> (String, String) {
     let Some(i) = unique(text, q) else {
         return Default::default();
     };
@@ -205,9 +205,11 @@ struct Index<'a> {
     sources: BTreeMap<String, Option<Source>>,
     memories: BTreeMap<String, Vec<Value>>,
     global: String,
+    events: BTreeMap<String, Vec<Value>>,
 }
 impl<'a> Index<'a> {
     fn new(c: &'a Connection) -> Result<Self> {
+        let board = super::events::Board::load(c)?;
         let mut memories = BTreeMap::<String, Vec<Value>>::new();
         for m in memory::snapshot(c)?["entries"]
             .as_array()
@@ -215,6 +217,10 @@ impl<'a> Index<'a> {
             .flatten()
             .filter(|m| m["status"] == "confirmed")
         {
+            if m["kind"] == "event" && board.linked(m["id"].as_str().unwrap_or_default()).is_some()
+            {
+                continue;
+            }
             let key = m["documentId"].as_str().unwrap_or_default();
             // Tagged, unbound memories are available via get_context for a specific topic.
             if key.is_empty()
@@ -231,6 +237,7 @@ impl<'a> Index<'a> {
         Ok(Self {
             c,
             sources: BTreeMap::new(),
+            events: board.dependencies(),
             global: doc::hash(&json!(memories.get(""))),
             memories,
         })
@@ -281,6 +288,9 @@ impl<'a> Index<'a> {
         }
         for key in links {
             let hash = self.get(&key)?.map(|s| s.fingerprint.clone());
+            if let Some(events) = self.events.get(&key) {
+                deps.push(json!(events));
+            }
             deps.push(json!([key, hash, self.memories.get(&key)]))
         }
         Ok(doc::hash(&json!(deps)))
@@ -504,6 +514,7 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let mut out = json!({"check":check,"scope":if selection.is_empty(){"document"}else{"selection"},
         "total":queue.len(),"documents":[],"omittedDetails":0,"estimatedTokens":9999,"digest":"0".repeat(64)});
     let mut details = vec![];
+    let mut seen_events = BTreeSet::new();
     let mut count = 0;
     for (id, state) in queue.iter().skip(offset).take(20) {
         let s = index.source(id)?;
@@ -526,6 +537,11 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
             details.push(("reviews", t.compact(index.stale(t)?)));
         }
         for key in std::iter::once(id).chain(links.iter()) {
+            for event in index.events.get(key).into_iter().flatten() {
+                if seen_events.insert(event["eventId"].to_string()) {
+                    details.push(("events", event.clone()));
+                }
+            }
             if let Some(src) = index.get(key)? {
                 if key != id {
                     details.push(("evidence", json!({"documentId":key,"title":src.title})))
@@ -688,6 +704,7 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
         sources: BTreeMap::new(),
         memories: BTreeMap::new(),
         global: String::new(),
+        events: BTreeMap::new(),
     };
     let mut rows = vec![];
     for t in b.threads.iter().rev() {

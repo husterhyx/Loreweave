@@ -1,5 +1,6 @@
 pub(crate) mod changes;
 mod reads;
+pub(crate) mod events;
 pub(crate) mod reviews;
 pub(crate) mod memory;
 
@@ -84,7 +85,9 @@ fn validate_arguments(schema: &Value, value: &Value) -> Result<()> {
         }
         for (key, v) in o {
             if let Some(s) = schema["properties"].get(key) {
-                validate_arguments(s, v)?;
+                validate_arguments(s, v).map_err(|error| {
+                    error.replacen("INVALID_ARGUMENT: ", &format!("INVALID_ARGUMENT: {key}: "), 1)
+                })?;
             } else if schema["additionalProperties"] == false {
                 return Err(format!("INVALID_ARGUMENT: unexpected parameter {key}"));
             }
@@ -109,7 +112,7 @@ pub fn is_write(name: &str) -> bool {
             | "read_document"
             | "read_documents"
             | "get_changes"
-            | "get_context" | "list_memories" | "list_reviews" | "get_review_context"
+            | "list_events" | "get_timeline" | "get_context" | "list_memories" | "list_reviews" | "get_review_context"
             | "search_documents"
             | "get_references"
             | "list_recovery"
@@ -124,6 +127,9 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
         ("get_review_context","Review queue by check (default consistency). Optional documentId/excerpt or changedOnly. Read omitted evidence on demand. Never marks complete.",vec!["projectId"]),
+        ("list_events","Filter story events, or fetch one eventId with sources. Defaults to confirmed non-discarded events.",vec!["projectId"]),
+        ("get_timeline","Ordered events by clock and person. changesOnly + knownDigest may return changed rows to replace by eventId.",vec!["projectId"]),
+        ("propose_events","Up to 10 new events (title) or patches (eventId,expectedRevision). Sources need documentId and sourceRevision. Pending unless direct writes enabled.",vec!["projectId","operationId","items"]),
         ("list_reviews","Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
         ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
@@ -186,10 +192,12 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         properties.insert("view".into(),json!({"type":"string","enum":["compact","full"]}));
         memory::schema(name,&mut properties);
         reviews::schema(name,&mut properties);
+        events::schema(name,&mut properties);
         let optional:&[&str]=match name {
+            "list_events"|"get_timeline"=> &["eventId","timelineId","person","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
             "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
             "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
-            "get_context"=> &["task","focusDocumentIds","query","maxTokens","knownDigest"],
+            "get_context"=> &["eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
             "list_directories" => &["offset","limit"],
@@ -213,7 +221,7 @@ fn permission(id: &str, name: &str) -> Result<()> {
     }
     match r.settings.projects.get(id).map(String::as_str) {
         Some("write") => Ok(()),
-        Some("suggest") if matches!(name,"submit_review"|"propose_memory") => Ok(()),
+        Some("suggest") if matches!(name,"submit_review"|"propose_memory"|"propose_events") => Ok(()),
         Some("read" | "suggest") if !is_write(name) => Ok(()),
         _ => Err("PERMISSION_DENIED: project is not authorized for this operation".into()),
     }
@@ -230,7 +238,7 @@ pub fn snapshot(id: &str) -> Result<Value> {
     let c = store::open_database(id)?;
     let library = memory::snapshot(&c)?;
     let reviews = reviews::snapshot(&c)?;
-    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews}))
+    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews,"timeline":events::snapshot(&c)?}))
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
@@ -346,6 +354,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         }
         return match name {
             "get_context" | "list_memories" => memory::read(id,args,name),
+            "list_events" | "get_timeline" => events::read(&store::open_database(id)?,args,name),
             "list_reviews" | "get_review_context" => reviews::read(&store::open_database(id)?,args,name),
             "get_changes" => changes::query(id, args),
             _ => reads::execute(name, id, args),
@@ -420,7 +429,7 @@ fn write(name: &str, args: &Value) -> Result<Value> {
         if before.is_null() {
             return Err("NOT_FOUND: project".into());
         }
-        if !matches!(name,"propose_memory"|"submit_review") {
+        if !matches!(name,"propose_memory"|"submit_review"|"propose_events") {
             let actual = if let Some(did) = args["documentId"].as_str() {
                 document(id, did)?.revision
             } else {
@@ -516,7 +525,7 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review") {
+    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review"|"propose_events") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
@@ -544,6 +553,10 @@ fn mutate_database(
         "propose_memory" => {
             let restricted = crate::mcp::runtime().lock().settings.projects.get(id).is_none_or(|p| p != "write");
             result["items"] = memory::propose(&tx, a, restricted)?;
+        }
+        "propose_events" => {
+            let direct = crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p| p == "write");
+            result["items"] = events::propose(&tx, a, direct)?;
         }
         "submit_review" => result["items"] = reviews::submit(&tx, a)?,
         "create_directory" => {
@@ -885,6 +898,9 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
             .ok_or("RECOVERY_CONFLICT: interrupted operation can only be recovered as a copy")?;
         let expected: Value = serde_json::from_str(&after).map_err(err)?;
         let mut actual = current.clone();
+        if expected.get("timeline").is_none() {
+            if let Some(o) = actual.as_object_mut() { o.remove("timeline"); }
+        }
         if expected.get("reviews").is_none() {
             if let Some(o) = actual.as_object_mut() { o.remove("reviews"); }
         }
@@ -950,6 +966,7 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
             d["content"].as_str().unwrap_or(""),
         )?;
     }
+    if let Some(timeline) = before.get("timeline") { events::restore(&tx, timeline)?; }
     if let Some(reviews) = before.get("reviews") { reviews::restore(&tx, reviews)?; }
     if let Some(library) = before.get("library") {
         memory::restore(&tx, library)?;
@@ -1151,6 +1168,7 @@ pub fn exercise_mcp() {
     .starts_with("CURSOR_INVALID"));
     memory::exercise(&p.id, did, &hidden.id);
     reviews::tests::exercise(&p.id, &hidden.id);
+    events::tests::exercise(&p.id, &hidden.id);
     drop(_guard);
     crate::mcp::exercise_http(&p.id);
 }

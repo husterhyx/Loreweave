@@ -79,11 +79,16 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         docs.push(json!({"documentId":id,"title":s.title,"revision":s.revision}));
     }
     let keywords = terms(&query);
+    let board = crate::mcp_service::events::Board::load(c)?;
+    let events = board.context(c, &focus, &linked, &keywords, args["eventId"].as_str())?;
     let mut ranked = vec![];
     let mut stale = 0;
     let mut conflict_keys = BTreeMap::<String, Vec<&str>>::new();
     let mut polarity = BTreeMap::<String, (Option<&str>, Option<&str>)>::new();
     for m in lib.entries.iter().filter(|m| m.status == "confirmed") {
+        if m.kind == "event" && board.linked(&m.id).is_some() {
+            continue;
+        }
         let direct = m
             .document_id
             .as_deref()
@@ -174,24 +179,42 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     let mut omitted = 0;
     let mut seen = BTreeSet::new();
     let mut first_skipped = None;
+    let mut next_event = None;
     // Keep rules and evidence whole. Reserve space for a follow-up identifier.
     let mut append = |key: &str, item: Value| {
         if out.get(key).is_none() {
             out[key] = json!([])
         }
         out[key].as_array_mut().unwrap().push(item);
-        if !fits(&out, limit.saturating_sub(60)) {
+        if !fits(
+            &out,
+            limit.saturating_sub(if key == "events" || next_event.is_some() {
+                95
+            } else {
+                60
+            }),
+        ) {
             let a = out[key].as_array_mut().unwrap();
             let skipped = a.pop().unwrap();
             if a.is_empty() {
                 out.as_object_mut().unwrap().remove(key);
             }
             omitted += 1;
+            if key == "events" && next_event.is_none() {
+                next_event = Some(skipped["eventId"].clone());
+            }
             if first_skipped.is_none() && skipped["id"].is_string() {
                 first_skipped = Some(skipped["id"].clone())
             }
         }
     };
+    let mut events = events.into_iter().peekable();
+    if events
+        .peek()
+        .is_some_and(|e| e["eventId"] == args["eventId"])
+    {
+        append("events", events.next().unwrap());
+    }
     for ids in conflicts {
         append("conflicts", json!(ids));
     }
@@ -200,6 +223,9 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     }
     if !lib.profile.brief.is_empty() {
         append("guidance", json!(&lib.profile.brief))
+    }
+    for e in events {
+        append("events", e);
     }
     for (_, _, m) in ranked {
         if !seen.insert((&m.kind, &m.text, &m.document_id)) {
@@ -214,6 +240,9 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     out["omitted"] = json!(omitted);
     if let Some(id) = first_skipped {
         out["nextMemoryId"] = id;
+    }
+    if let Some(id) = next_event {
+        out["nextEventId"] = id;
     }
     let digest = doc::hash(&out);
     if args["knownDigest"] == digest {

@@ -20,6 +20,7 @@ export type Profile = {
 export const initialProfile: Profile = { projectType: "general", customName: "", brief: "", autoAccept: [], modules: {} };
 export const validProfile = (p: Profile) => p.projectType !== "custom" || !!p.customName.trim();
 export type Memory = {
+  event?: { eventId:string; title:string; start?:string };
   id: string;
   status: keyof typeof statuses;
   kind: Kind;

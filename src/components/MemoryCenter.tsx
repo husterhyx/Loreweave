@@ -20,6 +20,7 @@ export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: stri
 type Props = {
   projectId: string; projectName: string; documents: ProjectDocument[]; activeId: string | null;
   request: LibraryRequest; onClose: () => void; onSaved: () => void;
+  onEvent?: (m:Memory)=>void;
   onSource: (id: string, excerpt?: string) => void;
 };
 const tabs = [
@@ -29,7 +30,7 @@ const tabs = [
 const stale = (m: Memory) => m.sourceState === "stale" || m.sourceState === "missing";
 const auxiliary: Kind[] = ["summary", "event", "question"];
 
-export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onSource }: Props) {
+export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onSource, onEvent }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
   const [library, setLibrary] = useState<Library>();
   const [profile, setProfile] = useState<Profile>();
@@ -55,7 +56,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
     if (tab === "pending") return m.status === "candidate";
     if (tab === "history") return ["archived","superseded"].includes(m.status);
     return m.status === "confirmed" && (tab !== "current" || m.documentId === activeId);
-  }).filter(m => (!filter || m.kind === filter) && [m.text, ...m.tags, findDoc(m.documentId)?.title ?? ""]
+  }).filter(m => (!filter || m.kind === filter) && [m.event?.title??"",m.text, ...m.tags, findDoc(m.documentId)?.title ?? ""]
     .some(s => s.toLowerCase().includes(query.trim().toLowerCase()))).sort((a,b) => b.updatedAt - a.updatedAt);
 
   useEffect(() => {
@@ -135,7 +136,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
           <h3>项目类型与创作说明</h3>
           <ProfileFields value={profile} change={setProfile}/>
           <h3>自动接受外部 AI 提交的资料</h3>
-          <small>仅适用于完整读写权限。读写建议提交的资料始终待确认。未勾选的资料需手动确认，不会自动请求 AI。</small>
+          <small>仅适用于完整读写权限。读写建议提交的资料始终待确认。此处的关键事件只影响记忆。时间线事件需在「时间线 → 管理」单独设置。</small>
           <div className="memory-options">{auxiliary.map(k => <label key={k}>
             <input type="checkbox" checked={profile.autoAccept.includes(k)} onChange={e => setProfile({ ...profile, autoAccept: e.target.checked ? [...profile.autoAccept,k] : profile.autoAccept.filter(t => t !== k) })}/>{kinds[k]}
           </label>)}</div>
@@ -181,16 +182,17 @@ export default function MemoryCenter({ projectId, projectName, documents, active
                 <span>{m.author === "mcp" ? "外部 AI" : "作者"} · {new Date(m.updatedAt).toLocaleDateString()}</span>
                 {stale(m) && <strong>{m.sourceState === "missing" ? "来源已删除" : "原文已变化"} · 待复核</strong>}
               </div>
-              <p>{m.text}</p>
+              {m.event ? <><p>{m.event.title} {m.event.start&&" · "+m.event.start}</p><details><summary>查看原始记忆</summary><p>{m.text}</p></details></>:<p>{m.text}</p>}
               {!!m.tags.length && <small>{m.tags.map(t => "#" + t).join("  ")}</small>}
               {m.excerpt && <blockquote>{m.excerpt}</blockquote>}
               {prior && <details><summary>查看{m.status === "candidate" ? "拟替代的内容" : "上一版"}</summary><p>{prior.text}</p></details>}
               <div className="memory-actions">
+                {onEvent&&m.kind==="event"&&m.status==="confirmed"&&<button disabled={busy} onClick={()=>onEvent(m)}>{m.event?"查看时间线":"转为或关联事件"}</button>}
                 {doc && <button className="memory-source" title={doc.title} onClick={() => onSource(doc.id, stale(m) ? undefined : m.excerpt ?? undefined)}>{doc.title}<ArrowUpRight size={13}/></button>}
                 {pendingDelete === m.id ? <><span>确定永久删除？</span><button onClick={() => setPendingDelete(undefined)}>取消</button>
                   <button disabled={busy} className="memory-alert" onClick={() => void update({ type:"delete",id:m.id })}>确定删除</button></> : <>
                   {m.status === "candidate" && <button disabled={busy || stale(m)} className="memory-primary" onClick={() => void update({ type:"accept",id:m.id })}><Check size={14}/>确认</button>}
-                  <button disabled={busy} onClick={() => edit(m)}>{tab === "history" ? "另存为新记忆" : "编辑"}</button>
+                  {!m.event&&<button disabled={busy} onClick={() => edit(m)}>{tab === "history" ? "另存为新记忆" : "编辑"}</button>}
                   {tab !== "history" && <button disabled={busy} onClick={() => void update({ type:"archive",id:m.id })}>{m.status === "candidate" ? "拒绝" : "归档"}</button>}
                   <button disabled={busy} onClick={() => setPendingDelete(m.id)}>删除</button>
                 </>}

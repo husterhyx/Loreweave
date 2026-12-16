@@ -918,6 +918,9 @@ pub fn exercise_local_replica() {
     crate::mcp_service::memory::save_library(p.id.clone(),memory["revision"].as_str().unwrap().into(),
         json!({"type":"add","draft":{"kind":"summary","text":"本地专属摘要","documentId":doc.id,"sourceRevision":rev}})).unwrap();
     crate::mcp_service::reviews::save_review(p.id.clone(),json!({"type":"add","documentId":doc.id,"sourceRevision":rev,"text":"本地专属批注"})).unwrap();
+    let timeline = crate::mcp_service::events::project_timeline(p.id.clone()).unwrap();
+    crate::mcp_service::events::save_timeline(p.id.clone(), timeline["revision"].as_str().unwrap().into(),
+        json!({"type":"save","event":{"title":"本地专属事件","sources":[{"documentId":doc.id,"sourceRevision":rev}]}})).unwrap();
     let checkpoint = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let mut remote = original.clone();
     remote.operation_id = uuid::Uuid::new_v4().to_string();
@@ -934,6 +937,10 @@ pub fn exercise_local_replica() {
     let board = crate::mcp_service::reviews::project_reviews(p.id.clone()).unwrap();
     assert_eq!(board["threads"][0]["text"],"本地专属批注");
     assert_eq!(board["threads"][0]["stale"],true);
+    let timeline = crate::mcp_service::events::project_timeline(p.id.clone()).unwrap();
+    assert_eq!(timeline["events"][0]["title"],"本地专属事件");
+    assert_eq!(timeline["events"][0]["sources"][0]["state"],"stale");
+    assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属事件")));
     assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属批注")));
     assert!(s.all().unwrap().iter().all(|e|!e.payload.to_string().contains("本地专属摘要")));
     let changes = crate::mcp_service::execute("get_changes", &json!({"projectId":p.id,"cursor":checkpoint["cursor"]})).unwrap();

@@ -13,7 +13,7 @@ const settingsId = '0307e83c-3f95-4d7f-8909-dcd5829588d4';
 const faqId = '848fd3aa-b192-4848-9b71-c77e3c415d29';
 function save(id, content) {
   const serialized = JSON.stringify({ type: 'doc', content });
-  db.prepare('UPDATE documents SET content=?, updated_at=? WHERE id=? AND content<>?').run(serialized, '2026-12-15 00:00:00', id, serialized);
+  db.prepare('UPDATE documents SET content=?, updated_at=? WHERE id=? AND content<>?').run(serialized, '2026-12-16 00:00:00', id, serialized);
   db.prepare('DELETE FROM document_references WHERE source_document_id=?').run(id);
   const targets = new Set();
   function walk(node) {
@@ -56,7 +56,7 @@ try {
     h('MCP 能做什么'),
     p('Loreweave 内置本机 MCP 服务，让 Codex 等 AI 客户端读取、搜索和编辑获授权的项目，也能管理目录、引用和 Flag。MCP 默认关闭，仅在 Loreweave 运行时提供服务。'),
     h('一、启用与授权'),
-    p('打开「应用设置 → AI 功能」，启用 MCP，检查服务运行状态。按项目选择权限。只读适合检索和检查，读写建议仅允许提交审阅意见、回复、检查记录与待确认记忆，完整读写允许直接保存修改。'),
+    p('打开「应用设置 → AI 功能」，启用 MCP，检查服务运行状态。按项目选择权限。只读适合检索和检查，读写建议仅允许提交审阅意见、回复、检查记录、待确认记忆与候选事件，完整读写允许直接保存修改。'),
     h('二、复制客户端配置'),
     p('在设置页直接复制 Codex TOML 或通用 JSON 配置，其中包含当前服务地址和 Token。将配置加入对应客户端的 MCP 配置文件，重新加载连接。JSON 适用于支持 Streamable HTTP 和自定义请求头的客户端，不同客户端的入口可能不同。'),
     p('连接配置包含访问凭据，不要公开或提交到仓库。重置 Token 后，旧配置将失效，需要重新复制配置并连接。云同步 Token 与 MCP Token 是不同用途的凭据。'),
@@ -79,11 +79,22 @@ try {
     p('「本地检查」可开关保存后的轻提示和编辑器标记。查看失效引用、Flag 铺垫或回收状态、待复核记忆，均无需 AI。'),
     p('在「请求 AI 审阅」中选范围和检查方向，复制请求并发给已连接的客户端。选区、当前文档、增量或全项目审阅均由作者发起。增量范围包括未检查的内容。'),
     p('点击批注定位原文和证据，查看整篇对比，逐条编辑后接受、拒绝或撤销。遇到重复文字、复杂格式或版本变化请手动核对。标记刻意安排后可在下一次讨论中追溯。'),
+    h('八、事件与时间线'),
+    p('打开侧栏「时间线」，点「新建事件」。只填名称就能保存。选中正文点「事」可新建事件，或选择已有事件，追加主要来源、回忆、提及或补充说明。来源待复核时请核对摘录。'),
+    p('「故事顺序」按故事中的时间排列，「叙述顺序」按原文位置排列。同一事件在不同章节出现多次时，选叙述顺序即可逐处回看。「事件层级」可展开子事件，「人物对照」每列一个事件，勾表示该行人物参与了这件事。点勾或标题可查看详情。'),
+    p('浏览时点右上角 × 或按 Esc，可暂时收起时间线。点事件的相关资料或原文来源可直接跳转到文档。再点侧栏「时间线」就能接着查看刚才的事件，筛选和滚动位置都会保留。文档有改动时点「刷新」核对来源。切换项目或退出应用后会结束本次查看。'),
+    p('点顶部「新建时间线」，可选择公历、相对天数、自定义纪年、纯事件顺序或自由描述。创建后自动切换到新时间线。相对天数填整数。不同时间线之间可关联事件，程序不会推算时差。'),
+    p('在「管理」中点击时间线名称可查看事件，点「编辑」可改名或调整时间表达。编辑时仍可从顶部新建时间线，未保存的修改会保留。写事件时也可以在「所属时间线」旁新建时间线，点「创建并选用」即可继续写事件。'),
+    p('同一个世界的主线和支线可以共享时间线。为事件添加标签，筛选后点「保存视图」。删除视图会保留事件。在项目记忆中可将已确认的关键事件转为或关联到时间线事件。'),
+    p('在「管理」中复制事件提取请求，发给外部 AI。「待确认」按时间顺序列出候选，详情底部始终可确认或拒绝。允许直接写入正式事件需要完整读写权限并在这里单独开启。日常操作不调用 AI，时间线随完整备份保存，暂不参与云同步。'),
     url('完整 MCP 工具与配置说明', 'https://github.com/husterhyx/Loreweave/blob/main/docs/mcp.md'),
   ]);
   const settings = JSON.parse(db.prepare('SELECT content FROM documents WHERE id=?').get(settingsId).content).content;
   settings[0] = p('应用设置用于调整显示、写作、本地备份、云同步和 AI 接入。界面偏好自动保存在本机；云同步需要点击「保存配置」，MCP 以设置页显示的运行状态与授权为准。');
   const pos = settings.findIndex(n => textOf(n) === '关于与更新');
+  if (pos >= 0 && textOf(settings[pos + 1]).includes('自动检查更新')) {
+    settings[pos + 1] = p('开启「自动检查更新」后，安装版启动时最多每 24 小时检查一次。只有 GitHub 正式版高于当前版本时才会提示更新。开发模式下可手动检查。检查更新不会上传项目内容。');
+  }
   // Replace the addendum on subsequent runs instead of duplicating it.
   const existing = settings.findIndex(n => textOf(n) === '云同步与 AI 接入');
   if (existing >= 0) settings.splice(existing, pos - existing);

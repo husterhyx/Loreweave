@@ -5,7 +5,7 @@ export type OutlineItem = { index: number; level: 1 | 2; title: string };
 export const DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT = 180;
 
 export function compareVersions(left: string, right: string) {
-  const parse = (version: string) => version.replace(/^v/i, "").split(/[.+-]/).map((part) => Number.parseInt(part, 10) || 0);
+  const parse = (version: string) => version.trim().replace(/^v/i, "").split("+", 1)[0].split(/[.-]/).map((part) => Number.parseInt(part, 10) || 0);
   const leftParts = parse(left);
   const rightParts = parse(right);
   const length = Math.max(leftParts.length, rightParts.length);

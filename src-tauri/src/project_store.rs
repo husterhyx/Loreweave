@@ -253,7 +253,8 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
         connection.execute("INSERT INTO schema_migrations (version) VALUES ('006-directories')", []).map_err(|error| error.to_string())?;
     }
     connection.execute_batch(include_str!("../migrations/007_project_memory.sql")).map_err(|e| e.to_string())?;
-    connection.execute_batch(include_str!("../migrations/008_reviews.sql")).map_err(|e| e.to_string())
+    connection.execute_batch(include_str!("../migrations/008_reviews.sql")).map_err(|e| e.to_string())?;
+    connection.execute_batch(include_str!("../migrations/009_timeline.sql")).map_err(|e| e.to_string())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;

@@ -1,3 +1,6 @@
+import Timeline from "../components/Timeline";
+import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
+import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
 import { useReviews } from "../lib/reviews";
 import { MessageSquareText } from "lucide-react";
@@ -303,6 +306,11 @@ const AUTO_BACKUP_LAST_RUN_KEY = "loreweave.auto-backup-last-run";
 const UPDATE_CHECK_LAST_RUN_KEY = "loreweave.update-check-last-run";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/husterhyx/Loreweave/releases/latest";
+async function readAppVersion() {
+  const version = (await getVersion()).trim();
+  if (!/^v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/i.test(version)) throw new Error("当前应用版本号无效");
+  return version;
+}
 function updatePublishedLabel(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "发布日期未知" : date.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
@@ -380,6 +388,10 @@ export default function App() {
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
+  const [timelineSession, setTimelineSession] = useState<TimelineSession | null>(null);
+  useEffect(() => {
+    setTimelineSession(current => current?.projectId === project?.id ? current : null);
+  }, [project?.id]);
   const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string} | null>(null);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
@@ -452,7 +464,7 @@ export default function App() {
   });
   const [themeClock, setThemeClock] = useState(() => Date.now());
   const [projectsRootPath, setProjectsRootPath] = useState("");
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState<string | null>(null);
   const [autoUpdateCheck, setAutoUpdateCheck] = useState(() => localStorage.getItem("loreweave.auto-update-check") !== "false");
   const [lastUpdateCheck, setLastUpdateCheck] = useState(() => Number(localStorage.getItem(UPDATE_CHECK_LAST_RUN_KEY)) || 0);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -510,7 +522,11 @@ export default function App() {
           .catch(error => setStatus(String(error)));
       });
       if (disposed) preflight(); else removers.push(preflight);
-      const changed = await listen<{ reviewOnly?: boolean; memoryOnly?: boolean; projectId?: string }>("loreweave-mcp-changed", e => {
+      const changed = await listen<{ timelineOnly?:boolean; reviewOnly?: boolean; memoryOnly?: boolean; projectId?: string }>("loreweave-mcp-changed", e => {
+        if(e.payload.timelineOnly && e.payload.projectId){
+          window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:e.payload.projectId}));
+          return;
+        }
         if (e.payload.reviewOnly && e.payload.projectId) {
           window.dispatchEvent(new CustomEvent("loreweave-review-changed", { detail: e.payload.projectId }));
           return;
@@ -770,11 +786,18 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [themeMode]);
   useEffect(() => {
-    void getVersion().then(setAppVersion).catch(() => undefined);
+    let active = true;
+    void readAppVersion().then(version => {
+      if (active) setAppVersion(version);
+    }).catch(() => {
+      if (!active) return;
+      setAppVersion("");
+      setUpdateCheckError("未能读取当前应用版本，请点击「检查更新」重试");
+    });
+    return () => { active = false; };
   }, []);
   useEffect(() => {
-    const isDevelopmentServer = window.location.hostname === "127.0.0.1" && window.location.port === "1420";
-    if (isDevelopmentServer || !autoUpdateCheck || Date.now() - lastUpdateCheck < UPDATE_CHECK_INTERVAL_MS) return;
+    if (import.meta.env.DEV || !appVersion || !autoUpdateCheck || Date.now() - lastUpdateCheck < UPDATE_CHECK_INTERVAL_MS) return;
     void checkForUpdates(false);
   }, [appVersion, autoUpdateCheck, lastUpdateCheck]);
   useEffect(() => {
@@ -1195,11 +1218,27 @@ export default function App() {
       if (project?.id === id) setStatus("AI 已提交项目记忆，可在项目记忆中查看");
       void createAutomaticBackup(id);
     }
+    const timelineChanged=(event:Event)=>{
+      const id=(event as CustomEvent<string>).detail;
+      if(project?.id===id)setStatus("AI 已提交事件，可在时间线中查看");
+      void createAutomaticBackup(id);
+    };
+    window.addEventListener("loreweave-timeline-changed",timelineChanged);
     const reviewChanged = (event:Event) => void createAutomaticBackup((event as CustomEvent<string>).detail);
     window.addEventListener("loreweave-review-changed", reviewChanged);
     window.addEventListener("loreweave-memory-changed", memoryChanged);
-    return () => { window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
+    return () => { window.removeEventListener("loreweave-timeline-changed",timelineChanged); window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
   });
+  async function openTimeline(request?: TimelineRequest) {
+    if(!project)return;
+    try{
+      await flushPendingSave();
+      await settleLocalWrites();
+      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
+      setMemoryRequest(null);
+      setTimelineSession(current => openTimelineSession(current, project.id, request));
+    }catch(e){setStatus(String(e))}
+  }
   async function openReviews(selection?:string, reviewId?:string) {
     if (!project) return;
     try {
@@ -1914,10 +1953,12 @@ export default function App() {
     localStorage.setItem("loreweave.auto-update-check", String(value));
   }
   async function checkForUpdates(manual = true) {
-    if (checkingForUpdates) return;
+    if (checkingForUpdates || appVersion === null) return;
     setCheckingForUpdates(true);
     setUpdateCheckError("");
     try {
+      const currentVersion = appVersion || await readAppVersion();
+      if (!appVersion) setAppVersion(currentVersion);
       const response = await fetch(GITHUB_LATEST_RELEASE_URL, {
         headers: { Accept: "application/vnd.github+json" },
         cache: "no-store",
@@ -1936,12 +1977,13 @@ export default function App() {
       }
       if (!response.ok) throw new Error(`更新服务返回 ${response.status}`);
       const release = await response.json() as { tag_name?: string; name?: string; html_url?: string; published_at?: string; body?: string; prerelease?: boolean; draft?: boolean };
-      const version = release.tag_name?.replace(/^v/i, "").trim();
-      if (!version || !release.html_url || release.draft || release.prerelease) throw new Error("暂时没有可用的正式版更新");
+      const version = release.tag_name?.trim().replace(/^v/i, "");
+      if (!version || !/^\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(version) || !release.html_url || release.draft || release.prerelease) throw new Error("暂时没有可用的正式版更新");
       const checkedAt = Date.now();
       setLastUpdateCheck(checkedAt);
       localStorage.setItem(UPDATE_CHECK_LAST_RUN_KEY, String(checkedAt));
-      if (compareVersions(version, appVersion) > 0) {
+      const comparison = compareVersions(version, currentVersion);
+      if (comparison > 0) {
         const nextUpdate = { version, title: release.name?.trim() || `Loreweave ${version}`, url: release.html_url, publishedAt: release.published_at ?? "", notes: release.body?.trim() || "本次发布未提供更新说明" };
         setUpdateInfo(nextUpdate);
         setUpdateNoticeOpen(true);
@@ -1949,7 +1991,7 @@ export default function App() {
         setUpdateInfo(null);
         if (manual) {
           if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
-          setNotification("当前已是最新版本");
+          setNotification(comparison < 0 ? `当前版本 ${currentVersion} 高于最新正式版 ${version}，无需更新` : "当前已是最新版本");
           notificationTimer.current = window.setTimeout(() => setNotification(null), 2800);
         }
       }
@@ -2072,6 +2114,9 @@ export default function App() {
           <button onClick={() => openDocumentDialog()}><Plus size={15} aria-hidden />新建文档</button>
           <button className="memory-launcher" onClick={() => void openMemory({ tab: "all" })}><BookMarked size={14} aria-hidden />项目记忆</button>
         </div>
+        <button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
+          <GitCommitVertical size={15} />时间线
+        </button>
         <button className="review-launch" onClick={() => void openReviews()}>
           <MessageSquareText size={14} aria-hidden />审阅中心
           <ReviewCounts model={reviews} />
@@ -2389,6 +2434,7 @@ export default function App() {
               </div>
               <p className="meta">◷　{displayUpdatedAt(active.updatedAt)}</p>
               <RichEditor
+                onEvent={selection=>void openTimeline({selection})}
                 onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
                 onRemember={selection => void openMemory({ tab: "current", selection })}
                 documentId={active.id}
@@ -2435,6 +2481,7 @@ export default function App() {
           </header>
           {active ? (
             <>
+              <button className="memory-inspector-link" onClick={()=>void openTimeline({documentId:active.id})}>{active.kind==="setting"?"相关事件与人物经历":"本文事件"}<span>›</span></button>
               <button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>本文记忆与摘要 <span>›</span></button>
               {outlineItems.length > 0 && <section className="document-outline">
                 <h2>☷　文档大纲 <small>{outlineItems.length}</small></h2>
@@ -2538,9 +2585,9 @@ export default function App() {
                 </div>}
                 {settingsTab === "about" && <>
                   <div className="settings-panel-heading"><b>关于与更新</b><p>更新检查只会读取当前版本、系统平台与发布信息，不会上传你的项目内容</p></div>
-                  <div className="settings-info-card about-version-card"><b>Loreweave {appVersion}</b><small>当前安装的应用版本</small></div>
-                  <label className="settings-row"><span><b>自动检查更新</b><small>启动应用后最多每 24 小时检查一次 GitHub 正式发布版本</small></span><input type="checkbox" checked={autoUpdateCheck} onChange={(event) => updateAutoUpdateCheck(event.target.checked)} /></label>
-                  <div className="update-check-row"><span>{lastUpdateCheck ? `上次检查：${new Date(lastUpdateCheck).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", year: "numeric", month: "2-digit", day: "2-digit" })}` : "尚未检查更新"}</span><button disabled={checkingForUpdates} onClick={() => void checkForUpdates(true)}>{checkingForUpdates ? "正在检查…" : "检查更新"}</button></div>
+                  <div className="settings-info-card about-version-card"><b>Loreweave {appVersion === null ? "正在读取版本…" : appVersion || "版本未知"}</b><small>当前安装的应用版本</small></div>
+                  <label className="settings-row"><span><b>自动检查更新</b><small>{import.meta.env.DEV ? "开发模式下仅手动检查更新" : "启动应用后最多每 24 小时检查一次 GitHub 正式发布版本"}</small></span><input type="checkbox" checked={autoUpdateCheck} onChange={(event) => updateAutoUpdateCheck(event.target.checked)} /></label>
+                  <div className="update-check-row"><span>{lastUpdateCheck ? `上次检查：${new Date(lastUpdateCheck).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", year: "numeric", month: "2-digit", day: "2-digit" })}` : "尚未检查更新"}</span><button disabled={checkingForUpdates || appVersion === null} onClick={() => void checkForUpdates(true)}>{checkingForUpdates ? "正在检查…" : "检查更新"}</button></div>
                   {updateInfo && <div className="settings-info-card update-available-card"><b>发现新版本 {updateInfo.version}</b><small>{updatePublishedLabel(updateInfo.publishedAt)}</small><button onClick={() => setUpdateNoticeOpen(true)}>查看更新说明</button></div>}
                   {updateCheckError && <p className="update-check-error">检查更新失败：{updateCheckError}</p>}
                   <div className="settings-info-card about-links"><b>项目与反馈</b><small>问题反馈、版本记录和安装程序均发布在 GitHub Releases</small><button onClick={() => void openUrl("https://github.com/husterhyx/Loreweave")}>打开 Loreweave GitHub 仓库</button></div>
@@ -2673,6 +2720,18 @@ export default function App() {
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
+      {timelineSession?.projectId === project.id && (
+        <Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
+          docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={activeId}
+          request={timelineSession.request} paused={timelineSession.paused}
+          ready={() => !mcpBusyRef.current()} close={() => setTimelineSession({ ...timelineSession, paused: true })}
+          onSaved={() => void createAutomaticBackup(project.id)}
+          locate={(id, q) => {
+            navigateToDocument(id, { preview: false });
+            if (q) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: q, exact: true });
+          }}
+        />
+      )}
       {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} model={reviews} documents={documents} activeId={activeId}
         ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
         locate={(id, excerpt) => {
@@ -2694,6 +2753,7 @@ export default function App() {
         }}/>}
       {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
         documents={documents} activeId={activeId} request={memoryRequest}
+        onEvent={m=>void openTimeline(m.event?{eventId:m.event.eventId}:{memory:m})}
         onClose={() => setMemoryRequest(null)} onSaved={() => { reviews.reload(); void createAutomaticBackup(project.id); }}
         onSource={(id, excerpt) => {
           setMemoryRequest(null);

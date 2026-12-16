@@ -2,11 +2,12 @@
 mod tests;
 
 use super::{doc, err, flag_occurrences, metadata, page, store, string, Result};
+use crate::setting::{self, Hit};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-const COLUMNS: &str = "id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at";
+const COLUMNS: &str = store::DOCUMENT_COLUMNS;
 const MAX_BYTES: usize = 64 * 1024;
 
 pub(super) fn lookup(c: &Connection, id: &str) -> Result<Option<store::Document>> {
@@ -30,36 +31,81 @@ fn bounds(args: &Value) -> (usize, usize) {
     )
 }
 
+const FILTER:&str="(?1 IS NULL OR kind=?1) AND (?2 IS NULL OR (kind='setting' AND (COALESCE(json_extract((SELECT profile FROM setting_profiles WHERE document_id=documents.id),'$.base'),'general')=?2 OR json_extract((SELECT profile FROM setting_profiles WHERE document_id=documents.id),'$.custom')=?2)))";
+fn describe(item: &mut Value, profile: Option<&crate::setting::Profile>, args: &Value) {
+    if item["kind"] != "setting"
+        || (args["view"] == "compact"
+            && args.get("settingType").is_none()
+            && args["includeSummary"] != true)
+    {
+        return;
+    }
+    item["settingType"] = json!(profile.map_or("general", |p| if p.custom.is_empty() {
+        &p.base
+    } else {
+        &p.custom
+    }));
+    if let Some(p) = profile {
+        if !p.custom.is_empty() {
+            item["base"] = json!(p.base);
+        }
+        if args["includeSummary"] == true {
+            item["summary"] = json!(p.summary);
+        }
+    }
+}
 fn list(c: &Connection, args: &Value) -> Result<Value> {
     let compact = args["view"] == "compact";
     let kind = args["kind"].as_str();
+    let filter = crate::setting::filter(c, args)?;
     let (offset, limit) = bounds(args);
     let total: usize = c
         .query_row(
-            "SELECT count(*) FROM documents WHERE ?1 IS NULL OR kind=?1",
-            [kind],
+            &format!("SELECT count(*) FROM documents WHERE {FILTER}"),
+            params![kind, filter],
             |r| r.get::<_, i64>(0).map(|n| n as usize),
         )
         .map_err(err)?;
-    let cols = if compact { "id,title,kind" } else { COLUMNS };
+    let cols = if compact && filter.is_none() && args["includeSummary"] != true {
+        "id,title,kind,NULL"
+    } else if compact {
+        "id,title,kind,(SELECT profile FROM setting_profiles WHERE document_id=documents.id)"
+    } else {
+        COLUMNS
+    };
     let sql = format!(
-        "SELECT {cols} FROM documents WHERE ?1 IS NULL OR kind=?1
-         ORDER BY kind,directory_id,sort_order,id LIMIT ?2 OFFSET ?3"
+        "SELECT {cols} FROM documents WHERE {FILTER}
+         ORDER BY kind,directory_id,sort_order,id LIMIT ?3 OFFSET ?4"
     );
     let mut q = c.prepare(&sql).map_err(err)?;
     let items = q
         .query_map(
-            params![kind, limit as i64, offset.min(total) as i64],
+            params![kind, filter, limit as i64, offset.min(total) as i64],
             |row| {
                 if compact {
                     let id: String = row.get(0)?;
                     let title: String = row.get(1)?;
                     let kind: String = row.get(2)?;
-                    Ok(json!({"id":id,"title":title,"kind":kind}))
+                    let mut v = json!({"id":id,"title":title,"kind":kind});
+                    let p = row
+                        .get::<_, Option<String>>(3)?
+                        .map(|raw| serde_json::from_str(&raw))
+                        .transpose()
+                        .map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                    describe(&mut v, p.as_ref(), args);
+                    Ok(v)
                 } else {
                     let mut d = store::document_row(row)?;
                     d.revision = doc::revision(&d);
-                    Ok(metadata(&d))
+                    let mut v = metadata(&d);
+                    describe(&mut v, d.setting.as_ref(), args);
+                    Ok(v)
                 }
             },
         )
@@ -70,16 +116,57 @@ fn list(c: &Connection, args: &Value) -> Result<Value> {
     Ok(json!({"items":items,"total":total,"nextOffset":(next<total).then_some(next)}))
 }
 
+fn setting_snippet(hit: Hit<'_>, query: &str, limit: usize) -> (&'static str, String) {
+    let (field, prefix, value) = match hit {
+        Hit::Type { custom, base } => {
+            let name = if custom.is_empty() {
+                base.into()
+            } else {
+                format!("{custom}（{base}）")
+            };
+            return ("type", format!("类型：{name}"));
+        }
+        Hit::Alias(name) => ("alias", "别名：".into(), name),
+        Hit::Summary(summary) => ("summary", String::new(), summary),
+        Hit::Attribute(a) => ("attribute", format!("{}：", a.key), a.value.as_str()),
+    };
+    // Keep the key visible and spend the remaining characters around the hit.
+    let space = limit.saturating_sub(prefix.chars().count());
+    let length = value.chars().count();
+    if length <= space {
+        return (field, format!("{prefix}{value}"));
+    }
+    let lower = value.to_lowercase();
+    let index = lower[..lower.find(query).unwrap_or(0)].chars().count();
+    let width = space.saturating_sub(2);
+    let lead = width.saturating_sub(query.chars().count()).min(30);
+    let start = index.saturating_sub(lead).min(length - width);
+    let mut snippet = prefix;
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(value.chars().skip(start).take(width));
+    if start + width < length {
+        snippet.push('…');
+    }
+    (field, snippet)
+}
+
 fn search(c: &Connection, args: &Value) -> Result<Value> {
     let query = string(args, "query")?.to_lowercase();
     let compact = args["view"] == "compact";
     let (offset, limit) = bounds(args);
     let sql = format!(
-        "SELECT {COLUMNS} FROM documents WHERE ?1 IS NULL OR kind=?1
+        "SELECT {COLUMNS} FROM documents WHERE {FILTER}
          ORDER BY kind,directory_id,sort_order,id"
     );
     let mut q = c.prepare(&sql).map_err(err)?;
-    let mut rows = q.query([args["kind"].as_str()]).map_err(err)?;
+    let mut rows = q
+        .query(params![
+            args["kind"].as_str(),
+            crate::setting::filter(c, args)?
+        ])
+        .map_err(err)?;
     let mut items = Vec::new();
     let mut total = 0;
     while let Some(row) = rows.next().map_err(err)? {
@@ -88,7 +175,12 @@ fn search(c: &Connection, args: &Value) -> Result<Value> {
         let text = doc::text(&content);
         let lower = text.to_lowercase();
         let hit = lower.find(&query);
-        if hit.is_none() && !d.title.to_lowercase().contains(&query) {
+        let profile_hit = if d.kind == "setting" {
+            setting::find_match(d.setting.as_ref(), &query)
+        } else {
+            None
+        };
+        if hit.is_none() && profile_hit.is_none() && !d.title.to_lowercase().contains(&query) {
             continue;
         }
         total += 1;
@@ -96,20 +188,25 @@ fn search(c: &Connection, args: &Value) -> Result<Value> {
             continue;
         }
         d.revision = doc::revision(&d);
-        let ci = lower[..hit.unwrap_or(0)].chars().count();
-        let snippet: String = text
-            .chars()
-            .skip(ci.saturating_sub(30))
-            .take(if compact { 96 } else { 160 })
-            .collect();
-        if !compact {
-            let mut item = metadata(&d);
+        let mut item = if compact {
+            json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision})
+        } else {
+            metadata(&d)
+        };
+        describe(&mut item, d.setting.as_ref(), args);
+        let cap = if compact { 96 } else { 160 };
+        if let Some(matched) = profile_hit {
+            let (field, snippet) = setting_snippet(matched, &query, cap);
+            item["settingMatch"] = json!(field);
             item["snippet"] = json!(snippet);
-            items.push(item);
-            continue;
+        } else if !compact || hit.is_some() {
+            let ci = lower[..hit.unwrap_or(0)].chars().count();
+            let snippet: String = text.chars().skip(ci.saturating_sub(30)).take(cap).collect();
+            item["snippet"] = json!(snippet);
+        } else {
+            item["titleOnly"] = json!(true);
         }
-        let mut item = json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision});
-        if let Some(pos) = hit {
+        if let Some(pos) = hit.filter(|_| compact) {
             // Count the same separators as the legacy plain-text renderer.
             let mut end = 0;
             let index = blocks(&content).iter().position(|b| {
@@ -121,9 +218,6 @@ fn search(c: &Connection, args: &Value) -> Result<Value> {
                 end > pos
             });
             item["blockIndex"] = json!(index);
-            item["snippet"] = json!(snippet);
-        } else {
-            item["titleOnly"] = json!(true);
         }
         items.push(item);
     }
@@ -139,7 +233,13 @@ fn blocks(v: &Value) -> &[Value] {
 }
 
 // Separate metadata from user-authored text. Never copy links' URLs or image src.
-pub(super) fn render(v: &Value, index: usize, text: &mut String, refs: &mut Vec<Value>, semantic: bool) {
+pub(super) fn render(
+    v: &Value,
+    index: usize,
+    text: &mut String,
+    refs: &mut Vec<Value>,
+    semantic: bool,
+) {
     if semantic {
         for mark in v["marks"]
             .as_array()
@@ -247,6 +347,14 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
 fn single(c: &Connection, args: &Value) -> Result<Value> {
     let d = lookup(c, string(args, "documentId")?)?.ok_or("NOT_FOUND: document")?;
     check_revision(&d, args)?;
+    if args["mode"] == "setting" {
+        if d.kind != "setting" {
+            return Err("INVALID_ARGUMENT: expected a setting".into());
+        }
+        return Ok(json!({"document":metadata(&d),"revision":d.revision,
+            "setting":d.setting.as_ref().map(crate::setting::Profile::for_mcp),
+            "hasCover":d.setting.as_ref().is_some_and(|p|p.cover_asset_id.is_some())}));
+    }
     let content = doc::parse(&d.content);
     let mode = args["mode"].as_str().unwrap_or("full");
     if mode == "full" {

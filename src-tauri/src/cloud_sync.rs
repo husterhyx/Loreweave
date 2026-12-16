@@ -956,6 +956,10 @@ pub fn exercise_local_replica() {
             .unwrap(),
         0
     );
+    let local=project_store::create_document(p.id.clone(),"本机设定".into(),"setting".into(),None).unwrap();
+    collect().unwrap();
+    let replica=s.get(&format!("{}/document/{}",p.id,local.id)).unwrap().unwrap();
+    assert!(!replica.payload.to_string().contains("测试资料"));
     let mut duplicate = remote.clone();
     duplicate.id = "00000000-0000-4000-8000-000000000000".to_string();
     duplicate.operation_id = uuid::Uuid::new_v4().to_string();
@@ -966,7 +970,9 @@ pub fn exercise_local_replica() {
         .into_iter()
         .map(|d| d.title)
         .collect::<HashSet<_>>();
-    assert_eq!(names.len(), 2);
+    assert_eq!(names.len(), 3);
+    let retained=project_store::list_documents(p.id.clone()).unwrap().into_iter().find(|d|d.id==local.id).unwrap();
+    assert_eq!(retained.setting,local.setting);
     // A local save after a remote version gets a strictly greater logical wall clock.
     project_store::save_document(p.id.clone(), doc.clone()).unwrap();
     collect().unwrap();

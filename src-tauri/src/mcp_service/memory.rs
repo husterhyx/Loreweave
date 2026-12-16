@@ -220,7 +220,7 @@ impl Source {
             .filter_map(|r| r["targetId"].as_str().map(str::to_owned))
             .collect();
         Ok(Some(Self {
-            fingerprint: doc::hash(&json!([d.title, text, refs])),
+            fingerprint: if let Some(p)=&d.setting{doc::hash(&json!([d.title,text,refs,p]))}else{doc::hash(&json!([d.title, text, refs]))},
             revision: d.revision,
             text,
             links,

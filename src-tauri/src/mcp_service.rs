@@ -135,13 +135,13 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
         ("get_context","Start writing with relevant confirmed memories and sources. Budget defaults to ~2000 tokens. Repeat with knownDigest to skip unchanged data.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
-        ("get_project","Get project revision and summary. Use revision for directory/project operations.",vec!["projectId"]),
+        ("get_project","Project revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
-        ("read_document","Use text for reading, semantic for block refs/Flags, outline for headings. Default full TipTap for edits. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
+        ("read_document","setting for profile only, text to read, semantic for refs, outline for headings. Default full TipTap. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
         ("read_documents","Read 1-10 docs in order; default semantic. Follow each nextOffset with revision and resume unread requests at nextIndex. 64 KiB.",vec!["projectId","documents"]),
         ("get_changes","No cursor: baseline. Pass cursor for net changes; pageToken instead to continue. Save final cursor after success. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
-        ("search_documents","Prefer view=compact for hit blockIndex or title-only match and revision.",vec!["projectId","query"]),
+        ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
         ("get_references","Get outgoing links, backlinks and Flag occurrences.",vec!["projectId","documentId"]),
         ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
@@ -150,8 +150,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("rename_directory","Rename directory. Requires project revision.",vec!["projectId","directoryId","title","expectedRevision","operationId"]),
         ("delete_directory","Delete directory. cascade=true required when nonempty. Requires project revision.",vec!["projectId","directoryId","expectedRevision","operationId"]),
         ("reorder_directories","Reorder all directories of one kind. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
-        ("create_document","Create empty document. Optional content is TipTap doc JSON. Requires project revision.",vec!["projectId","title","kind","expectedRevision","operationId"]),
-        ("update_document","Change title, icon or iconColor without replacing body. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
+        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON.",vec!["projectId","title","kind","expectedRevision","operationId"]),
+        ("update_document","Document revision. Replace supplied metadata only. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("edit_document","Apply sequential top-level block edits [{index,deleteCount,blocks}]. Blocks contain TipTap JSON, preserving untouched content. Requires document revision.",vec!["projectId","documentId","edits","expectedRevision","operationId"]),
         ("move_document","Move document to same-kind directory, or null for root. Requires document revision.",vec!["projectId","documentId","directoryId","expectedRevision","operationId"]),
         ("delete_document","Delete document and clean reference index. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
@@ -171,10 +171,14 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         for key in ["offset","limit","blockIndex"] {properties.insert(key.into(),json!({"type":"integer","minimum":0}));}
         for key in ["cascade","asCopy"] {properties.insert(key.into(),json!({"type":"boolean"}));}
         properties.insert("ids".into(),json!({"type":"array","items":{"type":"string"}}));
+        properties.insert("settingType".into(),json!({"type":"string","description":"general|character|place|group|item|concept (includes subtypes), or custom name"}));
+        properties.insert("includeSummary".into(),json!({"type":"boolean"}));
+        properties.insert("includeSettingTypes".into(),json!({"type":"boolean"}));
+        properties.insert("setting".into(),json!({"type":"object","required":["base","summary"],"properties":{"base":{"type":"string","enum":crate::setting::BASES},"summary":{"type":"string"},"custom":{"type":"string"},"aliases":{"type":"array","items":{"type":"object","description":"{name,auto?:boolean}"}},"attributes":{"type":"array","items":{"type":"object","description":"{key,value}"}}},"additionalProperties":false}));
         properties.insert("content".into(),json!({"type":"object"}));
         properties.insert("edits".into(),json!({"type":"array","items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
         if matches!(name,"read_document"|"read_documents") {
-            let modes = if name=="read_documents" {json!(["text","semantic","outline"])} else {json!(["full","text","semantic","outline"])};
+            let modes = if name=="read_documents" {json!(["text","semantic","outline"])} else {json!(["full","text","semantic","outline","setting"])};
             properties.insert("mode".into(),json!({"type":"string","enum":modes}));
         }
         if name=="read_documents" {
@@ -194,19 +198,20 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         reviews::schema(name,&mut properties);
         events::schema(name,&mut properties);
         let optional:&[&str]=match name {
-            "list_events"|"get_timeline"=> &["eventId","timelineId","person","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
+            "list_events"|"get_timeline"=> &["eventId","timelineId","person","participantId","placeId","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
             "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
             "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
             "get_context"=> &["eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
+            "get_project" => &["includeSettingTypes"],
             "list_directories" => &["offset","limit"],
-            "list_documents"|"search_documents"=> &["offset","limit","kind","view"],
+            "list_documents"|"search_documents"=> &["offset","limit","kind","view","settingType","includeSummary"],
             "read_document"=> &["offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode"],
             "get_changes"=> &["cursor","pageToken","limit"],
-            "create_document"=> &["directoryId","content"],
-            "update_document"=> &["title","icon","iconColor"],
+            "create_document"=> &["directoryId","content","setting"],
+            "update_document"=> &["title","icon","iconColor","setting"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
             "update_flag"=> &["phase","targetId"], "restore_operation"=> &["asCopy"], _=>&[]
         };
@@ -238,7 +243,10 @@ pub fn snapshot(id: &str) -> Result<Value> {
     let c = store::open_database(id)?;
     let library = memory::snapshot(&c)?;
     let reviews = reviews::snapshot(&c)?;
-    Ok(json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews,"timeline":events::snapshot(&c)?}))
+    let mut value=json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews,"timeline":events::snapshot(&c)?});
+    let types=crate::setting::types(&c)?;
+    if !types.is_empty(){value["settingTypes"]=json!(types);}
+    Ok(value)
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
@@ -264,8 +272,12 @@ fn document(id: &str, did: &str) -> Result<store::Document> {
     reads::lookup(&store::open_database(id)?, did)?.ok_or("NOT_FOUND: document".into())
 }
 fn metadata(d: &store::Document) -> Value {
-    json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision,"directoryId":d.directory_id,
-        "sortOrder":d.sort_order,"icon":d.icon,"iconColor":d.icon_color,"updatedAt":d.updated_at})
+    let mut value=json!({"id":d.id,"title":d.title,"kind":d.kind,"revision":d.revision,"directoryId":d.directory_id,
+        "sortOrder":d.sort_order,"icon":d.icon,"iconColor":d.icon_color,"updatedAt":d.updated_at});
+    if d.kind=="setting" {
+        value["settingType"]=json!(d.setting.as_ref().map_or("general",|p| if p.custom.is_empty(){&p.base}else{&p.custom}));
+    }
+    value
 }
 fn journal() -> Result<Connection> {
     let c = Connection::open(crate::mcp::root()?.join("operations.sqlite")).map_err(err)?;
@@ -365,9 +377,15 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         return Err("NOT_FOUND: project".into());
     }
     match name {
-        "get_project" => Ok(
-            json!({"project":s["project"],"revision":snapshot_revision(&s),"documentCount":s["documents"].as_array().unwrap().len(),"directoryCount":s["directories"].as_array().unwrap().len()}),
-        ),
+        "get_project" => {
+            let mut result = json!({"project":s["project"],"revision":snapshot_revision(&s),
+                "documentCount":s["documents"].as_array().unwrap().len(),
+                "directoryCount":s["directories"].as_array().unwrap().len()});
+            if args["includeSettingTypes"] == true {
+                result["settingTypes"] = s.get("settingTypes").cloned().unwrap_or_else(|| json!({}));
+            }
+            Ok(result)
+        }
         "list_directories" => {
             let mut r = page(s["directories"].as_array().unwrap().clone(), args);
             r["revision"] = json!(snapshot_revision(&s));
@@ -602,6 +620,7 @@ fn mutate_database(
                 );
             }
             tx.execute("DELETE FROM document_references WHERE source_document_id IN (SELECT id FROM documents WHERE directory_id=?1) OR target_document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[did]).map_err(err)?;
+            tx.execute("DELETE FROM setting_profiles WHERE document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[did]).map_err(err)?;
             tx.execute("DELETE FROM documents WHERE directory_id=?1", [did])
                 .map_err(err)?;
             tx.execute("DELETE FROM directories WHERE id=?1", [did])
@@ -645,6 +664,8 @@ fn mutate_database(
             let dir = a["directoryId"].as_str();
             validate_directory(&tx, dir, k)?;
             unique_title(&tx, "", &t, k)?;
+            let profile = a.get("setting").map(|v|crate::setting::Profile::from_mcp(v,None)).transpose()?;
+            crate::setting::save(&tx,&did,k,&t,profile.as_ref(),true)?;
             let content = a
                 .get("content")
                 .cloned()
@@ -663,6 +684,7 @@ fn mutate_database(
         "delete_document" => {
             let did = string(a, "documentId")?;
             tx.execute("DELETE FROM document_references WHERE source_document_id=?1 OR target_document_id=?1",[did]).map_err(err)?;
+            tx.execute("DELETE FROM setting_profiles WHERE document_id=?1",[did]).map_err(err)?;
             tx.execute("DELETE FROM documents WHERE id=?1", [did])
                 .map_err(err)?;
         }
@@ -681,6 +703,12 @@ fn mutate_database(
                 "update_document" => {
                     if a.get("title").is_some() {
                         d.title = title(a, "title")?;
+                    }
+                    if let Some(v)=a.get("setting"){
+                        d.setting=Some(crate::setting::Profile::from_mcp(v,d.setting.as_ref())?);
+                    }
+                    if a.get("setting").is_some() || a.get("title").is_some(){
+                        crate::setting::save(&tx,did,&d.kind,&d.title,d.setting.as_ref(),false)?;
                     }
                     for key in ["icon", "iconColor"] {
                         if a.get(key).is_some() {
@@ -935,9 +963,13 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
     let mut c = store::open_database(&destination)?;
     let tx = c.transaction().map_err(err)?;
     tx.execute_batch(
-        "DELETE FROM document_references; DELETE FROM documents; DELETE FROM directories;",
+        "DELETE FROM document_references; DELETE FROM documents; DELETE FROM directories; DELETE FROM setting_profiles; DELETE FROM setting_types;",
     )
     .map_err(err)?;
+    if let Some(types)=before["settingTypes"].as_object(){
+        for (name,base) in types{tx.execute("INSERT INTO setting_types VALUES(?1,?2)",params![name,base.as_str()]).map_err(err)?;}
+    }
+    tx.execute("DELETE FROM setting_type_colors WHERE name NOT IN (SELECT name FROM setting_types)", []).map_err(err)?;
     for d in before["directories"]
         .as_array()
         .ok_or("Invalid recovery snapshot")?
@@ -960,6 +992,9 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
         tx.execute("INSERT INTO documents(id,title,kind,icon,icon_color,content,directory_id,sort_order) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![d["id"].as_str(),d["title"].as_str(),d["kind"].as_str(),d["icon"].as_str(),d["iconColor"].as_str(),d["content"].as_str(),d["directoryId"].as_str(),d["sortOrder"].as_i64()]).map_err(err)?;
     }
     for d in before["documents"].as_array().unwrap() {
+        if let Some(p)=d.get("setting").filter(|v|v.is_object()){
+            tx.execute("INSERT INTO setting_profiles VALUES(?1,?2)",params![d["id"].as_str(),p.to_string()]).map_err(err)?;
+        }
         doc::sync_references(
             &tx,
             d["id"].as_str().unwrap(),
@@ -1002,6 +1037,8 @@ pub fn restore_from_ui(op: &str, as_copy: bool) -> Result<Value> {
     )
 }
 
+#[cfg(test)]
+mod setting_tests;
 #[cfg(test)]
 pub fn exercise_mcp() {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
@@ -1092,7 +1129,7 @@ pub fn exercise_mcp() {
     let args = json!({"projectId":p.id,"documentId":did,"title":"新标题","expectedRevision":doc::revision(&stale),"operationId":uuid::Uuid::new_v4().to_string()});
     let result = execute("update_document", &args).unwrap();
     assert_eq!(result, execute("update_document", &args).unwrap());
-    assert!(store::save_document_versioned(p.id.clone(), stale)
+    assert!(store::save_document_versioned(p.id.clone(), stale, None)
         .unwrap_err()
         .contains("VERSION_CONFLICT"));
     let mut bad = args.clone();
@@ -1141,12 +1178,13 @@ pub fn exercise_mcp() {
     assert!(document(&p.id, did).is_err());
     restore_from_ui(del["operationId"].as_str().unwrap(), false).unwrap();
     assert!(document(&p.id, did).is_ok());
+    setting_tests::exercise(&p.id,&operation);
     let draft_before_deletion = document(&p.id, did).unwrap();
     let before_delete = execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let deleted = operation("delete_project", json!({}));
     assert!(snapshot(&p.id).unwrap().is_null());
     assert!(
-        store::save_document_versioned(p.id.clone(), draft_before_deletion)
+        store::save_document_versioned(p.id.clone(), draft_before_deletion, None)
             .unwrap_err()
             .contains("VERSION_CONFLICT")
     );

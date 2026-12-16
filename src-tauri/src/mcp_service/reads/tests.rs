@@ -86,6 +86,52 @@ fn preserves_absolute_offsets_nested_marks_and_empty_blocks() {
 }
 
 #[test]
+fn setting_snippets_are_bounded_and_follow_the_hit_even_with_a_body_match() {
+    let c = database();
+    insert(
+        &c,
+        "p",
+        json!([{"type":"paragraph"},{"type":"paragraph","content":[{"type":"text","text":"听见黄铜哨声。"}]}]),
+    );
+    c.execute("UPDATE documents SET kind='setting' WHERE id='p'", [])
+        .unwrap();
+    let data = json!({"base":"character","custom":"Pilot","summary":"船队领航者","aliases":[{"name":"小沈"}],
+        "attributes":[{"key":"职位","value":"夜班"},{"key":"随身物","value":format!("{}缺角的黄铜哨{}", "旧".repeat(295),"。".repeat(150))}]});
+    let profile = serde_json::from_value(data).unwrap();
+    setting::save(&c, "p", "setting", "沈砚", Some(&profile), true).unwrap();
+    for (view, max) in [("compact", 96), ("full", 160)] {
+        let find = |query: &str| {
+            search(&c, &json!({"view":view,"query":query})).unwrap()["items"][0].clone()
+        };
+        let item = find("黄铜哨");
+        let snippet = item["snippet"].as_str().unwrap();
+        assert!(snippet.starts_with("随身物：…"));
+        assert!(snippet.contains("缺角的黄铜哨"));
+        assert!(snippet.chars().count() <= max);
+        if view == "compact" {
+            assert_eq!(item["blockIndex"], 1);
+        }
+        assert_eq!(find("职位")["snippet"], "职位：夜班");
+        assert_eq!(find("小沈")["snippet"], "别名：小沈");
+        assert_eq!(find("船队")["snippet"], "船队领航者");
+        assert_eq!(find("PIL")["snippet"], "类型：Pilot（人物）");
+    }
+}
+
+#[test]
+fn unprofiled_settings_match_general_without_matching_other_documents() {
+    let c = database();
+    insert(&c, "a", json!([]));
+    insert(&c, "b", json!([]));
+    c.execute("UPDATE documents SET kind='setting' WHERE id='a'", [])
+        .unwrap();
+    let result = search(&c, &json!({"query":"通用","view":"compact"})).unwrap();
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["items"][0]["id"], "a");
+    assert_eq!(result["items"][0]["snippet"], "类型：通用");
+}
+
+#[test]
 fn rejects_malformed_requests_and_isolates_errors() {
     let c = database();
     insert(&c, "one", json!([{"type":"paragraph"}]));

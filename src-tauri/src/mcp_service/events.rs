@@ -40,7 +40,11 @@ pub(super) struct Event {
     outcome: String,
     tags: Vec<String>,
     people: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    participant_ids: Vec<String>,
     place: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    place_id: String,
     document_ids: Vec<String>,
     timeline_id: String,
     start: String,
@@ -113,6 +117,47 @@ fn required(s: &str, max: usize) -> Result<()> {
 const IMPORTANCE: [&str; 4] = ["core", "major", "normal", "detail"];
 const PROGRESS: [&str; 4] = ["idea", "planned", "written", "discarded"];
 
+enum DocumentRole {
+    Participant,
+    Place,
+    Any,
+}
+
+impl DocumentRole {
+    fn check(&self, c: &Connection, field: &str, id: &str) -> Result<()> {
+        if id.trim().is_empty() {
+            return Err(format!("INVALID_ARGUMENT: {field} 不能为空"));
+        }
+        // Use only the local document identity and inherited base type. Avoid
+        // loading the full editor contents or computing a document revision.
+        let row: Option<(String, Option<String>)> = c
+            .prepare_cached(
+                "SELECT d.kind, json_extract(s.profile,'$.base') FROM documents d
+             LEFT JOIN setting_profiles s ON d.id=s.document_id WHERE d.id=?1",
+            )
+            .map_err(err)?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(err)?;
+        let (kind, base) =
+            row.ok_or_else(|| format!("INVALID_ARGUMENT: {field} 在当前项目中找不到对应文档"))?;
+        let base = if kind == "setting" {
+            base.as_deref()
+        } else {
+            None
+        };
+        match self {
+            Self::Participant if !matches!(base, Some("character" | "group")) => Err(format!(
+                "INVALID_ARGUMENT: {field} 需要人物或组织与群体的设定 ID（character/group）"
+            )),
+            Self::Place if base != Some("place") => Err(format!(
+                "INVALID_ARGUMENT: {field} 需要地点设定 ID（place）"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Event {
     fn revision(&self) -> String {
         doc::hash(&json!(self))
@@ -121,6 +166,27 @@ impl Event {
         self.document_ids
             .iter()
             .chain(self.sources.iter().map(|a| &a.document_id))
+            .chain(self.participant_ids.iter().filter(|s| !s.is_empty()))
+            .chain((!self.place_id.is_empty()).then_some(&self.place_id))
+    }
+    fn validate_bindings(&self, c: &Connection) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        if !self.participant_ids.is_empty() && self.participant_ids.len() != self.people.len() {
+            return Err("INVALID_ARGUMENT: participantIds must align with people".into());
+        }
+        for id in self.participant_ids.iter().filter(|s| !s.is_empty()) {
+            if !ids.insert(id) {
+                return Err("INVALID_ARGUMENT: participantIds 不能重复关联同一参与者".into());
+            }
+            DocumentRole::Participant.check(c, "participantIds", id)?;
+        }
+        if !self.place_id.is_empty() {
+            if self.place.trim().is_empty() {
+                return Err("INVALID_ARGUMENT: 使用 placeId 时请填写地点名称 place".into());
+            }
+            DocumentRole::Place.check(c, "placeId", &self.place_id)?;
+        }
+        Ok(())
     }
     fn related(&self) -> impl Iterator<Item = &str> {
         self.relations
@@ -283,6 +349,12 @@ impl Board {
         )
         .map_err(err)?;
         Ok(())
+    }
+    pub(super) fn setting_links(&self, id: &str) -> impl Iterator<Item = &String> {
+        self.get(id)
+            .filter(|e| e.active())
+            .into_iter()
+            .flat_map(|e| e.docs())
     }
     fn get(&self, id: &str) -> Option<&Event> {
         self.events.iter().find(|e| e.id == id)
@@ -477,9 +549,21 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
         timeline_id: "main".into(),
         ..Event::default()
     }));
+    // A legacy partial update must not silently attach an existing ID to a new label.
+    for (label, ids) in [("people", "participantIds"), ("place", "placeId")] {
+        if value.get(ids).is_some()
+            && patch.get(label).is_some_and(|v| v != &value[label])
+            && !patch.contains_key(ids)
+        {
+            return Err(format!(
+                "INVALID_ARGUMENT: supply {ids} when changing linked {label}"
+            ));
+        }
+    }
     value.as_object_mut().unwrap().extend(patch);
     let mut e: Event = serde_json::from_value(value).map_err(err)?;
     e.title = e.title.trim().into();
+    e.validate_bindings(c)?;
     let mut cache = Cache::default();
     for id in &e.document_ids {
         if !old.is_some_and(|x| x.document_ids.contains(id)) && cache.load(c, id)?.is_none() {
@@ -620,6 +704,7 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                         return Err(conflict());
                     }
                 }
+                p.event.validate_bindings(c)?;
                 selected = p.event.id.clone();
                 b.put(p.event, &p.base)?;
             }

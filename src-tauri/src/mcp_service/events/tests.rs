@@ -487,3 +487,131 @@ fn bad_filters_report_the_field_and_allowed_values_before_querying() {
         }
     }
 }
+
+#[test]
+fn bound_participants_and_places_validate_and_follow_document_identity() {
+    let c = fixture();
+    let mut b = Board::default();
+    for (id, base) in [("p", "character"), ("g", "group"), ("l", "place")] {
+        c.execute(
+            "INSERT INTO documents(id,title,kind) VALUES(?1,?1,'setting')",
+            [id],
+        )
+        .unwrap();
+        let profile = serde_json::from_value(json!({"base":base,"summary":"简介"})).unwrap();
+        crate::setting::save(&c, id, "setting", id, Some(&profile), true).unwrap();
+    }
+    for ids in [
+        json!(["a"]),
+        json!(["l"]),
+        json!(["unknown"]),
+        json!(["g", "p"]),
+    ] {
+        assert!(prepare(
+            &c,
+            &b,
+            &json!({"title":"抵达","people":["甲"],"participantIds":ids}),
+            false
+        )
+        .is_err());
+    }
+    let id = write(
+        &c,
+        &mut b,
+        json!({"title":"抵达","people":["父亲","渔民","旅客"],"participantIds":["p","g",""],"place":"海边","placeId":"l"}),
+    );
+    let old = b.get(&id).unwrap();
+    assert!(prepare(
+        &c,
+        &b,
+        &json!({"eventId":id,"expectedRevision":old.revision(),"people":["另一人"]}),
+        false
+    )
+    .is_err());
+    b.save(&c).unwrap();
+    let before = b.dependencies(&c).unwrap();
+    c.execute("UPDATE documents SET title='新名' WHERE id='p'", [])
+        .unwrap();
+    assert_ne!(before["g"], b.dependencies(&c).unwrap()["g"]);
+    for filter in [json!({"participantId":"p"}), json!({"placeId":"l"})] {
+        assert_eq!(read(&c, &filter, "get_timeline").unwrap()["total"], 1);
+    }
+    for name in ["list_events", "get_timeline"] {
+        assert_eq!(
+            read(&c, &json!({"participantId":"g","placeId":"l"}), name).unwrap()["total"],
+            1
+        );
+        assert_eq!(
+            read(&c, &json!({"participantId":"p","person":"未参与"}), name).unwrap()["total"],
+            0
+        );
+        for status in ["confirmed", "candidate"] {
+            for (field, value) in [
+                ("participantId", "l"),
+                ("participantId", "missing"),
+                ("participantId", ""),
+                ("participantId", "a"),
+                ("placeId", "p"),
+                ("placeId", "g"),
+                ("placeId", "missing"),
+                ("placeId", " "),
+                ("documentId", "unknown"),
+                ("eventId", "unknown"),
+                ("timelineId", "unknown"),
+                ("parentId", "unknown"),
+            ] {
+                let error = read(
+                    &c,
+                    &json!({(field):value,"status":status,"offset":99}),
+                    name,
+                )
+                .unwrap_err();
+                assert!(
+                    error.starts_with("INVALID_ARGUMENT:") && error.contains(field),
+                    "{error}"
+                );
+            }
+        }
+    }
+    for target in ["p", "g", "l"] {
+        let out = read(&c, &json!({"documentId":target}), "get_timeline").unwrap();
+        assert_eq!(out["items"][0]["participantIds"], json!(["p", "g", ""]));
+        assert_eq!(out["items"][0]["people"][0], "父亲");
+        assert_eq!(out["items"][0]["placeId"], "l");
+        assert!(b.dependencies(&c).unwrap().contains_key(target));
+    }
+}
+
+#[test]
+fn timeline_ids_are_checked_against_the_project_before_status_and_paging() {
+    let c = fixture();
+    let mut b = Board::default();
+    let parent = write(&c, &mut b, json!({"title":"起航"}));
+    b.save(&c).unwrap();
+    let candidates = propose(
+        &c,
+        &json!({"items":[{"title":"登船","parentId":parent}]}),
+        false,
+    )
+    .unwrap();
+    let event = &candidates[0]["eventId"];
+    for name in ["get_timeline", "list_events"] {
+        let filters =
+            json!({"eventId":event,"status":"candidate","parentId":parent,"timelineId":"main"});
+        assert_eq!(read(&c, &filters, name).unwrap()["total"], 1);
+        assert_eq!(
+            read(&c, &json!({"eventId":event}), name).unwrap()["total"],
+            0
+        );
+        assert_eq!(read(&c, &json!({"parentId":""}), name).unwrap()["total"], 1);
+        assert_eq!(
+            read(&c, &json!({"documentId":"a"}), name).unwrap()["total"],
+            0
+        );
+        assert!(
+            read(&c, &json!({"eventId":candidates[0]["proposalId"]}), name)
+                .unwrap_err()
+                .contains("eventId")
+        );
+    }
+}

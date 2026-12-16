@@ -2,6 +2,7 @@ mod document_service;
 mod mcp;
 mod mcp_service;
 mod project_store;
+mod setting;
 mod cloud_sync;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -44,7 +45,9 @@ pub fn run() {
             project_store::delete_project,
             project_store::list_documents,
             project_store::list_directories,
-            project_store::create_document,
+            project_store::create_document_with_profile,
+            setting::list_setting_types,
+            setting::list_setting_type_colors,
             project_store::create_directory,
             project_store::rename_directory,
             project_store::delete_document,

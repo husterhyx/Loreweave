@@ -1,4 +1,5 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import type { SettingProfile, TypeColor } from "./settings";
 
 const writes = new Set<Promise<unknown>>();
 export let localWriteGeneration = 0;
@@ -34,6 +35,7 @@ export type ProjectDocument = {
   sortOrder: number;
   updatedAt: string;
   revision?: string;
+  setting?: SettingProfile;
 };
 export type ProjectDirectory = {
   id: string;
@@ -61,10 +63,11 @@ export const projectApi = {
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
   listDirectories: (projectId: string) => invoke<ProjectDirectory[]>("list_directories", { projectId }),
-  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null) => invoke<ProjectDocument>("create_document", { projectId, title, kind, directoryId }),
+  listSettingTypeColors: (projectId: string) => invoke<Record<string, TypeColor>>("list_setting_type_colors", { projectId }),
+  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null, setting?: SettingProfile, typeColor?: TypeColor) => invoke<ProjectDocument>("create_document_with_profile", { projectId, title, kind, directoryId, setting, typeColor }),
   createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
   renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
-  saveDocument: (projectId: string, document: ProjectDocument) => invoke<ProjectDocument>("save_document_versioned", { projectId, document }),
+  saveDocument: (projectId: string, document: ProjectDocument, typeColor?: TypeColor) => invoke<ProjectDocument>("save_document_versioned", { projectId, document, typeColor }),
   deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
   deleteDirectory: (projectId: string, directoryId: string) => invoke<void>("delete_directory", { projectId, directoryId }),
   reorderDocuments: (projectId: string, kind: DocumentKind, directoryId: string | null, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, directoryId, documentIds }),

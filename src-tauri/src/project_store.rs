@@ -12,7 +12,7 @@ pub struct Project { pub id: String, pub name: String }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 #[derive(Default, Debug)]
-pub struct Document { #[serde(default)] pub revision: String, pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub directory_id: Option<String>, pub sort_order: i64, pub updated_at: String }
+pub struct Document { #[serde(default,skip_serializing_if="Option::is_none")] pub setting: Option<crate::setting::Profile>, #[serde(default)] pub revision: String, pub id: String, pub title: String, pub kind: String, pub icon: String, pub icon_color: String, pub content: String, pub directory_id: Option<String>, pub sort_order: i64, pub updated_at: String }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -254,7 +254,8 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
     }
     connection.execute_batch(include_str!("../migrations/007_project_memory.sql")).map_err(|e| e.to_string())?;
     connection.execute_batch(include_str!("../migrations/008_reviews.sql")).map_err(|e| e.to_string())?;
-    connection.execute_batch(include_str!("../migrations/009_timeline.sql")).map_err(|e| e.to_string())
+    connection.execute_batch(include_str!("../migrations/009_timeline.sql")).map_err(|e| e.to_string())?;
+    connection.execute_batch(include_str!("../migrations/010_setting_profiles.sql")).map_err(|e| e.to_string())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
@@ -496,8 +497,10 @@ pub fn import_project(source_path: String) -> Result<Project, String> {
     Ok(Project { id, name: name.to_string() })
 }
 
+pub(crate) const DOCUMENT_COLUMNS: &str = "id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at,(SELECT profile FROM setting_profiles WHERE document_id=documents.id AND documents.kind='setting')";
 pub(crate) fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
     Ok(Document {
+        setting: row.get::<_,Option<String>>(9)?.map(|s|serde_json::from_str(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e)))?,
         id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, icon: row.get(3)?,
         icon_color: row.get(4)?, content: row.get(5)?, directory_id: row.get(6)?,
         sort_order: row.get(7)?, updated_at: row.get(8)?, revision: String::new(),
@@ -507,7 +510,7 @@ pub(crate) fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
-    let mut statement = connection.prepare("SELECT id, title, kind, icon, icon_color, content, directory_id, sort_order, updated_at FROM documents ORDER BY kind, directory_id, sort_order, id").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare(&format!("SELECT {DOCUMENT_COLUMNS} FROM documents ORDER BY kind, directory_id, sort_order, id")).map_err(|error| error.to_string())?;
     let mut documents = statement.query_map([], document_row)
         .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
     for document in &mut documents { document.revision = crate::document_service::revision(document); }
@@ -559,6 +562,7 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
     let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM directories WHERE id = ?1)", [&directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
     if !exists { return Err("Directory not found".into()); }
     transaction.execute("DELETE FROM document_references WHERE source_document_id IN (SELECT id FROM documents WHERE directory_id = ?1) OR target_document_id IN (SELECT id FROM documents WHERE directory_id = ?1)", [&directory_id]).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM setting_profiles WHERE document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[&directory_id]).map_err(|e|e.to_string())?;
     transaction.execute("DELETE FROM documents WHERE directory_id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM directories WHERE id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
@@ -566,11 +570,28 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
     Ok(())
 }
 
+#[cfg(test)]
+pub fn create_document(project_id:String,title:String,kind:String,directory_id:Option<String>)->Result<Document,String>{
+    let profile=(kind=="setting").then(||serde_json::from_str(r#"{"base":"general","summary":"测试资料"}"#).unwrap());
+    create_document_with_profile(project_id,title,kind,directory_id,profile,None)
+}
+fn check_setting_cover(project_id: &str, profile: Option<&crate::setting::Profile>, previous: Option<&crate::setting::Profile>) -> Result<(), String> {
+    if let Some(id) = profile.and_then(|p| p.cover_asset_id.as_deref()) {
+        // An old missing asset must not prevent unrelated edits after import.
+        if previous.and_then(|p| p.cover_asset_id.as_deref()) != Some(id)
+            && !list_image_assets(project_id.into())?.iter().any(|a| a.id == id)
+        {
+            return Err("找不到设定封面，请重新选择项目图片".into());
+        }
+    }
+    Ok(())
+}
 #[tauri::command]
-pub fn create_document(project_id: String, title: String, kind: String, directory_id: Option<String>) -> Result<Document, String> {
+pub fn create_document_with_profile(project_id: String, title: String, kind: String, directory_id: Option<String>, setting:Option<crate::setting::Profile>, type_color: Option<String>) -> Result<Document, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
-    let connection = open_database(&project_id)?;
+    let mut db = open_database(&project_id)?;
+    let connection = db.transaction().map_err(|e|e.to_string())?;
     let title = normalized_document_title(&title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE kind = ?1 AND title = ?2)", params![&kind, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
     if duplicate { return Err("A document with this title already exists in this type".into()); }
@@ -582,17 +603,29 @@ pub fn create_document(project_id: String, title: String, kind: String, director
     let order: i64 = connection.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM documents WHERE kind = ?1 AND directory_id IS ?2", params![&kind, &directory_id], |row| row.get(0)).map_err(|error| error.to_string())?;
     let icon = default_icon(&kind).to_string();
     connection.execute("INSERT INTO documents (id, title, kind, icon, directory_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![&id, &title, &kind, &icon, &directory_id, order]).map_err(|error| error.to_string())?;
-    let mut document = Document { revision: String::new(), id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id, sort_order: order, updated_at: "刚刚".into() };
+    check_setting_cover(&project_id, setting.as_ref(), None)?;
+    crate::setting::save(&connection,&id,&kind,&title,setting.as_ref(),true)?;
+    if let Some(color) = type_color {
+        crate::setting::save_type_color(&connection, setting.as_ref(), &color)?;
+    }
+    connection.commit().map_err(|e|e.to_string())?;
+    let mut document = Document { setting, revision: String::new(), id, title, kind, icon, icon_color: "#d7d4dc".into(), content: String::new(), directory_id, sort_order: order, updated_at: "刚刚".into() };
     document.revision = crate::document_service::revision(&document);
     Ok(document)
 }
 
+#[cfg(test)]
 pub fn save_document(project_id: String, document: Document) -> Result<String, String> {
+    write_document(project_id, document, None)
+}
+
+fn write_document(project_id: String, document: Document, type_color: Option<String>) -> Result<String, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut database = open_database(&project_id)?;
     let connection = database.transaction().map_err(|e|e.to_string())?;
     let mut title = normalized_document_title(&document.title)?;
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE id != ?1 AND kind = (SELECT kind FROM documents WHERE id = ?1) AND title = ?2)", params![&document.id, &title], |row| row.get(0)).map_err(|error| error.to_string())?;
+    if duplicate && document.kind=="setting" {return Err("同一项目下的设定名称不能重复".into());}
     if duplicate {
         // A remote collision can rename this document while its editor still holds
         // the old title. Never reject the user's new body solely for that stale title.
@@ -605,7 +638,21 @@ pub fn save_document(project_id: String, document: Document) -> Result<String, S
             if number == 9999 { return Err("Unable to resolve title conflict".into()); }
         }
     }
-    let previous_content: String = connection.query_row("SELECT content FROM documents WHERE id = ?1", [&document.id], |row| row.get(0)).map_err(|_| "Document not found".to_string())?;
+    let previous = connection.query_row(&format!("SELECT {DOCUMENT_COLUMNS} FROM documents WHERE id=?1"),[&document.id],document_row).map_err(|e|e.to_string())?;
+    if document.kind!=previous.kind {return Err("Invalid document kind".into());}
+    if title!=previous.title || document.setting!=previous.setting {
+        check_setting_cover(&project_id, document.setting.as_ref(), previous.setting.as_ref())?;
+        crate::setting::save(&connection,&document.id,&previous.kind,&title,document.setting.as_ref().or(previous.setting.as_ref()),false)?;
+    }
+    if let Some(color) = type_color {
+        crate::setting::save_type_color(&connection, document.setting.as_ref(), &color)?;
+        // Changing only the shared palette should not change the document's modification time.
+        if crate::document_service::revision(&document) == document.revision {
+            connection.commit().map_err(|e| e.to_string())?;
+            return Ok(previous.updated_at);
+        }
+    }
+    let previous_content=previous.content;
     let image_references_changed = image_asset_ids_from_content(&previous_content) != image_asset_ids_from_content(&document.content);
     connection.execute("UPDATE documents SET title = ?1, icon = ?2, icon_color = ?3, content = ?4, updated_at = CURRENT_TIMESTAMP WHERE id = ?5", params![title, document.icon, document.icon_color, document.content, document.id]).map_err(|error| error.to_string())?;
     crate::document_service::sync_references(&connection, &document.id, &document.content)?;
@@ -621,6 +668,7 @@ pub fn delete_document(project_id: String, document_id: String) -> Result<(), St
     let mut connection = open_database(&project_id)?;
     let transaction = connection.transaction().map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM document_references WHERE source_document_id = ?1 OR target_document_id = ?1", [&document_id]).map_err(|error| error.to_string())?;
+    transaction.execute("DELETE FROM setting_profiles WHERE document_id=?1",[&document_id]).map_err(|e|e.to_string())?;
     let deleted = transaction.execute("DELETE FROM documents WHERE id = ?1", [&document_id]).map_err(|error| error.to_string())?;
     if deleted != 1 { return Err("Document not found".into()); }
     transaction.commit().map_err(|error| error.to_string())?;
@@ -762,7 +810,22 @@ mod tests {
         assert_eq!(project.name, "测试项目");
         assert_eq!(list_projects().unwrap().len(), 1);
 
-        let setting = create_document(project.id.clone(), "世界观".into(), "setting".into(), None).unwrap();
+        let profile = serde_json::from_value(serde_json::json!({
+            "base":"concept", "custom":"纪年", "summary":"世界历法"
+        })).unwrap();
+        let mut setting = create_document_with_profile(project.id.clone(), "世界观".into(), "setting".into(), None, Some(profile), Some("orange".into())).unwrap();
+        let colors = || crate::setting::list_setting_type_colors(project.id.clone()).unwrap();
+        assert_eq!(colors()["纪年"], "orange");
+        let mut bad = setting.clone();
+        bad.setting.as_mut().unwrap().summary = "应回滚".into();
+        assert!(save_document_versioned(project.id.clone(), bad, Some("invalid".into())).is_err());
+        let original = list_documents(project.id.clone()).unwrap().pop().unwrap();
+        assert_eq!(original.setting, setting.setting);
+        assert_eq!(colors()["纪年"], "orange");
+        setting = save_document_versioned(project.id.clone(), setting, Some("green".into())).unwrap();
+        assert_eq!(setting.revision, original.revision);
+        assert_eq!(setting.updated_at, original.updated_at);
+        assert_eq!(colors()["纪年"], "green");
         let mut body = create_document(project.id.clone(), "第一章".into(), "body".into(), None).unwrap();
         let directory = create_directory(project.id.clone(), "正文目录".into(), "body".into()).unwrap();
         let chapter = create_document(project.id.clone(), "第一节".into(), "body".into(), Some(directory.id.clone())).unwrap();
@@ -773,6 +836,14 @@ mod tests {
         let duplicate_asset = import_image_bytes(project.id.clone(), vec![1, 2, 3, 4], ".png".into()).unwrap();
         assert_eq!(first_asset.id, duplicate_asset.id);
         assert_eq!(list_image_assets(project.id.clone()).unwrap().len(), 1);
+        let mut invalid = setting.clone();
+        invalid.setting.as_mut().unwrap().cover_asset_id = Some("../missing".into());
+        assert!(save_document_versioned(project.id.clone(),invalid,None).unwrap_err().contains("封面"));
+        setting.setting.as_mut().unwrap().cover_asset_id = Some(first_asset.id.clone());
+        setting.setting.as_mut().unwrap().attributes.push(crate::setting::Attribute {
+            key:"纪元".into(), value:"元年".into(), show_on_hover:true
+        });
+        setting = save_document_versioned(project.id.clone(),setting,None).unwrap();
 
         body.content = content_with_asset(&first_asset.id);
         save_document(project.id.clone(), body.clone()).unwrap();
@@ -791,6 +862,14 @@ mod tests {
         let restored = import_project(backup_path.to_string_lossy().to_string()).unwrap();
         assert_eq!(restored.name, "测试项目");
         assert_eq!(list_documents(restored.id.clone()).unwrap().len(), 3);
+        let restored_setting=list_documents(restored.id.clone()).unwrap().into_iter().find(|d|d.id==setting.id).unwrap();
+        assert_eq!(restored_setting.setting,setting.setting);
+        assert_eq!(restored_setting.revision,setting.revision);
+        let restored_colors = || crate::setting::list_setting_type_colors(restored.id.clone()).unwrap();
+        assert_eq!(restored_colors()["纪年"], "green");
+        save_document_versioned(restored.id.clone(), restored_setting, Some("violet".into())).unwrap();
+        assert!(restored_colors().is_empty());
+        assert_eq!(colors()["纪年"], "green");
         assert_eq!(list_image_assets(restored.id.clone()).unwrap().len(), 1);
         assert_eq!(list_backlinks(restored.id.clone(), setting.id).unwrap().len(), 1);
 
@@ -816,7 +895,7 @@ mod tests {
 }
 
 #[tauri::command]
-pub fn save_document_versioned(project_id: String, document: Document) -> Result<Document,String> {
+pub fn save_document_versioned(project_id: String, document: Document, type_color: Option<String>) -> Result<Document,String> {
     let _guard=crate::cloud_sync::DATA_LOCK.lock();
     if document.revision.is_empty() { return Err("VERSION_CONFLICT: 请重新读取文档后保存".into()); }
     if !list_projects()?.iter().any(|p|p.id==project_id) { return Err("VERSION_CONFLICT: 项目已删除，本地草稿已保留".into()); }
@@ -824,6 +903,6 @@ pub fn save_document_versioned(project_id: String, document: Document) -> Result
         let current = list_documents(project_id.clone())?.into_iter().find(|d|d.id==document.id).ok_or("VERSION_CONFLICT: 文档已删除，本地草稿已保留")?;
         if crate::document_service::revision(&current) != document.revision { return Err("VERSION_CONFLICT: 本地草稿已保留，请先查看最新内容".into()); }
     }
-    let id=document.id.clone(); save_document(project_id.clone(),document)?;
+    let id=document.id.clone(); write_document(project_id.clone(),document,type_color)?;
     list_documents(project_id)?.into_iter().find(|d|d.id==id).ok_or("Document not found".into())
 }

@@ -1,3 +1,4 @@
+import SettingCard from "./SettingCard";
 import { reviewKey, reviewPlugin, textMap } from "./reviewMarks";
 import type { Review } from "../lib/reviews";
 import { EditorContent, useEditor } from "@tiptap/react";
@@ -13,7 +14,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { ChevronDown } from "lucide-react";
 import { Callout } from "./Callout";
-import { addDocumentReferences, DocumentReference, type ReferenceTarget } from "./DocumentReference";
+import { addDocumentReferences, DocumentReference, IgnoreReference, type ReferenceTarget } from "./DocumentReference";
 import { ManualLink, type ManualLinkTarget } from "./ManualLink";
 import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
 import { StoryImage } from "./StoryImage";
@@ -23,7 +24,7 @@ import type { ImportedImage } from "../lib/project-api";
 type Props = { onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
-type HoverReference = { target: { id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
+type HoverReference = { target: { card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
 function contentValue(content: string) { try { return JSON.parse(content); } catch { return content; } }
@@ -65,7 +66,9 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
-  const [linkMode, setLinkMode] = useState<"url" | "document">("document");
+  const [settingQuery,setSettingQuery]=useState("");
+  const [settingTarget,setSettingTarget]=useState("");
+  const [linkMode, setLinkMode] = useState<"setting" | "url" | "document">("document");
   const [linkUrl, setLinkUrl] = useState("");
   const [linkTargetId, setLinkTargetId] = useState("");
   const [linkTargetPickerOpen, setLinkTargetPickerOpen] = useState(false);
@@ -74,6 +77,13 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
   const editorRef = useRef<Editor | null>(null);
   const editorRootRef = useRef<HTMLDivElement | null>(null);
   const referencePreviewRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef=useRef<HTMLDivElement|null>(null);
+  useLayoutEffect(()=>{
+    const node=toolbarRef.current;
+    if(!node || !menu.visible || linkPickerOpen)return;
+    const gutter=node.offsetWidth/2+12;
+    node.style.left=Math.max(gutter,Math.min(window.innerWidth-gutter,menu.left))+"px";
+  },[menu,linkPickerOpen]);
   const savedLinkSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const linkPickerOpenRef = useRef(false);
   const cursorPositionRef = useRef(1);
@@ -134,7 +144,7 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
     onChangeRef.current(JSON.stringify(normalized));
   }, []);
   const editor = useEditor({
-    extensions: [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, Spoiler, DocumentReference, ManualLink, FlagReference, FlagToken, StoryImage],
+    extensions: [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, StoryImage],
     content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: {
       mousedown: (_view, event) => { imagePointerSelectionRef.current = event.target instanceof Element && Boolean(event.target.closest("[data-story-image]")); hideMenu(); return false; },
       keyup: () => { window.setTimeout(revealMenu, 0); return false; },
@@ -251,7 +261,7 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
     };
   }, [hideImageMenu]);
   useLayoutEffect(() => {
-    if (!hoveredReference || hoveredReference.placement === "above") return;
+    if (!hoveredReference || hoveredReference.target.card || hoveredReference.placement === "above") return;
     const bounds = referencePreviewRef.current?.getBoundingClientRect();
     if (bounds && bounds.bottom > window.innerHeight - 12) {
       setHoveredReference((current) => current?.placement === "below" ? { ...current, placement: "above" } : current);
@@ -400,18 +410,32 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();
   const openLinkPicker = () => { const { from, to } = editor.state.selection; if (from === to) return; savedLinkSelectionRef.current = { from, to }; linkPickerOpenRef.current = true; setLinkMode(linkTargets.length ? "document" : "url"); setLinkTargetPickerOpen(false); setLinkError(""); setLinkPickerOpen(true); };
+  const chooseSetting = () => {
+    setSettingQuery("");
+    const selected=editor.getAttributes("documentReference").targetId;
+    setSettingTarget(selected??""); setLinkMode("setting");setLinkError("");
+  };
   const closeLinkPicker = () => { linkPickerOpenRef.current = false; setLinkTargetPickerOpen(false); setLinkPickerOpen(false); setLinkError(""); };
   const applyManualLink = () => {
     const range = savedLinkSelectionRef.current;
     if (!range) return;
+    if(linkMode==="setting"){
+      if(!referenceTargets.some(t=>t.id===settingTarget)){setLinkError("请选择要关联的设定。");return;}
+      editor.chain().focus().setTextSelection(range).unsetMark("manualLink").unsetMark("ignoreReference").setMark("documentReference",{targetId:settingTarget}).run();
+      closeLinkPicker();hideMenu();return;
+    }
     const attributes = linkMode === "url" ? { href: normalizeUrl(linkUrl), targetId: null } : { href: null, targetId: linkTargetId };
     if (linkMode === "url" && !attributes.href) { setLinkError("请输入有效的 http 或 https 地址。"); return; }
     if (linkMode === "document" && !linkTargets.some((target) => target.id === linkTargetId)) { setLinkError("请选择要链接的项目文档。"); return; }
-    editor.chain().focus().setTextSelection(range).setMark("manualLink", attributes).run();
+    editor.chain().focus().setTextSelection(range).unsetMark("documentReference").unsetMark("ignoreReference").setMark("manualLink", attributes).run();
     closeLinkPicker();
     hideMenu();
   };
-  const removeManualLink = () => { const range = savedLinkSelectionRef.current; if (!range) return; editor.chain().focus().setTextSelection(range).unsetMark("manualLink").run(); closeLinkPicker(); hideMenu(); };
+  const removeManualLink = () => { const range = savedLinkSelectionRef.current; if (!range) return;
+    if(linkMode==="setting"){
+      editor.chain().focus().setTextSelection(range).unsetMark("documentReference").setMark("ignoreReference").run();
+      closeLinkPicker();hideMenu();return;
+    } editor.chain().focus().setTextSelection(range).unsetMark("manualLink").run(); closeLinkPicker(); hideMenu(); };
   const alignSelectedImage = (alignment: "left" | "center" | "right") => {
     const selection = editor.state.selection;
     if (!(selection instanceof NodeSelection) || selection.node.type.name !== "image") return;
@@ -422,8 +446,8 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
   const findReference = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-document-reference]") : null;
   const findManualLink = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-manual-link]") : null;
   const findFlagReference = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-flag-token], [data-flag-reference]") : null;
-  return <div ref={editorRootRef} className={`rich-editor spacing-${spacing} text-scale-${textScale} font-${font} ${preview ? "is-preview" : ""}`} onClick={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { const target = flagPreviewTargets.find((item) => item.id === flagReference.dataset.targetId); if (target) showHoveredReference({ ...target, kind: "flag" }, event.clientX, event.clientY); else setHoveredReference(null); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) showHoveredReference(target, event.clientX, event.clientY); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { showHoveredReference({ id: manualLink.dataset.href, title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, event.clientX, event.clientY); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) showHoveredReference({ ...target, kind: "setting" }, event.clientX, event.clientY); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
-    {!preview && menu.visible && <div className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
+  return <div ref={editorRootRef} className={`rich-editor spacing-${spacing} text-scale-${textScale} font-${font} ${preview ? "is-preview" : ""}`} onClick={(event) => { setHoveredReference(null); if (preview || !window.getSelection()?.isCollapsed) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { const target = flagPreviewTargets.find((item) => item.id === flagReference.dataset.targetId); if (target) showHoveredReference({ ...target, kind: "flag" }, event.clientX, event.clientY); else setHoveredReference(null); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) showHoveredReference(target, event.clientX, event.clientY); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { showHoveredReference({ id: manualLink.dataset.href, title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, event.clientX, event.clientY); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) showHoveredReference({ ...target, kind: "setting" }, event.clientX, event.clientY); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
+    {!preview && !linkPickerOpen && menu.visible && <div ref={toolbarRef} className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
       {onReview && <button title="添加批注或审阅选区" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;
         const selection=editor.state.doc.textBetween(from,to,"\n",n=>n.type.name==="flagToken"?n.attrs.title:n.type.name==="image"?"[图片]":"\n").trim();
@@ -440,7 +464,7 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
         hideMenu();
         if (selection) onRemember(selection);
       }}>记</button>}
-      <button className={editor.isActive("bold") ? "active" : ""} title="粗体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBold().run())}><b>B</b></button><button className={editor.isActive("italic") ? "active" : ""} title="斜体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleItalic().run())}><em>I</em></button><button className={editor.isActive("strike") ? "active" : ""} title="删除线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleStrike().run())}><s>S</s></button><button className={editor.isActive("underline") ? "active" : ""} title="下划线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleUnderline().run())}><u>U</u></button><button className={editor.isActive("manualLink") ? "active" : ""} title="添加链接" onMouseDown={keepSelection} onClick={openLinkPicker}>↗</button><i />
+      <button className={editor.isActive("bold") ? "active" : ""} title="粗体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBold().run())}><b>B</b></button><button className={editor.isActive("italic") ? "active" : ""} title="斜体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleItalic().run())}><em>I</em></button><button className={editor.isActive("strike") ? "active" : ""} title="删除线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleStrike().run())}><s>S</s></button><button className={editor.isActive("underline") ? "active" : ""} title="下划线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleUnderline().run())}><u>U</u></button><button className={editor.isActive("manualLink") ? "active" : ""} title="添加链接" onMouseDown={keepSelection} onClick={openLinkPicker}>↗</button><button title="关联设定或修改此次关联" className={editor.isActive("documentReference")?"active":""} onMouseDown={keepSelection} onClick={()=>{openLinkPicker();chooseSetting()}}>设</button><i />
       <button title="一级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 1 }).run())}>H1</button><button title="二级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 2 }).run())}>H2</button><button className={editor.isActive("callout") ? "active callout-button" : "callout-button"} title="标注块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleNode("callout", "paragraph").run())}>▣</button><button className={editor.isActive("blockquote") ? "active quote-button" : "quote-button"} title="引用块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBlockquote().run())}>❝</button><i />
       <button className={editor.isActive("spoiler") ? "active spoiler-button" : "spoiler-button"} title="文字遮罩（鼠标悬浮显示）" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleMark("spoiler").run())}>遮</button><i />
       {colors.map((color) => <button key={color.label} className={`color-swatch ${color.value === null ? "reset" : ""}`} title={color.label} style={color.value ? { "--swatch": color.value } as CSSProperties : undefined} onMouseDown={keepSelection} onClick={command(() => { const chain = editor.chain().focus(); color.value ? chain.setColor(color.value).run() : chain.unsetColor().run(); })} />)}<i />
@@ -448,13 +472,17 @@ export default function RichEditor({ onEvent, onReview, reviewThreads, onRemembe
     </div>}
     {!preview && imageMenu.visible && <div className="image-toolbar" style={{ left: imageMenu.left, top: imageMenu.top }} onMouseDown={(event) => event.preventDefault()}><span>图片对齐</span><button className={imageMenu.alignment === "left" ? "active" : ""} title="居左" onClick={() => alignSelectedImage("left")}>≡</button><button className={imageMenu.alignment === "center" ? "active" : ""} title="居中" onClick={() => alignSelectedImage("center")}>≡</button><button className={imageMenu.alignment === "right" ? "active" : ""} title="居右" onClick={() => alignSelectedImage("right")}>≡</button></div>}
     {!preview && linkPickerOpen && <div className="manual-link-popover" onMouseDown={(event) => event.stopPropagation()}>
-      <header><b>添加链接</b><button title="关闭" onClick={closeLinkPicker}>×</button></header>
-      <div className="manual-link-modes"><button className={linkMode === "document" ? "active" : ""} onClick={() => { setLinkMode("document"); setLinkError(""); }}>项目文档</button><button className={linkMode === "url" ? "active" : ""} onClick={() => { setLinkMode("url"); setLinkError(""); }}>网址</button></div>
-      {linkMode === "url" ? <input autoFocus value={linkUrl} onChange={(event) => setLinkUrl(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") applyManualLink(); }} placeholder="https://example.com" /> : <div className="manual-link-target-picker"><button className="manual-link-target-trigger" disabled={!linkTargets.length} onClick={() => setLinkTargetPickerOpen((open) => !open)}>{linkTargets.find((target) => target.id === linkTargetId) ? `${linkTargets.find((target) => target.id === linkTargetId)!.kind === "body" ? "正文" : "补充说明"} · ${linkTargets.find((target) => target.id === linkTargetId)!.title}` : "没有可链接的正文或补充说明"}<ChevronDown size={15} strokeWidth={2} /></button>{linkTargetPickerOpen && <div className="manual-link-target-options">{linkTargets.map((target) => <button key={target.id} className={target.id === linkTargetId ? "active" : ""} onClick={() => { setLinkTargetId(target.id); setLinkTargetPickerOpen(false); }}>{target.kind === "body" ? "正文" : "补充说明"} · {target.title}</button>)}</div>}</div>}
+      <header><b>{linkMode==="setting"?"关联设定":"添加链接"}</b><button title="关闭" onClick={closeLinkPicker}>×</button></header>
+      <div className="manual-link-modes" style={{gridTemplateColumns:"1fr 1fr 1fr"}}><button className={linkMode==="setting"?"active":""} onClick={chooseSetting}>设定</button><button className={linkMode === "document" ? "active" : ""} onClick={() => { setLinkMode("document"); setLinkError(""); }}>项目文档</button><button className={linkMode === "url" ? "active" : ""} onClick={() => { setLinkMode("url"); setLinkError(""); }}>网址</button></div>
+      {linkMode==="setting"?<><input autoFocus placeholder="搜索名称或别名" value={settingQuery} onChange={e=>{setSettingQuery(e.target.value);setSettingTarget("");}}/>
+        <div className="lw-targets">{referenceTargets.filter(t=>[t.title,...(t.aliases??[]).map(a=>a.name)].some(s=>s.toLowerCase().includes(settingQuery.trim().toLowerCase()))).map(t=><button key={t.id} aria-pressed={settingTarget===t.id} onClick={()=>setSettingTarget(t.id)}>{t.title}<small>{t.description}</small></button>)}<small>没有可选的设定</small></div></>:linkMode === "url" ? <input autoFocus value={linkUrl} onChange={(event) => setLinkUrl(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") applyManualLink(); }} placeholder="https://example.com" /> : <div className="manual-link-target-picker"><button className="manual-link-target-trigger" disabled={!linkTargets.length} onClick={() => setLinkTargetPickerOpen((open) => !open)}>{linkTargets.find((target) => target.id === linkTargetId) ? `${linkTargets.find((target) => target.id === linkTargetId)!.kind === "body" ? "正文" : "补充说明"} · ${linkTargets.find((target) => target.id === linkTargetId)!.title}` : "没有可链接的正文或补充说明"}<ChevronDown size={15} strokeWidth={2} /></button>{linkTargetPickerOpen && <div className="manual-link-target-options">{linkTargets.map((target) => <button key={target.id} className={target.id === linkTargetId ? "active" : ""} onClick={() => { setLinkTargetId(target.id); setLinkTargetPickerOpen(false); }}>{target.kind === "body" ? "正文" : "补充说明"} · {target.title}</button>)}</div>}</div>}
       {linkError && <p className="manual-link-error">{linkError}</p>}
-      <footer><button onClick={removeManualLink}>移除链接</button><button className="primary-action" onClick={applyManualLink}>完成</button></footer>
+      <footer>{(linkMode!=="setting"||editor.isActive("documentReference"))&&<button onClick={removeManualLink}>{linkMode==="setting"?"解除此次关联":"移除链接"}</button>}
+      {linkMode==="setting"&&editor.isActive("ignoreReference")&&<button onClick={()=>{const range=savedLinkSelectionRef.current;if(range){editor.chain().focus().setTextSelection(range).unsetMark("ignoreReference").run();closeLinkPicker();hideMenu();normalizeReferences(editor);}}}>恢复自动关联</button>}
+      <button className="primary-action" disabled={linkMode==="setting"&&!settingTarget} onClick={applyManualLink}>完成</button></footer>
     </div>}
     <EditorContent editor={editor} />
-    {!preview && hoveredReference && <div ref={referencePreviewRef} className={`reference-preview ${hoveredReference.placement === "above" ? "is-above" : ""}`} style={{ left: hoveredReference.x + 14, top: hoveredReference.placement === "above" ? hoveredReference.y - 12 : hoveredReference.y + 16 }}><b>{hoveredReference.target.kind && hoveredReference.target.kind !== "url" && <i className={`reference-kind kind-${hoveredReference.target.kind}`}>{hoveredReference.target.kind === "setting" ? "设定" : hoveredReference.target.kind === "body" ? "正文" : hoveredReference.target.kind === "flag" ? "Flag" : "补充说明"}</i>}{hoveredReference.target.title}</b>{hoveredReference.target.previewParts?.length ? <div className="reference-preview-content">{hoveredReference.target.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>{hoveredReference.target.preview || "设定内容为空"}</p>}</div>}
+    {!preview && hoveredReference?.target.card && <SettingCard card={hoveredReference.target.card} x={hoveredReference.x} y={hoveredReference.y} />}
+    {!preview && hoveredReference && !hoveredReference.target.card && <div ref={referencePreviewRef} className={`reference-preview ${hoveredReference.placement === "above" ? "is-above" : ""}`} style={{ left: hoveredReference.x + 14, top: hoveredReference.placement === "above" ? hoveredReference.y - 12 : hoveredReference.y + 16 }}><b>{hoveredReference.target.kind && hoveredReference.target.kind !== "url" && <i className={`reference-kind kind-${hoveredReference.target.kind}`}>{hoveredReference.target.kind === "setting" ? "设定" : hoveredReference.target.kind === "body" ? "正文" : hoveredReference.target.kind === "flag" ? "Flag" : "补充说明"}</i>}{hoveredReference.target.title}</b>{hoveredReference.target.previewParts?.length ? <div className="reference-preview-content">{hoveredReference.target.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>{hoveredReference.target.preview || "设定内容为空"}</p>}</div>}
   </div>;
 }

@@ -11,7 +11,14 @@ pub(in crate::mcp_service) fn schema(name: &str, p: &mut serde_json::Map<String,
         p.insert("importance".into(), importance.clone());
         p.insert("progress".into(), progress.clone());
         p.insert("changesOnly".into(), json!({"type":"boolean"}));
-        for k in ["timelineId", "person", "parentId", "knownDigest"] {
+        for k in [
+            "timelineId",
+            "person",
+            "participantId",
+            "placeId",
+            "parentId",
+            "knownDigest",
+        ] {
             p.insert(k.into(), s.clone());
         }
         p.insert(
@@ -30,7 +37,7 @@ pub(in crate::mcp_service) fn schema(name: &str, p: &mut serde_json::Map<String,
     if name == "propose_events" {
         let many = json!({"type":"array","items":s,"maxItems":100});
         let props = json!({"title":s,"eventId":s,"expectedRevision":s,"timelineId":s,"description":s,"outcome":s,
-       "people":many,"tags":many,"place":s,"documentIds":many,"parentId":s,"start":s,"end":s,"duration":s,"rank":{"type":"integer"},
+       "people":many,"participantIds":{"type":"array","items":s,"maxItems":100,"description":"Align with people. Character/group IDs or empty strings."},"tags":many,"place":s,"placeId":s,"documentIds":many,"parentId":s,"start":s,"end":s,"duration":s,"rank":{"type":"integer"},
        "importance":importance,"progress":progress,
        "sources":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["documentId","sourceRevision"],
        "properties":{"documentId":s,"sourceRevision":s,"excerpt":s,"role":{"type":"string","enum":["primary","recall","mention","note"]}}}},
@@ -46,6 +53,10 @@ impl Event {
             && a["documentId"]
                 .as_str()
                 .is_none_or(|k| self.docs().any(|id| id == k))
+            && a["participantId"]
+                .as_str()
+                .is_none_or(|k| self.participant_ids.iter().any(|v| v == k))
+            && a["placeId"].as_str().is_none_or(|k| self.place_id == k)
             && a["person"]
                 .as_str()
                 .is_none_or(|k| self.people.iter().any(|v| v == k))
@@ -82,8 +93,42 @@ impl Event {
         v
     }
 }
+fn validate_filters(c: &Connection, b: &Board, a: &Value) -> Result<()> {
+    for (field, role) in [
+        ("participantId", DocumentRole::Participant),
+        ("placeId", DocumentRole::Place),
+        ("documentId", DocumentRole::Any),
+    ] {
+        if let Some(id) = a[field].as_str() {
+            role.check(c, field, id)?;
+        }
+    }
+    if a["timelineId"]
+        .as_str()
+        .is_some_and(|id| !b.clocks.iter().any(|clock| clock.id == id))
+    {
+        return Err("INVALID_ARGUMENT: timelineId 在当前项目中不存在".into());
+    }
+    // Check identity before filtering by status. A pending event has an event ID
+    // distinct from the proposal ID. An empty parent selects top-level events.
+    for field in ["eventId", "parentId"] {
+        if let Some(id) = a[field].as_str() {
+            if field == "parentId" && id.is_empty() {
+                continue;
+            }
+            if b.get(id).is_none() && !b.pending.iter().any(|p| p.event.id == id) {
+                return Err(format!(
+                    "INVALID_ARGUMENT: {field} 在当前项目中找不到对应事件，请使用 eventId"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let b = Board::load(c)?;
+    validate_filters(c, &b, a)?;
     let candidate = a["status"] == "candidate";
     let timeline = name == "get_timeline";
     let list = if candidate {
@@ -152,6 +197,12 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
             if !e.people.is_empty() {
                 extras.push(("people", json!(e.people)))
             }
+            if !e.participant_ids.is_empty() {
+                extras.push(("participantIds", json!(e.participant_ids)));
+            }
+            if !e.place_id.is_empty() {
+                extras.push(("placeId", json!(e.place_id)));
+            }
             if !e.relations.is_empty() {
                 extras.push(("relations", json!(e.relations)))
             }
@@ -180,6 +231,10 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
             }
         }
         for (k, v) in extras {
+            if k == "participantIds" && !out["items"][i]["people"].is_array() {
+                omitted += 1;
+                continue;
+            }
             out["items"][i][k] = v;
             if !fits(&out, budget.saturating_sub(40)) {
                 out["items"][i].as_object_mut().unwrap().remove(k);
@@ -217,7 +272,11 @@ impl Board {
             .find(|e| e.memory_ids.iter().any(|k| k == id))
             .map(Event::brief)
     }
-    pub(in crate::mcp_service) fn dependencies(&self) -> BTreeMap<String, Vec<Value>> {
+    pub(in crate::mcp_service) fn dependencies(
+        &self,
+        c: &Connection,
+    ) -> Result<BTreeMap<String, Vec<Value>>> {
+        let mut setting_hashes = BTreeMap::<String, Option<String>>::new();
         let mut result = BTreeMap::<String, Vec<Value>>::new();
         let hashes: BTreeMap<_, _> = self.events.iter().map(|e| (&*e.id, e.revision())).collect();
         for e in self.events.iter().filter(|e| e.active()) {
@@ -230,11 +289,30 @@ impl Board {
             if !related.is_empty() {
                 v["relationsDigest"] = json!(doc::hash(&json!(related)))
             }
+            // A profile edit affects checks for the event's source chapters, even
+            // when the participant is only mentioned by a local name in the story.
+            let mut profiles = vec![];
+            for id in e
+                .participant_ids
+                .iter()
+                .chain(std::iter::once(&e.place_id))
+                .filter(|id| !id.is_empty())
+            {
+                if !setting_hashes.contains_key(id) {
+                    let digest = super::super::reads::lookup(c, id)?
+                        .map(|d| doc::hash(&json!([d.title, d.setting])));
+                    setting_hashes.insert(id.clone(), digest);
+                }
+                profiles.push(setting_hashes[id].clone());
+            }
+            if !profiles.is_empty() {
+                v["settingsDigest"] = json!(doc::hash(&json!(profiles)));
+            }
             for id in e.docs().collect::<BTreeSet<_>>() {
                 result.entry(id.clone()).or_default().push(v.clone())
             }
         }
-        result
+        Ok(result)
     }
     pub(in crate::mcp_service) fn context(
         &self,

@@ -1,6 +1,6 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
 
-export type ReferenceTarget = { id: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[] };
+export type ReferenceTarget = { id: string; title: string; aliases?: {name:string;auto:boolean}[]; description?:string; card?:import("../lib/settings").SettingCardData; preview: string; previewParts?: { type: "text" | "image"; value: string }[] };
 type ContentNode = { type?: string; text?: string; marks?: { type: string; attrs?: Record<string, unknown> }[]; content?: ContentNode[]; [key: string]: unknown };
 
 export const DocumentReference = Mark.create({
@@ -11,15 +11,29 @@ export const DocumentReference = Mark.create({
   renderHTML({ HTMLAttributes }) { return ["span", mergeAttributes(HTMLAttributes, { "data-document-reference": "", class: "document-reference" }), 0]; },
 });
 
+// Persist opt-out only on the selected text, never on the whole name.
+export const IgnoreReference = Mark.create({
+  name:"ignoreReference", inclusive:false,
+  parseHTML(){return [{tag:"span[data-ignore-reference]"}]},
+  renderHTML(){return ["span",{"data-ignore-reference":""},0]},
+});
+
 function escapeExpression(value: string) { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 
 export function addDocumentReferences(content: ContentNode, targets: ReferenceTarget[]): ContentNode {
-  const usableTargets = targets.filter((target) => target.title.trim()).sort((left, right) => right.title.length - left.title.length);
-  if (!usableTargets.length) return content;
-  const targetByTitle = new Map(usableTargets.map((target) => [target.title, target]));
-  const expression = new RegExp(usableTargets.map((target) => escapeExpression(target.title)).join("|"), "g");
+  // Imported or externally edited data may predate uniqueness checks.
+  const targetByTitle = new Map<string,ReferenceTarget|null>();
+  for (const target of targets) {
+    for (const a of [{name:target.title,auto:true},...target.aliases??[]]) {
+      if(!a.name.trim())continue;
+      targetByTitle.set(a.name,a.auto&&!targetByTitle.has(a.name)?target:null);
+    }
+  }
+  const words=[...targetByTitle.keys()].filter(k=>targetByTitle.get(k)).sort((a,b)=>b.length-a.length);
+  if(!words.length)return content;
+  const expression = new RegExp(words.map(escapeExpression).join("|"),"g");
   const transform = (node: ContentNode): ContentNode[] => {
-    if (node.type === "text" && node.text && !node.marks?.some((mark) => mark.type === "documentReference" || mark.type === "manualLink")) {
+    if (node.type === "text" && node.text && !node.marks?.some((mark) => mark.type === "documentReference" || mark.type === "manualLink" || mark.type === "ignoreReference")) {
       const parts: ContentNode[] = []; let cursor = 0; let match: RegExpExecArray | null;
       while ((match = expression.exec(node.text)) !== null) {
         if (match.index > cursor) parts.push({ ...node, text: node.text.slice(cursor, match.index) });

@@ -53,7 +53,7 @@ fn capture(id: &str) -> Result<Manifest> {
             },
         );
     }
-    let mut docs = tx.prepare("SELECT id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at FROM documents").map_err(err)?;
+    let mut docs = tx.prepare(&format!("SELECT {} FROM documents",store::DOCUMENT_COLUMNS)).map_err(err)?;
     for row in docs.query_map([], store::document_row).map_err(err)? {
         let mut d = row.map_err(err)?;
         // Position is compared separately, so a move alone doesn't count as rewriting.

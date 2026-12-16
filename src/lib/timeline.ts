@@ -43,6 +43,8 @@ export type StoryEvent = {
   progress: keyof typeof stages;
   parentId: string;
   people: string[];
+  participantIds?: string[];
+  placeId?: string;
   tags: string[];
   place: string;
   documentIds: string[];
@@ -133,6 +135,8 @@ export function eventInput(e: StoryEvent) {
     place,
     documentIds,
     relations,
+    ...(e.participantIds !== undefined ? { participantIds: e.participantIds } : {}),
+    ...(e.placeId !== undefined ? { placeId: e.placeId } : {}),
     sources: sources.map(({ state, position, ...a }) => a),
   };
 }
@@ -170,6 +174,15 @@ export function dateLabel(e: StoryEvent, clock?: Clock) {
 }
 export const needsReview = (e: StoryEvent) => e.sources.some((a) => a.state && a.state !== "current");
 export type Occurrence = { event: StoryEvent; source?: Anchor; depth: number; children?: boolean };
+export function actors(e: StoryEvent, docs: Map<string, ProjectDocument>) {
+  return e.people.map((name, i) => {
+    const id = e.participantIds?.[i] || "";
+    const doc = docs.get(id);
+    const group = doc?.setting?.base === "group";
+    const invalid = !!id && !group && doc?.setting?.base !== "character";
+    return { key: id ? "id:" + id : name, label: doc?.title ?? name, name, id, group, invalid };
+  });
+}
 export function timelineRows(
   events: StoryEvent[],
   f: Filters,
@@ -177,23 +190,39 @@ export function timelineRows(
   docs: ProjectDocument[],
   collapsed: Set<string>,
 ): Occurrence[] {
-  const doc = docs.find((d) => d.id === f.documentId);
+  const byId = new Map(docs.map((d) => [d.id, d]));
+  const doc = byId.get(f.documentId);
   const q = f.query.trim().toLowerCase();
   const matches = events.filter(
     (e) =>
       (!f.timelineId || f.timelineId === e.timelineId) &&
-      (!f.person || e.people.includes(f.person)) &&
+      (!f.person ||
+        actors(e, byId).some((a) => a.key === f.person) ||
+        (!f.person.startsWith("id:") && e.people.includes(f.person))) &&
       (!f.tag || e.tags.includes(f.tag)) &&
       (!f.importance || f.importance === e.importance) &&
       (f.progress ? f.progress === e.progress : e.progress !== "discarded") &&
       (!q ||
-        [e.title, e.description, e.outcome, e.place, ...e.tags, ...e.people].some((v) =>
-          v.toLowerCase().includes(q),
-        )) &&
+        [
+          e.title,
+          e.description,
+          e.outcome,
+          e.place,
+          ...e.tags,
+          ...e.people,
+          ...[...(e.participantIds ?? []), e.placeId ?? ""].flatMap((id) => {
+            const d = byId.get(id);
+            return d ? [d.title, ...(d.setting?.aliases.map((a) => a.name) ?? [])] : [];
+          }),
+        ].some((v) => v.toLowerCase().includes(q))) &&
       (!f.documentId ||
         e.sources.some((a) => a.documentId === f.documentId) ||
         e.documentIds.includes(f.documentId) ||
-        (doc?.kind === "setting" && e.people.includes(doc.title))) &&
+        e.participantIds?.includes(f.documentId) ||
+        e.placeId === f.documentId ||
+        (doc?.kind === "setting" &&
+          !doc.setting &&
+          e.people.some((n, i) => !e.participantIds?.[i] && n === doc.title))) &&
       (!f.range ||
         (f.range === "unplanned"
           ? unscheduled(e)

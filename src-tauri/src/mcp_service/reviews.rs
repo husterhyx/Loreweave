@@ -237,7 +237,7 @@ impl<'a> Index<'a> {
         Ok(Self {
             c,
             sources: BTreeMap::new(),
-            events: board.dependencies(),
+            events: board.dependencies(c)?,
             global: doc::hash(&json!(memories.get(""))),
             memories,
         })

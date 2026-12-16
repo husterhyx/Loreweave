@@ -23,7 +23,7 @@ pub fn revision(d: &Document) -> String {
         }
     }
     normalize(&mut content);
-    hash(&json!([
+    let mut fields=json!([
         d.id,
         d.title,
         d.kind,
@@ -32,7 +32,9 @@ pub fn revision(d: &Document) -> String {
         content,
         d.directory_id,
         d.sort_order
-    ]))
+    ]);
+    if let Some(p)=&d.setting {fields.as_array_mut().unwrap().push(json!(p));}
+    hash(&fields)
 }
 pub fn parse(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| json!({"type":"doc","content": raw.lines().map(|s| if s.is_empty() {json!({"type":"paragraph"})} else {json!({"type":"paragraph","content":[{"type":"text","text":s}]})}).collect::<Vec<_>>()}))
@@ -178,6 +180,7 @@ pub fn validate(
                         | "highlight"
                         | "spoiler"
                         | "documentReference"
+                        | "ignoreReference"
                         | "manualLink"
                         | "flagReference"
                         | "link"

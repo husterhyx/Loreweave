@@ -1,3 +1,6 @@
+import SettingCard, { CoverImage } from "../components/SettingCard";
+import SettingForm, { SettingUsage } from "../components/SettingForm";
+import { blankSetting, settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
 import Timeline from "../components/Timeline";
 import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
 import { GitCommitVertical } from "lucide-react";
@@ -272,8 +275,10 @@ function imageExtensionForFile(file: File) {
   const fromName = file.name.match(/\.(png|jpe?g|gif|webp|avif)$/i)?.[1]?.toLowerCase();
   return fromName === "jpeg" ? "jpg" : fromName ?? imageMimeExtensions[file.type] ?? null;
 }
-function hydrateDocumentImageSources(documents: ProjectDocument[], assets: ImageAsset[]) {
-  const sourceByAssetId = new Map(assets.map((asset) => [asset.id, convertFileSrc(asset.path)]));
+function assetSources(assets: ImageAsset[]) {
+  return new Map(assets.map((asset) => [asset.id, convertFileSrc(asset.path)]));
+}
+function hydrateDocumentImageSources(documents: ProjectDocument[], sourceByAssetId: ReadonlyMap<string,string>) {
   return documents.map((document) => {
     try {
       const content = JSON.parse(document.content) as unknown;
@@ -376,7 +381,13 @@ export default function App() {
   const [imageInsertRequest, setImageInsertRequest] = useState<{ id: number; src: string; assetId: string | null; title: string } | null>(null);
   const [imageInsertSequence, setImageInsertSequence] = useState(0);
   const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null>(null);
-  const [inspectorPreview, setInspectorPreview] = useState<{ title: string; kind: DocumentKind; preview: string; previewParts: PreviewPart[]; x: number; y: number } | null>(null);
+  const [sources, setSources] = useState(() => new Map<string, string>());
+  function hydrateProject(items: ProjectDocument[], assets: ImageAsset[]) {
+    const next = assetSources(assets);
+    setSources(next);
+    return hydrateDocumentImageSources(items,next);
+  }
+  const [inspectorPreview, setInspectorPreview] = useState<{ card?: SettingCardData; right?:number; title: string; kind: DocumentKind; preview: string; previewParts: PreviewPart[]; x: number; y: number } | null>(null);
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
@@ -405,7 +416,11 @@ export default function App() {
   const [renameDirectoryError, setRenameDirectoryError] = useState("");
   const [documentTitleError, setDocumentTitleError] = useState("");
   const [documentKind, setDocumentKind] = useState<DocumentKind>("body");
-  const [dialog, setDialog] = useState<"project" | "document" | "directory" | null>(null);
+  const [dialog, setDialog] = useState<"project" | "document" | "directory" | "setting" | null>(null);
+  const [typeColors, setTypeColors] = useState(() => new Map<string, TypeColor>());
+  const [byType,setByType]=useState(()=>localStorage.getItem("lw-setting-view")==="type");
+  const [savingDocumentForm, setSavingDocumentForm] = useState(false);
+  const [profileDraft,setProfileDraft]=useState<ProjectDocument|null>(null);
   const [renameProjectOpen, setRenameProjectOpen] = useState(false);
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -510,7 +525,7 @@ export default function App() {
   const mcpBusyRef = useRef<() => EditorBusyReason | null>(() => "local_write");
   mcpBusyRef.current = () => saveConflict ? "save_conflict"
     : pendingSaveRef.current ? "pending_save"
-    : hasLocalWrites() ? "local_write"
+    : dialog==="setting" || hasLocalWrites() ? "local_write"
     : cloudBusyRef.current ? "cloud_sync" : null;
   useEffect(() => {
     let disposed = false;
@@ -547,14 +562,16 @@ export default function App() {
     const generation = cloudEditGeneration.current;
     if (pendingSaveRef.current || hasLocalWrites()) { setStatus("AI 已修改项目；本地草稿保留，保存时将检查版本"); return; }
     const items = await projectApi.listProjects();
-    const docs = project && items.some(p => p.id === project.id) ? await projectApi.listDocuments(project.id) : [];
-    const dirs = project && items.some(p => p.id === project.id) ? await projectApi.listDirectories(project.id) : [];
-    const assets = project && items.some(p => p.id === project.id) ? await projectApi.listImageAssets(project.id) : [];
+    const current = items.find(p => p.id === project?.id);
+    const docs = current ? await projectApi.listDocuments(current.id) : [];
+    const dirs = current ? await projectApi.listDirectories(current.id) : [];
+    const assets = current ? await projectApi.listImageAssets(current.id) : [];
+    const colors = current ? await projectApi.listSettingTypeColors(current.id) : {};
     if (generation !== cloudEditGeneration.current || pendingSaveRef.current || hasLocalWrites()) return;
     setProjects(orderProjectsByRecency(items));
     if (project) {
-      const current = items.find(p => p.id === project.id);
-      setProject(current ?? null); setDocuments(hydrateDocumentImageSources(docs, assets)); setDirectories(dirs);
+      setTypeColors(new Map(Object.entries(colors)));
+      setProject(current ?? null); setDocuments(hydrateProject(docs, assets)); setDirectories(dirs);
       setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
     }
     setReferenceRevision(v => v + 1);
@@ -607,7 +624,7 @@ export default function App() {
       const [docs, dirs, assets] = await Promise.all([projectApi.listDocuments(current.id), projectApi.listDirectories(current.id), projectApi.listImageAssets(current.id)]);
       if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration || pendingSaveRef.current) return;
       setProject(current);
-      setDocuments(hydrateDocumentImageSources(docs, assets));
+      setDocuments(hydrateProject(docs, assets));
       setDirectories(dirs);
       setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
       setReferenceRevision(v => v + 1);
@@ -683,7 +700,11 @@ export default function App() {
       const titleIndex = document.title.toLocaleLowerCase().indexOf(normalizedKeyword);
       const content = documentSearchText(document.content);
       const contentIndex = content.toLocaleLowerCase().indexOf(normalizedKeyword);
-      if (titleIndex < 0 && contentIndex < 0) return [];
+      if (titleIndex < 0 && contentIndex < 0) {
+        const text=settingText(document);
+        const hit=text.toLocaleLowerCase().indexOf(normalizedKeyword);
+        return hit<0 ? [] : [{document,snippet:searchSnippet(text,hit,keyword.length)}];
+      }
       return [{ document, snippet: contentIndex >= 0 ? searchSnippet(content, contentIndex, keyword.length) : "" }];
     });
   }, [documents, preview, query, searchKind]);
@@ -701,8 +722,8 @@ export default function App() {
     [iconQuery],
   );
   const referenceTargets = useMemo(
-    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId, referencePreviewCharacterLimit],
+    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = settingPreview(document, sources, referencePreviewCharacterLimit, typeColors); return { id: document.id, title: document.title, card:preview.card, aliases:document.setting?.aliases, description:typeLabel(document)+" · "+(document.setting?.summary||preview.text), preview: preview.text, previewParts: preview.parts }; }),
+    [documents, activeId, referencePreviewCharacterLimit, sources, typeColors],
   );
   const manualLinkTargets = useMemo(
     () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: preview.text, previewParts: preview.parts }; }),
@@ -810,6 +831,16 @@ export default function App() {
     setImageError("");
     setActiveOutlineIndex(null);
   }, [activeId, preview]);
+  useEffect(()=>{
+    if(!inspectorPreview) return;
+    const hide = ()=>setInspectorPreview(null);
+    window.addEventListener("scroll",hide,true);
+    window.addEventListener("pointerdown",hide,true);
+    return ()=>{
+      window.removeEventListener("scroll",hide,true);
+      window.removeEventListener("pointerdown",hide,true);
+    }
+  },[inspectorPreview]);
   useEffect(() => {
     const targetDocument = documents.find((document) => document.id === activeId);
     if (!targetDocument) return;
@@ -1183,12 +1214,14 @@ export default function App() {
     setReviewRequest(null);
     setProject(next);
     setStatus("正在读取文档…");
-    const [rawItems, directoryItems, imageAssets] = await Promise.all([
+    const [rawItems, directoryItems, imageAssets, colors] = await Promise.all([
       projectApi.listDocuments(next.id),
       projectApi.listDirectories(next.id),
       projectApi.listImageAssets(next.id),
+      projectApi.listSettingTypeColors(next.id),
     ]);
-    const items = hydrateDocumentImageSources(rawItems, imageAssets);
+    setTypeColors(new Map(Object.entries(colors)));
+    const items = hydrateProject(rawItems, imageAssets);
     setDocuments(items);
     setDirectories(directoryItems);
     const restoredWorkspace = workspace ?? readProjectWorkspaces()[next.id] ?? null;
@@ -1350,13 +1383,39 @@ export default function App() {
     setQuery("");
     setStatus(projects.length ? "选择一个项目继续创作，或创建新的故事世界" : "创建一个项目，开始编织故事世界");
   }
-  async function createDocument() {
+  async function editSetting(doc:ProjectDocument) {
+    if(!project || doc.kind!=="setting") return;
+    try{
+      await flushPendingSave();
+      await settleLocalWrites();
+      const [items, assets] = await Promise.all([projectApi.listDocuments(project.id),projectApi.listImageAssets(project.id)]);
+      const fresh=items.find(d=>d.id===doc.id);
+      if(!fresh)throw new Error("设定已删除，请刷新项目");
+      setSources(assetSources(assets));
+      setProfileDraft(fresh);
+      setDocumentName(fresh.title);
+      setDialog("setting");
+    }catch(e){setStatus(String(e));}
+  }
+  async function saveSetting(setting:SettingProfile, typeColor?:TypeColor){
+    if(!project||!profileDraft)return;
+    const next={...profileDraft,title:documentName.trim(),setting};
+    const saved=await projectApi.saveDocument(project.id,next,typeColor);
+    if (typeColor) setTypeColors(prev => new Map(prev).set(setting.custom, typeColor));
+    setDocuments(items=>items.map(d=>d.id===next.id?{...d,title:saved.title,setting,revision:saved.revision,updatedAt:saved.updatedAt}:d));
+    setReferenceRevision(n=>n+1);
+    setDialog(null);setProfileDraft(null);setStatus("设定已保存");
+    void createAutomaticBackup(project.id);
+  }
+  async function createDocument(setting?:SettingProfile, typeColor?:TypeColor) {
     if (!project) return;
     const title = documentName.trim() || "未命名文档";
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setDocumentTitleError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`); return; }
     if (documents.some((document) => document.kind === documentKind && document.title === title)) { setDocumentTitleError("同一文档类型下不能使用重复标题"); return; }
     try {
-      const created = await projectApi.createDocument(project.id, title, documentKind, newDocumentDirectoryId);
+      await flushPendingSave();
+      const created = await projectApi.createDocument(project.id, title, documentKind, newDocumentDirectoryId,setting,typeColor);
+      if (setting && typeColor) setTypeColors(prev => new Map(prev).set(setting.custom, typeColor));
       setDocuments((items) => [...items, created]);
       setActiveId(created.id);
       setPreview(false);
@@ -1369,6 +1428,7 @@ export default function App() {
       setDialog(null);
       setStatus("所有更改已保存");
     } catch (error) {
+      if(setting)throw error;
       setDocumentTitleError(String(error));
     }
   }
@@ -1459,6 +1519,7 @@ export default function App() {
     const next = { ...active, ...patch };
     if (patch.title !== undefined) {
       const title = patch.title.trim();
+      if(active.kind==="setting"){const message=nameConflict(documents,active.id,title,active.setting);if(message){setStatus(message);return;}}
       if (!title || title.length > MAX_DOCUMENT_TITLE_LENGTH || documents.some((document) => document.id !== active.id && document.kind === active.kind && document.title === title)) {
         setStatus(!title ? "文档标题不能为空" : title.length > MAX_DOCUMENT_TITLE_LENGTH ? `文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。` : "同一文档类型下不能使用重复标题。");
         return;
@@ -1710,8 +1771,19 @@ export default function App() {
     flagFocusSequenceRef.current += 1;
     setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId, targetId, occurrenceIndex });
   }
-  function showInspectorPreview(event: React.MouseEvent<HTMLButtonElement>, document: ProjectDocument, preview: string | PreviewPayload) {
+  function showDocumentPreview(event: React.MouseEvent<HTMLElement>, document: ProjectDocument) {
+    const payload = document.kind === "setting"
+      ? settingPreview(document, sources, referencePreviewCharacterLimit, typeColors)
+      : documentPreviewPayload(document.content, referencePreviewCharacterLimit);
+    showInspectorPreview(event, document, payload);
+  }
+  function showInspectorPreview(event: React.MouseEvent<HTMLElement>, document: ProjectDocument, preview: string | (PreviewPayload & {card?:SettingCardData})) {
     const bounds = event.currentTarget.getBoundingClientRect();
+    if (typeof preview !== "string" && preview.card) {
+      setInspectorPreview({title:document.title, kind:document.kind, card:preview.card, preview:preview.text,
+        previewParts:[], x:bounds.left, right:bounds.right, y:bounds.top});
+      return;
+    }
     const previewWidth = Math.min(270, window.innerWidth - 24);
     const gap = 12;
     const left = bounds.right + gap + previewWidth <= window.innerWidth - 12
@@ -1782,6 +1854,7 @@ export default function App() {
     const document = documents.find((item) => item.id === renameDocumentId);
     if (!document) return;
     const title = renameTitle.trim();
+    if(document.kind==="setting"){const message=nameConflict(documents,document.id,title,document.setting);if(message){setRenameDocumentError(message);return;}}
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setRenameDocumentError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。`); return; }
     if (documents.some((item) => item.id !== document.id && item.kind === document.kind && item.title === title)) { setRenameDocumentError("同一文档类型下不能使用重复标题。"); return; }
     const renamedDocuments = documents.map((item) => {
@@ -1870,7 +1943,7 @@ export default function App() {
     } catch (error) {
       setStatus(`排序失败：${String(error)}`);
       const refreshed = await projectApi.listDocuments(project.id);
-      setDocuments(refreshed);
+      setDocuments(hydrateDocumentImageSources(refreshed,sources));
     }
   }
   async function moveDocumentToDirectory(documentId: string, directoryId: string | null) {
@@ -1891,7 +1964,7 @@ export default function App() {
     } catch (error) {
       setStatus(`移动文档失败：${String(error)}`);
       const refreshed = await projectApi.listDocuments(project.id);
-      setDocuments(refreshed);
+      setDocuments(hydrateDocumentImageSources(refreshed,sources));
     }
   }
   function enterPreview() {
@@ -2008,6 +2081,8 @@ export default function App() {
       tabIndex={0}
       data-document-id={item.id}
       data-document-kind={item.kind}
+      onMouseEnter={event=>{if(item.kind==="setting" && !draggedId && !contextMenu) showDocumentPreview(event,item)}}
+      onMouseLeave={()=>setInspectorPreview(null)}
       className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -2021,8 +2096,8 @@ export default function App() {
       onClick={() => navigateToDocument(item.id, { scrollSidebar: false })}
     >
       <DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} />
-      <span>{item.title}</span>
-      {!preview && !query && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
+      {byType&&item.kind==="setting"?<span className="lw-subtitle">{item.title}<small>{item.setting?.summary||"待补充介绍"}</small></span>:<span>{item.title}</span>}
+      {!preview && !query && !(byType&&item.kind==="setting") && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
     </div>
   );
   if (loading)
@@ -2077,6 +2152,8 @@ export default function App() {
     <main
       className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
     >
+      {inspectorPreview?.card && <SettingCard card={inspectorPreview.card} x={inspectorPreview.x} right={inspectorPreview.right} y={inspectorPreview.y} />}
+      {inspectorPreview && !inspectorPreview.card && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
       {notification && <div className="app-notification" role="status">✓　{notification}</div>}
       {previewReadingHint && <div className={`preview-reading-hint ${previewReadingHintVisible ? "is-visible" : ""}`} role="status" onTransitionEnd={(event) => { if (event.propertyName === "opacity" && !previewReadingHintVisible) setPreviewReadingHint(null); }}>{previewReadingHint}</div>}
       <button
@@ -2180,46 +2257,23 @@ export default function App() {
                     <small>{entries.length}</small>
                   </button>
                   {!collapsed && <>
-                    {entries.filter((item) => !item.directoryId).map((item) => (
-                      <div
-                        key={item.id}
-                        role="button"
-                        tabIndex={0}
-                        data-document-id={item.id}
-                        data-document-kind={item.kind}
-                        className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setKindContextMenu(null);
-                          setDirectoryContextMenu(null);
-                          setContextMenu({
-                            documentId: item.id,
-                            x: Math.min(event.clientX, window.innerWidth - 176),
-                            y: Math.min(
-                              event.clientY,
-                              window.innerHeight - 150,
-                            ),
-                          });
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ")
-                            navigateToDocument(item.id, { scrollSidebar: false });
-                        }}
-                        onClick={() => navigateToDocument(item.id, { scrollSidebar: false })}
-                      >
-                        <DocumentIcon
-                          icon={item.icon}
-                          kind={item.kind}
-                          color={item.iconColor}
-                        />{" "}
-                        <span>{item.title}</span>
-                        {!preview && !query && (
-                          <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}>
-                            <GripVertical size={14} strokeWidth={1.7} />
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                    {kind.value==="setting"&&<div className="lw-setting-switch">
+                      <button aria-pressed={!byType} onClick={()=>{setByType(false);localStorage.setItem("lw-setting-view","dir")}}>目录</button>
+                      <button aria-pressed={byType} onClick={()=>{setByType(true);localStorage.setItem("lw-setting-view","type")}}>类型</button>
+                      {!preview&&<button onClick={()=>{setDocumentKind("setting");openDocumentDialog()}}><Plus size={13}/> 新建设定</button>}
+                    </div>}
+                    {byType&&kind.value==="setting"?[...new Set(entries.map(typeLabel))].sort((a,b)=>a.localeCompare(b,"zh")).map(label=>{
+                      const group=entries.filter(d=>typeLabel(d)===label);
+                      return <details className="lw-by-type" key={label} open>
+                        <summary data-type-color={settingColor(group[0].setting, typeColors)}>
+                          <ChevronRight size={14} aria-hidden="true" />
+                          <strong title={label}>{label}</strong>
+                          <small>{group.length}</small>
+                        </summary>
+                        {group.map(renderSidebarDocument)}
+                      </details>
+                    }):<>
+                    {entries.filter((item) => !item.directoryId).map(renderSidebarDocument)}
                   {kindDirectories.map((directory) => {
                     const directoryEntries = entries.filter((item) => item.directoryId === directory.id);
                     const directoryCollapsed = collapsedDirectories.has(directory.id);
@@ -2232,6 +2286,7 @@ export default function App() {
                       {!directoryCollapsed && directoryEntries.map(renderSidebarDocument)}
                     </div>;
                   })}
+                  </>}
                   </>}
                 </section>
               );
@@ -2432,7 +2487,19 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <p className="meta">◷　{displayUpdatedAt(active.updatedAt)}</p>
+              <p className="meta"><Clock size={12} aria-hidden="true" />{displayUpdatedAt(active.updatedAt)}</p>
+              {active.kind==="setting"&&<div className="lw-summary">
+                <CoverImage className="lw-cover-image" src={active.setting?.coverAssetId && sources.get(active.setting.coverAssetId)} />
+                <button data-type-color={settingColor(active.setting, typeColors)} disabled={preview} onClick={()=>void editSetting(active)}>
+                  {typeLabel(active)}{!preview&&" · 编辑资料"}
+                </button>
+                <div>{active.setting?.summary || "待补充简短介绍"}
+                {active.setting && (active.setting.aliases.length>0||active.setting.attributes.length>0)&&<details className="lw-read-profile" key={active.id}>
+                  <summary>别名与属性</summary>
+                  {!!active.setting.aliases.length&&<div><b>别名</b><span>{active.setting.aliases.map(a=>a.name).join("、")}</span></div>}
+                  {active.setting.attributes.map(a=><div key={a.key}><b>{a.key}</b><span>{a.value}</span></div>)}
+                </details>}</div>
+              </div>}
               <RichEditor
                 onEvent={selection=>void openTimeline({selection})}
                 onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
@@ -2493,7 +2560,7 @@ export default function App() {
               </section>}
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
-                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showInspectorPreview(event, document, documentPreviewPayload(document.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span><small className="backlink-count">{countReferenceOccurrences(active.content, document.id) + countManualDocumentLinkOccurrences(active.content, document.id)} 次</small></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
+                {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showDocumentPreview(event, document)} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span><small className="backlink-count">{countReferenceOccurrences(active.content, document.id) + countManualDocumentLinkOccurrences(active.content, document.id)} 次</small></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
               </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
@@ -2517,7 +2584,7 @@ export default function App() {
                   {imageError && <small className="image-insert-error">{imageError}</small>}
                 </div>}
               </section>}
-              {inspectorPreview && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
+
               <div className="inspector-bottom-actions">
                 {preview && active.kind === "body" && readingBodyDocuments.length > 1 && (
                   <section className="preview-reading-navigation" aria-label="正文连续阅读">
@@ -2610,7 +2677,9 @@ export default function App() {
               const title = Array.from(draft.document.title).slice(0, 10).join("") + "草稿" + Date.now().toString().slice(-6);
               const available = await projectApi.listProjects();
               const destination = available.some(p => p.id === draft.projectId) ? draft.projectId : (await projectApi.createProject("恢复草稿")).id;
-              const created = await projectApi.createDocument(destination, title, draft.document.kind);
+              const copied=draft.document.kind==="setting"?{...(draft.document.setting??blankSetting()),summary:draft.document.setting?.summary||"恢复的本地草稿",aliases:[]}:undefined;
+              if (copied?.coverAssetId && (destination!==draft.projectId || !(await projectApi.listImageAssets(destination)).some(a=>a.id===copied.coverAssetId))) delete copied.coverAssetId;
+              const created = await projectApi.createDocument(destination, title, draft.document.kind,null,copied);
               await projectApi.saveDocument(destination, { ...created, content: draft.document.content });
               if (saveTimer.current) window.clearTimeout(saveTimer.current);
               pendingSaveRef.current = null; setSaveConflict(null); await refreshExternalChanges();
@@ -2673,33 +2742,23 @@ export default function App() {
           </button>
         </div>
       )}
-      {dialog === "document" && (
-        <Dialog title="新建文档" onClose={() => { setDialog(null); setNewDocumentDirectoryId(null); }}>
-          <input
-            autoFocus
-            value={documentName}
-            maxLength={MAX_DOCUMENT_TITLE_LENGTH}
-            onChange={(event) => { setDocumentName(event.target.value); setDocumentTitleError(""); }}
-            placeholder="文档标题"
-          />
-          <select
-            value={documentKind}
-            disabled={Boolean(newDocumentDirectoryId)}
-            onChange={(event) => setDocumentKind(event.target.value as DocumentKind)}
-          >
-            {kinds.map((kind) => (
-              <option key={kind.value} value={kind.value}>
-                {kind.label}
-              </option>
-            ))}
-          </select>
-          {documentTitleError && <p className="form-error">{documentTitleError}</p>}
-          <button
-            className="primary-action"
-            onClick={() => void createDocument()}
-          >
-            创建文档
-          </button>
+      {project && (dialog==="setting" || dialog==="document") && (
+        <Dialog className="lw-profile-dialog" busy={savingDocumentForm}
+          title={dialog==="setting"?"编辑设定":documentKind==="setting"?"新建设定":"新建文档"}
+          onClose={()=>{setDialog(null);setNewDocumentDirectoryId(null);setProfileDraft(null)}}>
+          <SettingForm typeColors={typeColors} onBusyChange={setSavingDocumentForm} projectId={project.id} docs={documents} doc={dialog==="setting"?profileDraft??undefined:undefined}
+            sources={sources} onImported={asset=>setSources(prev=>new Map(prev).set(asset.id,convertFileSrc(asset.path)))}
+            maxLength={MAX_DOCUMENT_TITLE_LENGTH} title={documentName}
+            basic={dialog==="document"&&documentKind!=="setting"?{create:()=>createDocument(),error:documentTitleError}:undefined}
+            onTitle={name=>{setDocumentName(name);setDocumentTitleError("")}}
+            save={dialog==="setting"?saveSetting:createDocument}>
+            {dialog==="document" && <label>文档类别
+              <select value={documentKind} disabled={Boolean(newDocumentDirectoryId)}
+                onChange={e=>{setDocumentKind(e.target.value as DocumentKind);setDocumentTitleError("")}}>
+                {kinds.map(k=><option key={k.value} value={k.value}>{k.label}</option>)}
+              </select>
+            </label>}
+          </SettingForm>
         </Dialog>
       )}
       {dialog === "directory" && (
@@ -2746,7 +2805,7 @@ export default function App() {
           if (data.document) {
             const doc = data.document;
             const assets = await projectApi.listImageAssets(project.id).catch(() => []);
-            const [hydrated] = hydrateDocumentImageSources([doc],assets);
+            const [hydrated] = hydrateDocumentImageSources([doc],assetSources(assets));
             setDocuments(items=>items.map(d=>d.id===doc.id ? hydrated : d));
             setReferenceRevision(r=>r+1);
           }
@@ -2837,6 +2896,7 @@ export default function App() {
         const documentCount = documents.filter((document) => document.directoryId === directory.id).length;
         return <Dialog title="删除目录" onClose={() => setDeleteDirectoryId(null)}>
           <p className="delete-copy">确定删除“{directory.title}”吗？目录中的 {documentCount} 篇文档也会被一并永久删除，此操作无法撤销</p>
+          {directory.kind==="setting"&&project&&<SettingUsage remove projectId={project.id} ids={documents.filter(d=>d.directoryId===directory.id).map(d=>d.id)}/>}
           <div className="delete-dialog-actions">
             <button onClick={() => setDeleteDirectoryId(null)}>取消</button>
             <button className="danger-action" onClick={() => void deleteDirectory()}>删除目录及文档</button>
@@ -2848,6 +2908,7 @@ export default function App() {
           <p className="delete-copy">
             确定删除“{active.title}”吗？此操作无法撤销。
           </p>
+          {active.kind==="setting"&&project&&<SettingUsage remove projectId={project.id} ids={[active.id]}/>}
           <div className="delete-dialog-actions">
             <button onClick={() => setDeleteDialogOpen(false)}>取消</button>
             <button
@@ -2866,22 +2927,24 @@ function Dialog({
   title,
   children,
   onClose,
+  busy = false,
   className = "",
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  busy?: boolean;
   className?: string;
 }) {
   return (
-    <div className={`overlay ${className}`.trim()} onMouseDown={onClose}>
+    <div className={`overlay ${className}`.trim()} onMouseDown={busy ? undefined : onClose}>
       <section
         className="settings create-dialog"
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header>
           <b>{title}</b>
-          <button onClick={onClose}>×</button>
+          <button disabled={busy} onClick={onClose}>×</button>
         </header>
         {children}
       </section>

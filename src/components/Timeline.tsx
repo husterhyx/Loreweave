@@ -37,6 +37,7 @@ import {
   timelineRows,
   trackGroups,
   type Board,
+  actors,
   type StoryEvent,
   type TimelineRequest,
   type Filters,
@@ -65,7 +66,7 @@ const layouts = [
   ["story", "故事顺序", GitCommitVertical],
   ["narrative", "叙述顺序", ListOrdered],
   ["tree", "事件层级", ListTree],
-  ["tracks", "人物对照", Columns3],
+  ["tracks", "参与者对照", Columns3],
 ] as const;
 const unique = (values: string[]) => [...new Set(values)].sort((a, b) => a.localeCompare(b, "zh-CN"));
 const opts = (values: string[]) =>
@@ -75,31 +76,50 @@ const opts = (values: string[]) =>
     </option>
   ));
 function Tracks({
+  docs,
   rows,
   clocks,
   select,
   selected,
 }: {
+  docs: ProjectDocument[];
   rows: Occurrence[];
   clocks: Clock[];
   select: (id: string) => void;
   selected: string;
 }) {
+  const [scope, setScope] = useState("all");
+  const byId = new Map(docs.map((d) => [d.id, d]));
   return (
     <div className="tl-tracks">
+      <label className="lw-participant-filter">
+        显示范围
+        <select value={scope} onChange={(e) => setScope(e.target.value)}>
+          <option value="all">全部参与者</option>
+          <option value="character">仅人物</option>
+          <option value="group">仅组织与群体</option>
+        </select>
+      </label>
       {clocks.map((clock) => {
         const events = rows.filter((r) => r.event.timelineId === clock.id).map((r) => r.event);
         if (!events.length) return null;
         const cols = trackGroups(events, clock);
-        const people = unique(events.flatMap((e) => e.people));
-        const participants = events.map((e) => new Set(e.people));
-        const unassigned = participants.some((set) => !set.size);
+        const roster = events.map((e) => actors(e, byId));
+        const rowsByKey = new Map(roster.flat().map((a) => [a.key, a]));
+        const people = [...rowsByKey.values()]
+          .filter((a) => scope === "all" || (!a.invalid && (a.group ? "group" : "character") === scope))
+          .sort((a, b) => a.label.localeCompare(b.label, "zh"))
+          .map((a) => a.key);
+        const participants = roster.map((list) => new Set(list.map((a) => a.key)));
+        const unassigned = scope === "all" && participants.some((set) => !set.size);
+        if (!people.length && !unassigned)
+          return <section key={clock.id}>{clock.name} · 当前范围内没有参与者</section>;
         return (
           <section key={clock.id}>
             <div className="tl-track-heading">
               <h3>{clock.name}</h3>
               <small>
-                {people.length} 人 · {events.length} 个事件
+                参与者 {people.length} · {events.length} 个事件
               </small>
               <small className="tl-legend">
                 <Check aria-hidden size={14} />
@@ -107,7 +127,7 @@ function Tracks({
               </small>
             </div>
             <div className="tl-table">
-              <table aria-label={clock.name + " · 人物参与情况"}>
+              <table aria-label={clock.name + " · 参与者对照"}>
                 <thead>
                   <tr>
                     <th scope="col">时间</th>
@@ -118,7 +138,7 @@ function Tracks({
                     ))}
                   </tr>
                   <tr>
-                    <th scope="col">人物</th>
+                    <th scope="col">参与者</th>
                     {events.map((e) => (
                       <th key={e.id} scope="col">
                         <button
@@ -136,12 +156,22 @@ function Tracks({
                 <tbody>
                   {(unassigned ? [...people, null] : people).map((p) => {
                     const participating = participants.map((set) => (p === null ? !set.size : set.has(p)));
-                    const name = p ?? "未标注人物";
+                    const person = p === null ? undefined : rowsByKey.get(p);
+                    const name = person?.label ?? "未标注参与者";
                     return (
                       <tr key={p === null ? "empty" : "person:" + p}>
                         <th scope="row">
                           <span>{name}</span>
-                          <small>{participating.filter(Boolean).length} 件</small>
+                          <small>
+                            {person?.invalid
+                              ? "待核对 · "
+                              : person?.group
+                                ? "群体 · "
+                                : person && !person.id
+                                  ? "未关联 · "
+                                  : ""}
+                            {participating.filter(Boolean).length} 件
+                          </small>
                         </th>
                         {events.map((e, i) => (
                           <td key={e.id} className={selected === e.id ? "is-current" : undefined}>
@@ -150,7 +180,7 @@ function Tracks({
                                 className="tl-participation"
                                 aria-pressed={selected === e.id}
                                 aria-label={
-                                  p === null ? "未标注人物 · " + e.title : p + "参与《" + e.title + "》"
+                                  p === null ? "未标注参与者 · " + e.title : name + "参与《" + e.title + "》"
                                 }
                                 title={name + " · " + e.title}
                                 onClick={() => select(e.id)}
@@ -222,6 +252,22 @@ function Details({
         <p>
           <MapPin size={14} /> {item.place}
         </p>
+      )}
+      {item.participantIds?.map((id, i) => {
+        if (!id) return null;
+        const d = docs.find((d) => d.id === id);
+        const kind = d?.setting?.base;
+        return (
+          <button key={id} disabled={!d} onClick={() => locate(id)}>
+            {kind === "group" ? "群体" : kind === "character" ? "人物" : "待核对"} · {item.people[i]}
+            {d?.title !== item.people[i] ? " → " + (d?.title ?? "设定已删除") : ""} <ArrowUpRight size={13} />
+          </button>
+        );
+      })}
+      {item.placeId && (
+        <button disabled={!docs.some((d) => d.id === item.placeId)} onClick={() => locate(item.placeId!)}>
+          地点 · {docs.find((d) => d.id === item.placeId)?.title ?? "设定已删除"} <ArrowUpRight size={13} />
+        </button>
       )}
       {item.description && <p>{item.description}</p>}
       {item.outcome && (
@@ -384,7 +430,8 @@ function Timeline(props: Props) {
     edit(
       item ?? {
         ...blank(filters.timelineId),
-        people: filters.person ? [filters.person] : [],
+        people: filters.person ? [people.get(filters.person)?.label ?? filters.person] : [],
+        participantIds: people.get(filters.person)?.id ? [people.get(filters.person)!.id] : [],
         tags: filters.tag ? [filters.tag] : [],
       },
     );
@@ -557,7 +604,8 @@ function Timeline(props: Props) {
     screen: "如 序幕 · 夜景",
     comic: "如 第一话 · 故乡",
   };
-  const people = unique(board?.events.flatMap((e) => e.people) ?? []);
+  const docIndex = new Map(docs.map((d) => [d.id, d]));
+  const people = new Map(board?.events.flatMap((e) => actors(e, docIndex)).map((a) => [a.key, a] as const));
   const tags = unique(board?.events.flatMap((e) => e.tags) ?? []);
   const filterOptions = (key: keyof Filters, label: string, options: React.ReactNode) => (
     <select aria-label={label} value={filters[key]} onChange={(e) => filter({ [key]: e.target.value })}>
@@ -748,7 +796,16 @@ function Timeline(props: Props) {
                 </div>
                 {more && (
                   <div className="tl-more">
-                    {filterOptions("person", "全部人物", opts(people))}
+                    {filterOptions(
+                      "person",
+                      "全部参与者",
+                      [...people.values()].map((a) => (
+                        <option key={a.key} value={a.key}>
+                          {a.label}
+                          {a.group ? " · 群体" : !a.id ? " · 未关联" : ""}
+                        </option>
+                      )),
+                    )}
                     {filterOptions("tag", "全部标签", opts(tags))}
                     {filterOptions("progress", "未废弃", choices(stages))}
                     {filterOptions("importance", "全部级别", choices(levels))}
@@ -856,6 +913,7 @@ function Timeline(props: Props) {
                 </div>
               ) : layout === "tracks" ? (
                 <Tracks
+                  docs={docs}
                   rows={rows.slice(0, page)}
                   clocks={board.clocks}
                   select={pickEvent}

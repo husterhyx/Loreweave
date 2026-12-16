@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
+import { matchesSetting, typeLabel } from "../lib/settings";
 import type { ProjectDocument } from "../lib/project-api";
 import {
   blank,
@@ -29,6 +30,77 @@ const split = (s: string) => [
       .filter(Boolean),
   ),
 ];
+type Binding = { name: string; id: string };
+const initialBindings = (e: StoryEvent): Binding[] =>
+  e.people.length
+    ? e.people.map((name, i) => ({ name, id: e.participantIds?.[i] ?? "" }))
+    : [{ name: "", id: "" }];
+function BindingRow({
+  value,
+  options,
+  change,
+  remove,
+  place = false,
+  index = 0,
+}: {
+  value: Binding;
+  options: ProjectDocument[];
+  change: (v: Binding) => void;
+  remove?: () => void;
+  place?: boolean;
+  index?: number;
+}) {
+  const selected = options.find((d) => d.id === value.id);
+  const missing = value.id && !selected;
+  const sorted = options
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(matchesSetting(b, value.name)) - Number(matchesSetting(a, value.name)) ||
+        a.title.localeCompare(b.title, "zh"),
+    );
+  return (
+    <div>
+      <div className="lw-binding">
+        <input
+          aria-label={place ? "地点" : index ? "参与者称谓 " + (index + 1) : "人物"}
+          maxLength={120}
+          value={value.name}
+          required={!!value.id}
+          placeholder={place ? "地点名称" : value.id ? "事件中的称谓" : "输入称谓或直接选择"}
+          onChange={(e) => change({ ...value, name: e.target.value })}
+        />
+        <select
+          aria-label={place ? "关联地点" : "关联参与者 " + (index + 1)}
+          value={value.id}
+          onChange={(e) => {
+            const id = e.target.value;
+            const target = options.find((d) => d.id === id);
+            change({
+              id,
+              name:
+                target && (!value.name.trim() || selected?.title === value.name) ? target.title : value.name,
+            });
+          }}
+        >
+          <option value="">仅保留文字</option>
+          {missing && <option value={value.id}>待重新关联</option>}
+          {sorted.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.title} · {typeLabel(d)}
+            </option>
+          ))}
+        </select>
+        {remove && (
+          <button type="button" title="移除此参与者" onClick={remove}>
+            <X size={14} />
+          </button>
+        )}
+      </div>
+      {missing && <small className="lw-bind-warning">设定已删除或类型已改变，请重新关联或保留文字。</small>}
+    </div>
+  );
+}
 type Props = {
   board: Board;
   docs: ProjectDocument[];
@@ -82,7 +154,13 @@ export default function EventEditor({
     set((d) => ({ ...d, timelineId: createdTimelineId }));
     timelineSelect.current?.focus();
   }, [createdTimelineId]);
-  const [people, setPeople] = useState(draft.people.join("、"));
+  const [people, setPeople] = useState(() => initialBindings(draft));
+  const candidates = docs.filter(
+    (d) => d.kind === "setting" && (d.setting?.base === "character" || d.setting?.base === "group"),
+  );
+  const linked = people.flatMap((a) =>
+    a.id ? [{ id: a.id, name: a.name.trim() }] : split(a.name).map((name) => ({ name, id: "" })),
+  );
   const [tags, setTags] = useState(draft.tags.join("、"));
   const [docQuery, setDocQuery] = useState("");
   const [target, setTarget] = useState("");
@@ -121,7 +199,13 @@ export default function EventEditor({
         if (!busy && !outdated && draft.title.trim())
           save({
             type: "save",
-            event: eventInput({ ...draft, people: split(people), tags: split(tags) }),
+            event: eventInput({
+              ...draft,
+              people: linked.map((a) => a.name),
+              participantIds: linked.some((a) => a.id) ? linked.map((a) => a.id) : [],
+              placeId: draft.placeId ?? "",
+              tags: split(tags),
+            }),
             memoryId: memory?.id,
             memoryRevision: memory?.revision,
           });
@@ -168,7 +252,7 @@ export default function EventEditor({
                   );
                   set(item);
                   setTags(item.tags.join("、"));
-                  setPeople(item.people.join("、"));
+                  setPeople(initialBindings(item));
                 }}
               >
                 <option value="">＋ 创建新事件</option>
@@ -223,22 +307,32 @@ export default function EventEditor({
             />
           </label>
         </div>
-        <label>
-          人物
-          <input
-            list="timeline-people"
-            value={people}
-            onChange={(e) => setPeople(e.target.value)}
-            placeholder="用顿号分隔，如 阿棠、小禾"
+        <div className="lw-binding-list">
+          <div className="lw-field-head">
+            <b>参与者</b>
+            <button type="button" onClick={() => setPeople([...people, { name: "", id: "" }])}>
+              <Plus size={14} /> 添加
+            </button>
+          </div>
+          {people.map((a, i) => (
+            <BindingRow
+              key={i}
+              value={a}
+              index={i}
+              options={candidates.filter((d) => d.id === a.id || !people.some((x) => x.id === d.id))}
+              change={(v) => setPeople(people.map((b, j) => (j === i ? v : b)))}
+              remove={people.length > 1 ? () => setPeople(people.filter((_, j) => j !== i)) : undefined}
+            />
+          ))}
+          <small>可选人物或群体，事件中保留原称谓。未关联时可用顿号分隔多人。</small>
+          <b>地点</b>
+          <BindingRow
+            place
+            value={{ name: draft.place, id: draft.placeId ?? "" }}
+            options={docs.filter((d) => d.kind === "setting" && d.setting?.base === "place")}
+            change={(v) => patch({ place: v.name, placeId: v.id })}
           />
-        </label>
-        <datalist id="timeline-people">
-          {docs
-            .filter((d) => d.kind === "setting")
-            .map((d) => (
-              <option key={d.id} value={d.title} />
-            ))}
-        </datalist>
+        </div>
         <div className="tl-pair">
           <label>
             创作进度
@@ -275,10 +369,7 @@ export default function EventEditor({
           <small>
             公历和相对天数按时间排列，序号用于同日排序。其他时间线按序号排列。明确的先后关系优先。
           </small>
-          <label>
-            地点
-            <input value={draft.place} onChange={(e) => patch({ place: e.target.value })} />
-          </label>
+
           <label>
             标签
             <input value={tags} placeholder="如 主线、旅店经营史" onChange={(e) => setTags(e.target.value)} />
@@ -408,7 +499,7 @@ export default function EventEditor({
           />
           <div className="tl-docs">
             {docs
-              .filter((d) => d.title.includes(docQuery))
+              .filter((d) => matchesSetting(d, docQuery))
               .map((d) => (
                 <label key={d.id}>
                   <input

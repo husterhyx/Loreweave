@@ -1,4 +1,5 @@
 use super::*;
+use crate::setting::{self, Hit};
 use std::cmp::Reverse;
 
 // Deterministic estimate, not a provider tokenizer. Count JSON punctuation and
@@ -78,8 +79,56 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         query.push_str(&s.title.to_lowercase());
         docs.push(json!({"documentId":id,"title":s.title,"revision":s.revision}));
     }
-    let keywords = terms(&query);
     let board = crate::mcp_service::events::Board::load(c)?;
+    if let Some(id) = args["eventId"].as_str() {
+        linked.extend(board.setting_links(id).cloned());
+    }
+    // Bounded profiles from explicit links or search, never inferred links.
+    let mut settings = Vec::new();
+    let search = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+    if !focus.is_empty() || !linked.is_empty() || !search.is_empty() {
+        let legacy_match = setting::find_match(None, &search).is_some();
+        let mut q = c.prepare(
+            "SELECT d.id,d.title,s.profile FROM documents d LEFT JOIN setting_profiles s ON d.id=s.document_id
+             WHERE d.kind='setting' AND (s.profile IS NOT NULL OR ?1) ORDER BY d.id"
+        ).map_err(super::err)?;
+        let mut rows = q.query([legacy_match]).map_err(super::err)?;
+        while let Some(row) = rows.next().map_err(super::err)? {
+            let id: String = row.get(0).map_err(super::err)?;
+            let title: String = row.get(1).map_err(super::err)?;
+            let raw: Option<String> = row.get(2).map_err(super::err)?;
+            let profile: Option<setting::Profile> = raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(super::err)?;
+            let priority = if focus.contains(id.as_str()) {
+                0
+            } else if linked.contains(&id) {
+                1
+            } else {
+                match setting::find_match(profile.as_ref(), &search) {
+                    Some(Hit::Type { .. }) => 2,
+                    Some(_) => 3,
+                    None if !search.is_empty() && title.to_lowercase().contains(&search) => 3,
+                    None => continue,
+                }
+            };
+            let mut item = json!({"documentId":id,"title":title,"type":"general",
+                "match":(["focus","reference","search","search"][priority])});
+            if let Some(p) = profile {
+                item["type"] = json!(if p.custom.is_empty() {
+                    p.base
+                } else {
+                    p.custom
+                });
+                item["summary"] = json!(p.summary);
+            }
+            settings.push((priority, item));
+        }
+        settings.sort_by_key(|v| v.0);
+    }
+    let keywords = terms(&query);
     let events = board.context(c, &focus, &linked, &keywords, args["eventId"].as_str())?;
     let mut ranked = vec![];
     let mut stale = 0;
@@ -224,6 +273,9 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     if !lib.profile.brief.is_empty() {
         append("guidance", json!(&lib.profile.brief))
     }
+    for (_, s) in settings.iter().take(5) {
+        append("settings", s.clone());
+    }
     for e in events {
         append("events", e);
     }
@@ -237,7 +289,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         }
         append(group(&m.kind), item);
     }
-    out["omitted"] = json!(omitted);
+    out["omitted"] = json!(omitted + settings.len().saturating_sub(5));
     if let Some(id) = first_skipped {
         out["nextMemoryId"] = id;
     }

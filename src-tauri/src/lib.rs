@@ -12,7 +12,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             project_store::configure_resource_directory(app.handle());
-            project_store::configure_asset_protocol_scope(app.handle());
+            project_store::configure_local_projects(app.handle());
             mcp::initialize(app.handle()).map_err(std::io::Error::other)?;
             Ok(())
         })

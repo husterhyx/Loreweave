@@ -49,7 +49,7 @@ const BACKUP_VERSION: u8 = 1;
 const AUTO_BACKUP_DIRECTORY: &str = "backups";
 const MAX_AUTO_BACKUP_COUNT: usize = 30;
 const INITIALIZATION_RECORD_FILE: &str = "initialization.json";
-const BUNDLED_PROJECTS: [&str; 2] = ["example-project", "help-project"];
+mod bundled_help;
 static RESOURCE_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(test)]
 static TEST_PROJECTS_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -60,9 +60,15 @@ pub fn configure_resource_directory(app: &tauri::AppHandle) {
     }
 }
 
-pub fn configure_asset_protocol_scope(app: &tauri::AppHandle) {
+pub fn configure_local_projects(app: &tauri::AppHandle) {
     if let Ok(root) = projects_root() {
-        let _ = app.asset_protocol_scope().allow_directory(root, true);
+        let _ = app.asset_protocol_scope().allow_directory(&root, true);
+        // Run once before the project list and sync start, never on each database access.
+        if let Some(source) = bundled_project_source("help-project") {
+            if let Err(error) = bundled_help::install(&root, &source) {
+                eprintln!("Could not import bundled help: {error}");
+            }
+        }
     }
 }
 
@@ -87,15 +93,12 @@ fn initialize_bundled_projects(root: &Path) -> Result<(), String> {
 
     let mut bundled_projects = Vec::new();
     if !contains_projects(root)? {
-        for project_id in BUNDLED_PROJECTS {
-            let target = root.join(project_id);
-            if target.exists() {
-                bundled_projects.push(project_id.to_string());
-                continue;
-            }
-            if let Some(source) = bundled_project_source(project_id) {
+        let id = "example-project";
+        let target = root.join(id);
+        if !target.exists() {
+            if let Some(source) = bundled_project_source(id) {
                 copy_directory_recursively(&source, &target)?;
-                bundled_projects.push(project_id.to_string());
+                bundled_projects.push(id.to_string());
             }
         }
     }
@@ -890,6 +893,7 @@ mod tests {
         crate::cloud_sync::exercise_local_replica();
         crate::mcp_service::exercise_mcp();
         mcp_baseline::check_example_reads();
+        bundled_help::check_backup_round_trip(&root);
         fs::remove_dir_all(root).unwrap();
     }
 }

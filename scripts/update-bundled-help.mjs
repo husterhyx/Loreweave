@@ -174,6 +174,11 @@ try {
   const oldDelete = faq.findIndex(n => textOf(n).includes('其中的文档也会被永久删除'));
   if (oldDelete >= 0) faq[oldDelete] = p('删除文档前请先检查关联。删除 Flag 会移除正文中的对应标记；删除目录会同时删除其中的文档。');
   if (!faq.some(n => textOf(n) === '如何使用云同步或连接 AI？')) faq.push(h('如何使用云同步或连接 AI？'), link('云同步：部署、连接与多设备恢复', cloudId), link('MCP：客户端配置、自动保存等待与冲突处理', mcpId));
+  const helpQuestion = '升级后如何找到新版帮助？';
+  const helpEntry = faq.findIndex(n => textOf(n) === helpQuestion);
+  const helpAnswer = p('从 1.10.1 起，升级后首次启动时，内容有变化的帮助会作为新项目加入列表。旧帮助和你写的笔记都会保留。相同版本的帮助即使改名或删除也不会反复导入。如需找回，请从对应发布页下载 .loreweave 帮助备份，在「应用设置 → 本地存储 → 导入项目备份」中打开。手动导入每次都会创建新项目。');
+  if (helpEntry < 0) faq.push(h(helpQuestion), helpAnswer);
+  else faq[helpEntry + 1] = helpAnswer;
   save(faqId, faq);
   if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok') throw new Error('Invalid bundled database');
   if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Broken foreign keys');

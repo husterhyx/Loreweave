@@ -51,6 +51,13 @@ jobs:
       - run: npm run build
       - run: cargo test --locked
         working-directory: src-tauri
+        env:
+          LOREWEAVE_HELP_OUTPUT_DIR: ${{ runner.temp }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: help-release
+          path: ${{ runner.temp }}/Loreweave-help-*.loreweave
+          if-no-files-found: error
       - run: npm run tauri build -- --bundles nsis
       - uses: actions/upload-artifact@v4
         with:
@@ -76,5 +83,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd release-assets
-          sha256sum -- *.exe *.tar.gz > SHA256SUMS
+          test -f "Loreweave-help-${GITHUB_REF_NAME#v}.loreweave"
+          sha256sum -- *.exe *.loreweave *.tar.gz > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "Loreweave $GITHUB_REF_NAME" --notes-file ../docs/releases/${GITHUB_REF_NAME#v}.md -- ./*

@@ -218,6 +218,7 @@ struct Index<'a> {
     global: String,
     events: BTreeMap<String, Vec<Value>>,
     times: super::events::time::Index,
+    relation_hashes: BTreeMap<String, String>,
 }
 impl<'a> Index<'a> {
     fn new(c: &'a Connection) -> Result<Self> {
@@ -251,6 +252,7 @@ impl<'a> Index<'a> {
             c,
             sources: BTreeMap::new(),
             events: board.dependencies(c, &times)?,
+            relation_hashes: super::events::world::fingerprints(c, &board, &times)?,
             times,
             global: doc::hash(&json!(memories.get(""))),
             memories,
@@ -309,6 +311,9 @@ impl<'a> Index<'a> {
         }
         for key in links {
             let hash = self.get(&key)?.map(|s| s.fingerprint.clone());
+            if let Some(hash) = self.relation_hashes.get(&key) {
+                deps.push(json!(hash))
+            }
             if let Some(events) = self.events.get(&key) {
                 deps.push(json!(events));
             }
@@ -603,7 +608,12 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         .iter()
         .skip(offset)
         .take(count)
-        .map(|(id, _)| index.times.document_digest(id))
+        .map(|(id, _)| {
+            (
+                index.times.document_digest(id),
+                index.relation_hashes.get(id),
+            )
+        })
         .collect::<Vec<_>>();
     let signature = doc::hash(&json!([&queue, selection, &details, time_keys]));
     for (key, item) in details {
@@ -791,6 +801,7 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
         memories: BTreeMap::new(),
         global: String::new(),
         events: BTreeMap::new(),
+        relation_hashes: Default::default(),
         times: Default::default(),
     };
     let mut rows = vec![];

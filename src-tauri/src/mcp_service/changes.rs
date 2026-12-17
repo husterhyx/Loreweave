@@ -22,6 +22,8 @@ struct Entry {
     // Older checkpoints have no time hash. Keep their shape for untimed documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relations: Option<String>,
 }
 type Manifest = BTreeMap<String, Entry>;
 
@@ -36,6 +38,7 @@ fn capture(id: &str) -> Result<Manifest> {
             directory: None,
             order: 0,
             time: None,
+            relations: None,
         },
     );
     let mut c = store::open_database(id)?;
@@ -55,6 +58,7 @@ fn capture(id: &str) -> Result<Manifest> {
                 directory: None,
                 order: r.get(3).map_err(err)?,
                 time: None,
+                relations: None,
             },
         );
     }
@@ -78,12 +82,18 @@ fn capture(id: &str) -> Result<Manifest> {
                 directory,
                 order,
                 time: None,
+                relations: None,
             },
         );
     }
-    if timed {
-        let board = events::Board::load(&tx)?;
+    let board = events::Board::load(&tx)?;
+    if timed || board.has_changes() {
         let times = events::time::Index::load(&tx, &board)?;
+        for (id, hash) in events::world::fingerprints(&tx, &board, &times)? {
+            if let Some(entry) = entries.get_mut(&format!("document:{id}")) {
+                entry.relations = Some(hash)
+            }
+        }
         for (id, hash) in times.document_times() {
             if let Some(entry) = entries.get_mut(&format!("document:{id}")) {
                 entry.time = Some(hash)
@@ -110,6 +120,9 @@ fn diff(before: &Manifest, after: &Manifest) -> Vec<Value> {
                 if old.order != new.order {
                     kinds.push("reordered");
                 }
+                if old.relations != new.relations {
+                    kinds.push("relationsChanged");
+                }
                 if old.time != new.time {
                     kinds.push("timeContextChanged");
                 }
@@ -121,6 +134,9 @@ fn diff(before: &Manifest, after: &Manifest) -> Vec<Value> {
                 continue;
             };
             let mut item = json!({"type":entity,"id":id,"changes":kinds});
+            if kinds.contains(&"relationsChanged") {
+                item["relationsChanged"] = json!(true);
+            }
             if kinds.contains(&"timeContextChanged") {
                 item["timeContextChanged"] = json!(true);
             }

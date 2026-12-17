@@ -369,13 +369,26 @@ fn single(c: &Connection, args: &Value) -> Result<Value> {
     if d.kind != "body" && args.get("time").is_some() {
         return Err("INVALID_ARGUMENT: time requires a body document".into());
     }
+    if ["eventId", "timelineId", "phase", "includeRelations"]
+        .iter()
+        .any(|k| args.get(*k).is_some())
+        && args["mode"] != "setting"
+    {
+        return Err("INVALID_ARGUMENT: 读取关系请用 setting 模式".into());
+    }
     if args["mode"] == "setting" {
         if d.kind != "setting" {
             return Err("INVALID_ARGUMENT: expected a setting".into());
         }
-        return Ok(json!({"document":metadata(&d),"revision":d.revision,
+        let mut result = json!({"document":metadata(&d),"revision":d.revision,
             "setting":d.setting.as_ref().map(crate::setting::Profile::for_mcp),
-            "hasCover":d.setting.as_ref().is_some_and(|p|p.cover_asset_id.is_some())}));
+            "hasCover":d.setting.as_ref().is_some_and(|p|p.cover_asset_id.is_some())});
+        if args["includeRelations"] == true || args.get("eventId").is_some() {
+            let mut a = args.clone();
+            a["settingId"] = json!(d.id);
+            result["relations"] = super::events::world::read(c, &a)?;
+        }
+        return Ok(result);
     }
     let content = doc::parse(&d.content);
     let time = args

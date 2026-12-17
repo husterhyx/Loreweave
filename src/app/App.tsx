@@ -1,3 +1,7 @@
+import Relations, {SettingRelations} from "../components/Relations";
+import {Network as RelationIcon} from "lucide-react";
+import {relationCount, type Request as RelationRequest} from "../lib/relations";
+import {timelineApi,type Board} from "../lib/timeline";
 import SettingCard, { CoverImage } from "../components/SettingCard";
 import SettingForm, { SettingUsage } from "../components/SettingForm";
 import { blankSetting, settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
@@ -399,6 +403,8 @@ export default function App() {
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
+  const [relationRequest,showRelations]=useState<{projectId:string;request:RelationRequest;board:Board}>()
+  useEffect(()=>{showRelations(undefined)},[project?.id])
   const [timelineSession, setTimelineSession] = useState<TimelineSession | null>(null);
   useEffect(() => {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
@@ -682,7 +688,7 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
-  const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,
+  const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
@@ -1267,6 +1273,23 @@ export default function App() {
     window.addEventListener("loreweave-memory-changed", memoryChanged);
     return () => { window.removeEventListener("loreweave-timeline-changed",timelineChanged); window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
   });
+  const relationPending=relationCount(story.board)
+  async function openRelations(request:RelationRequest={}):Promise<void>{
+    if(!project)return;
+    try{
+      const editor=story.editor
+      const excerpt=editor&&!editor.isDestroyed?editor.state.doc.textBetween(editor.state.selection.from,editor.state.selection.to,"\n"):""
+      await flushPendingSave();await settleLocalWrites()
+      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")
+      const board=await timelineApi.load(project.id)
+      let source
+      if(request.stamp&&!request.stamp.eventId&&active?.kind==="body"){
+        const latest=(await projectApi.listDocuments(project.id)).find(d=>d.id===active.id)
+        if(latest?.revision)source={id:active.id,revision:latest.revision,excerpt}
+      }
+      showRelations({projectId:project.id,board,request:{...request,source}})
+    }catch(e){setStatus(String(e))}
+  }
   async function openTimeline(request?: TimelineRequest) {
     if(!project)return;
     try{
@@ -2196,9 +2219,9 @@ export default function App() {
           <button onClick={() => openDocumentDialog()}><Plus size={15} aria-hidden />新建文档</button>
           <button className="memory-launcher" onClick={() => void openMemory({ tab: "all" })}><BookMarked size={14} aria-hidden />项目记忆</button>
         </div>
-        <button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
+        <div className="review-launchers rw-launchers"><button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
           <GitCommitVertical size={15} />时间线
-        </button>
+        </button><button className="review-launch" onClick={()=>void openRelations()}><RelationIcon size={15}/>关系中心{relationPending? " "+relationPending:""}</button></div>
         <ReviewCounts model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)} />
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -2503,6 +2526,7 @@ export default function App() {
                   {active.setting.attributes.map(a=><div key={a.key}><b>{a.key}</b><span>{a.value}</span></div>)}
                 </details>}</div>
               </div>}
+              {!preview&&active.kind==="setting"&&story.board&&<SettingRelations key={"relation-"+active.id} id={active.id} board={story.board} docs={documents} open={r=>void openRelations(r)}/>}
               <RichEditor key={active.id} story={active.kind==="body"?story:undefined}
                 onEvent={selection=>void openTimeline({selection})}
                 onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
@@ -2793,6 +2817,9 @@ export default function App() {
         </Dialog>
       )}
       {story.dialog}
+      {relationRequest?.projectId===project.id&&<Relations projectId={project.id} docs={documents} initial={relationRequest.board} request={relationRequest.request}
+        close={()=>showRelations(undefined)} saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
+        onEvent={id=>{showRelations(undefined);void openTimeline(id.startsWith("pending:")?{proposalId:id.slice(8)}:{eventId:id})}}/>}
       {timelineSession?.projectId === project.id && (
         <Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={activeId}

@@ -1,3 +1,4 @@
+import { cardState } from "../lib/relations";
 import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback } from "react";
 import { Clock3, Eye, EyeOff, Plus, ArrowUpRight, X } from "lucide-react";
 import type { Editor } from "@tiptap/core";
@@ -36,6 +37,8 @@ type Options = {
   projectId?: string;
   activeId?: string | null;
   docs: ProjectDocument[];
+  settings?: ProjectDocument[];
+  openRelations?: (point: Point) => void;
   navigate: (id: string) => void;
   status: (s: string) => void;
   backup: () => void;
@@ -50,7 +53,17 @@ type Draft = {
   end?: Point;
 };
 const setting = "loreweave.show-story-time";
-export function useStoryTime({ projectId, activeId, docs, navigate, status, backup, prepare }: Options) {
+export function useStoryTime({
+  projectId,
+  activeId,
+  docs,
+  settings,
+  openRelations,
+  navigate,
+  status,
+  backup,
+  prepare,
+}: Options) {
   const [data, setData] = useState<{ id: string; board: Board }>();
   const board = data?.id === projectId ? data?.board : undefined;
   const [binding, bind] = useState<{ id: typeof activeId; editor: Editor }>();
@@ -235,13 +248,20 @@ export function useStoryTime({ projectId, activeId, docs, navigate, status, back
     // Moving within one linked word should only reposition the card.
     let last: { times: Times; id: string; history: ReturnType<typeof settingHistory> } | undefined;
     return (pos: number, id: string) => {
-      if (!board || !chapter || !used) return undefined;
+      if (!board || !chapter || (!used && !board.world?.initial.length)) return undefined;
       const times = timesAt(chapter, pos);
       if (last?.times !== times || last.id !== id)
-        last = { times, id, history: settingHistory(board, times, id, primary) };
+        last = {
+          times,
+          id,
+          history: {
+            ...settingHistory(board, times, id, primary),
+            state: cardState(board, times, id, settings || []),
+          },
+        };
       return last.history;
     };
-  }, [board, chapter, used, primary]);
+  }, [board, chapter, used, primary, settings]);
   return {
     attach,
     chapters,
@@ -264,6 +284,7 @@ export function useStoryTime({ projectId, activeId, docs, navigate, status, back
     open,
     locate,
     hover,
+    openRelations,
     refresh,
     dialog:
       draft && board && activeId === draft.docId ? (
@@ -274,6 +295,7 @@ export function useStoryTime({ projectId, activeId, docs, navigate, status, back
           points={chapter?.points ?? []}
           apply={apply}
           create={create}
+          manage={openRelations}
           close={() => edit(undefined)}
         />
       ) : null,
@@ -371,6 +393,11 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
                 {ch.points.includes(p) ? "定位开始节点" : "继承自「" + p.title + "」"}{" "}
                 <ArrowUpRight size={12} />
               </button>
+              {m.openRelations && (
+                <button className="story-source" onClick={() => m.openRelations?.(p)}>
+                  {p.stamp.eventId ? "本事件的设定变化" : "在此时添加变化"} ↗
+                </button>
+              )}
               {p.closedBy ? (
                 <button onClick={() => m.locate(p.closedBy!)}>定位结束节点 ↗</button>
               ) : (
@@ -428,6 +455,7 @@ function TimeDialog({
   points,
   apply,
   create,
+  manage,
   close,
 }: {
   board: Board;
@@ -435,6 +463,7 @@ function TimeDialog({
   current: Times;
   points: Point[];
   apply: (s: Stamp[]) => void;
+  manage?: (point: Point) => void;
   create: (clock: Clock, title: string, value: string) => Promise<Board["events"][number]>;
   close: () => void;
 }) {
@@ -446,6 +475,7 @@ function TimeDialog({
     defaults(old?.timelineId ?? end?.stamp.timelineId ?? board.clocks[0].id, old),
   ]);
   const [inline, display] = useState(!!(old ?? end?.stamp)?.inline);
+  const dirty = useRef({inputs,inline}).current;
   const [endOf, setEndOf] = useState(old?.endOf);
   const repair = old?.endOf && point?.warning ? current.get(old.timelineId) : undefined;
   const [error, fail] = useState("");
@@ -531,6 +561,24 @@ function TimeDialog({
           </button>
         </header>
         <div className="story-fields">
+          {point && !ending && !removing && manage && (
+            <button
+              type="button"
+              className="rw-anchor"
+              title="请先保存对时间节点的修改"
+              disabled={busy||inputs!==dirty.inputs||inline!==dirty.inline||!!point.warning}
+              onClick={() => {
+                close();
+                manage(point);
+              }}
+            >
+              {old?.eventId
+                ? "本事件的设定变化 · " +
+                  (board.events.find((e) => e.id === old.eventId)?.changes?.length ?? 0)
+                : "按原时间新建事件并添加变化"}{" "}
+              ↗
+            </button>
+          )}
           {point?.warning && <p role="alert">{point.warning}</p>}
           {removing ? (
             <p>

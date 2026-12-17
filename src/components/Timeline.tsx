@@ -1,3 +1,4 @@
+import { ChangeList } from "./FactEditor";
 import { PlotBar, PlotManager, EventLibrary, LibraryTabs, Positions } from "./PlotManager";
 import { StoryBoard, Swimlanes } from "./StoryBoard";
 import { PlotTags } from "./EventSchedules";
@@ -365,7 +366,9 @@ function Timeline(props: Props) {
   const [collapsed, fold] = useState(new Set<string>());
   const [selected, pick] = useState(request.eventId ?? "");
   const [anchor, setAnchor] = useState<Occurrence["source"]>();
-  const [panel, show] = useState<"browse" | "settings" | "pending" | "view" | "plots">("browse");
+  const [panel, show] = useState<"browse" | "settings" | "pending" | "view" | "plots">(
+    request.proposalId ? "pending" : "browse",
+  );
   const [draft, edit] = useState<StoryEvent | undefined>(
     request.memory || request.selection ? blank("main") : undefined,
   );
@@ -382,7 +385,7 @@ function Timeline(props: Props) {
     ? !!creating.name.trim() || creating.mode !== "free" || !!creating.periods || !!creating.color
     : dirtyEdit;
   const [viewName, setViewName] = useState("");
-  const [proposal, choose] = useState("");
+  const [proposal, choose] = useState(request.proposalId ?? "");
   const [page, setPage] = useState(100);
   const pane = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -404,7 +407,8 @@ function Timeline(props: Props) {
     });
     return map;
   }, [props.timeChapters]);
-  const rows = useMemo(
+  const [minor, setMinor] = useState(false);
+  const allRows = useMemo(
     () =>
       timelineRows(
         data ? viewEvents(data, layout, filters) : [],
@@ -416,6 +420,11 @@ function Timeline(props: Props) {
         data,
       ),
     [data, filters, layout, docs, collapsed, timeLinks],
+  );
+  const collapsedMinor = layout === "story" && !minor && !filters.query && filters.range !== "minor";
+  const rows = useMemo(
+    () => (collapsedMinor ? allRows.filter((r) => !r.event.minor || r.event.id === selected) : allRows),
+    [allRows, collapsedMinor, selected],
   );
   const libraryScope = useMemo(() => {
     if (layout !== "library" || !data) return [];
@@ -974,6 +983,7 @@ function Timeline(props: Props) {
                       "range",
                       "全部范围",
                       choices({
+                        minor: "轻量事件",
                         unplanned: "待安排",
                         noPlot: "未分配剧情线",
                         stale: "来源待复核",
@@ -988,6 +998,12 @@ function Timeline(props: Props) {
                       ? rows.length + " 处原文 · " + (narrativeLabel[board.projectType ?? ""] ?? "按阅读顺序")
                       : new Set(rows.map((r) => r.event.id)).size + " 个事件"}
                   </small>
+                  {layout === "story" && allRows.some((r) => r.event.minor) && (
+                    <button aria-pressed={minor} onClick={() => setMinor(!minor)}>
+                      {minor ? "收起" : "显示"}轻量事件 ·{" "}
+                      {new Set(allRows.filter((r) => r.event.minor).map((r) => r.event.id)).size}
+                    </button>
+                  )}
                   {board.views.map((v) => (
                     <button
                       key={v.id}
@@ -1333,6 +1349,12 @@ function Timeline(props: Props) {
                           );
                         })}
                         {!!board.views.length && <h4>自定义视图</h4>}
+                        {layout === "story" && allRows.some((r) => r.event.minor) && (
+                          <button aria-pressed={minor} onClick={() => setMinor(!minor)}>
+                            {minor ? "收起" : "显示"}轻量事件 ·{" "}
+                            {new Set(allRows.filter((r) => r.event.minor).map((r) => r.event.id)).size}
+                          </button>
+                        )}
                         {board.views.map((v) => (
                           <div className="tl-line" key={v.id}>
                             {v.name}
@@ -1394,6 +1416,12 @@ function Timeline(props: Props) {
                               />
                             </details>
                           )}
+                          {!!current.changes?.length && (
+                            <section className="rw-changes">
+                              <b>设定变化 · {current.changes.length}</b>
+                              <ChangeList board={board} docs={docs} items={current.changes} />
+                            </section>
+                          )}
                           <Details
                             board={board}
                             item={current}
@@ -1428,6 +1456,12 @@ function Timeline(props: Props) {
                             (deleting === current.id ? (
                               <div className="tl-notice">
                                 删除事件并解除关联？子事件、原文与原记忆都会保留。
+                                {!!current.changes?.length && (
+                                  <b>
+                                    随此事件记录的 {current.changes.length}{" "}
+                                    项设定变化也会移除，后续状态将重新计算。
+                                  </b>
+                                )}
                                 <button onClick={() => save({ type: "delete", id: current.id })}>
                                   确认删除
                                 </button>

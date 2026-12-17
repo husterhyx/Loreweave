@@ -970,6 +970,176 @@ pub(crate) fn exercise_time(id: &str) {
         .as_str()
         .unwrap()
         .contains("20:27"));
+    let profile =
+        store::create_document(id.into(), "测试动态灯塔".into(), "setting".into(), None).unwrap();
+    let read_relations = json!({"projectId":id,"settingId":profile.id,"eventId":event});
+    let initial = execute("get_relations", &read_relations).unwrap();
+    assert_eq!(initial["total"], 0);
+    let change = json!({"id":"running","kind":"attribute","subject":profile.id,"name":"灯光","value":"已点亮","phase":"after"});
+    let request = || json!({"projectId":id,"operationId":uuid(),"expectedRevision":execute("get_project",&json!({"projectId":id})).unwrap()["revision"],"eventId":event,"items":[change]});
+    let attempt = request();
+    set("read");
+    assert!(execute("propose_relations", &attempt)
+        .unwrap_err()
+        .starts_with("PERMISSION_DENIED"));
+    set("suggest");
+    let proposed = execute("propose_relations", &attempt).unwrap();
+    assert_eq!(proposed["relations"]["status"], "candidate");
+    assert_eq!(
+        execute("get_relations", &read_relations).unwrap()["total"],
+        0
+    );
+    save(json!({"type":"reject","id":proposed["relations"]["proposalId"]})).unwrap();
+    set("write");
+    save(json!({"type":"world","direct":true})).unwrap();
+    save(json!({"type":"direct","enabled":true})).unwrap();
+    let baseline = execute("get_changes", &json!({"projectId":id})).unwrap();
+    let review = execute(
+        "get_review_context",
+        &json!({"projectId":id,"documentId":d.id}),
+    )
+    .unwrap();
+    let direct = request();
+    let response = execute("propose_relations", &direct).unwrap();
+    assert_eq!(response["relations"]["status"], "confirmed");
+    assert_eq!(execute("propose_relations", &direct).unwrap(), response);
+    assert_eq!(
+        execute("get_relations", &read_relations).unwrap()["items"][0]["value"],
+        "已点亮"
+    );
+    let point = json!({"documentId":d.id,"blockIndex":0,"offset":3,"timelineId":"main"});
+    assert_eq!(
+        execute("get_relations", &json!({"projectId":id,"time":point})).unwrap()["items"][0]
+            ["value"],
+        "已点亮"
+    );
+    let ctx = execute(
+        "get_context",
+        &json!({"projectId":id,"includeRelations":true,"time":point}),
+    )
+    .unwrap();
+    assert_eq!(ctx["relations"][0]["value"], "已点亮");
+    for tool in ["get_context", "get_relations"] {
+        let error =
+            execute(tool, &json!({"projectId":id,"time":point,"eventId":event})).unwrap_err();
+        assert!(
+            error.starts_with("INVALID_ARGUMENT:")
+                && error.contains("time")
+                && error.contains("eventId")
+        );
+    }
+    let setting = execute(
+        "read_document",
+        &json!({"projectId":id,"documentId":profile.id,"mode":"setting","eventId":event}),
+    )
+    .unwrap();
+    assert_eq!(setting["relations"]["items"][0]["id"], "running");
+    let out = execute(
+        "get_timeline",
+        &json!({"projectId":id,"eventId":event,"includeChanges":true}),
+    )
+    .unwrap();
+    assert_eq!(out["items"][0]["changes"][0]["value"], "已点亮");
+    let delta = execute(
+        "get_changes",
+        &json!({"projectId":id,"cursor":baseline["cursor"]}),
+    )
+    .unwrap();
+    for key in [&profile.id, &d.id] {
+        assert!(delta["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == *key && v["relationsChanged"] == true))
+    }
+    assert_ne!(
+        execute(
+            "get_review_context",
+            &json!({"projectId":id,"documentId":d.id,"knownDigest":review["digest"]})
+        )
+        .unwrap()["unchanged"],
+        true
+    );
+    let copy = store::import_project(store::create_auto_backup(id.into(), 3).unwrap()).unwrap();
+    let imported = project_timeline(copy.id).unwrap();
+    assert!(imported["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["changes"][0]["id"] == "running"));
+    execute(
+        "restore_operation",
+        &json!({"projectId":id,"operationId":uuid(),"restoreId":direct["operationId"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        execute("get_relations", &read_relations).unwrap()["total"],
+        0
+    );
+
+    let facts = (0..36).map(|n| json!({"kind":"attribute","subject":profile.id,"name":format!("属性{n}"),"value":"黄铜哨"})).collect::<Vec<_>>();
+    let result = execute("propose_relations", &json!({"projectId":id, "operationId":uuid(), "expectedRevision":execute("get_project",&json!({"projectId":id})).unwrap()["revision"],"items":facts})).unwrap();
+    assert_eq!(result["relations"]["status"], "confirmed");
+    let ctx = execute(
+        "get_context",
+        &json!({"projectId":id,"includeRelations":true,"settingId":profile.id,"maxTokens":500}),
+    )
+    .unwrap();
+    assert!(memory::context::fits(&ctx, 500));
+    assert!(ctx["omittedRelations"].as_u64().unwrap() > 0);
+    assert!(ctx.get("nextMemoryId").is_none());
+    let mut args = json!({"projectId":id,"settingId":profile.id,"maxTokens":500});
+    let initial_page = execute("get_relations", &args).unwrap();
+    let inactive = json!({"documentId":d.id,"timelineId":day,"blockIndex":0,"offset":0});
+    let missing = execute(
+        "get_relations",
+        &json!({"projectId":id,"time":inactive,"knownDigest":initial_page["digest"]}),
+    )
+    .unwrap();
+    assert_eq!(missing["timeResolved"], false, "{missing}");
+    assert_eq!(missing["total"], 0);
+    assert_ne!(missing["resultDigest"], initial_page["resultDigest"]);
+    let resolved = execute("get_relations", &json!({"projectId":id,"time":point})).unwrap();
+    assert_eq!(resolved["timeResolved"], true);
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        let page = execute("get_relations", &args).unwrap();
+        assert_eq!(page["resultDigest"], initial_page["resultDigest"]);
+        assert!(memory::context::fits(&page, 500));
+        assert_eq!(page["total"], 36);
+        for f in page["items"].as_array().unwrap() {
+            assert!(ids.insert(f["id"].as_str().unwrap().to_owned()));
+        }
+        let mut again = args.clone();
+        again["knownDigest"] = page["digest"].clone();
+        assert_eq!(execute("get_relations", &again).unwrap()["unchanged"], true);
+        if page.get("nextOffset").is_none() {
+            break;
+        }
+        args["offset"] = page["nextOffset"].clone();
+    }
+    assert_eq!(ids.len(), 36);
+    let mut again = json!({"projectId":id,"settingId":profile.id,"knownResultDigest":initial_page["resultDigest"]});
+    assert_eq!(execute("get_relations", &again).unwrap()["scope"], "result");
+    let last = result["relations"]["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|i| i == ids.last().unwrap())
+        .unwrap();
+    let mut updated = facts[last].clone();
+    updated["value"] = json!("银哨");
+    execute("propose_relations",&json!({"projectId":id, "operationId":uuid(), "expectedRevision":execute("get_project",&json!({"projectId":id})).unwrap()["revision"],"items":[updated]})).unwrap();
+    again["knownDigest"] = initial_page["digest"].clone();
+    again["maxTokens"] = json!(500);
+    let changed = execute("get_relations", &again).unwrap();
+    assert_eq!(changed["items"], initial_page["items"]);
+    assert_ne!(changed["resultDigest"], initial_page["resultDigest"]);
+    assert_ne!(changed["unchanged"], true);
+    again.as_object_mut().unwrap().remove("knownResultDigest");
+    let same = execute("get_relations", &again).unwrap();
+    assert_eq!(same["scope"], "page");
+    assert_eq!(same["resultDigest"], changed["resultDigest"]);
     let cursor = execute("get_changes", &json!({"projectId":id})).unwrap()["cursor"].clone();
     save(json!({"type":"delete","id":event})).unwrap();
     let delta = execute("get_changes", &json!({"projectId":id,"cursor":cursor})).unwrap();
@@ -1700,4 +1870,367 @@ fn catalog_search_and_tiny_budget_prioritize_requested_times() {
         assert_eq!(output["items"][0]["schedules"].as_array().unwrap().len(), 3);
         assert!(memory::context::fits(&output, 500));
     }
+}
+
+fn world_fixture() -> (Connection, Board) {
+    let c = fixture();
+    let mut b = Board::default();
+    for id in ["he", "yan"] {
+        c.execute(
+            "INSERT INTO documents(id,title,kind) VALUES(?1,?1,'setting')",
+            [id],
+        )
+        .unwrap();
+        let profile = serde_json::from_value(json!({"base":"character","summary":"简介"})).unwrap();
+        crate::setting::save(&c, id, "setting", id, Some(&profile), true).unwrap();
+    }
+    b.clocks[0].mode = "day".into();
+    apply(&c,&mut b,&json!({"type":"world","secret":{"id":"s","title":"身世","content":"兄妹","settingIds":["he"]},"initial":[
+        {"id":"friend","kind":"relation","subject":"he","target":"yan","value":"伙伴","reverse":"伙伴"},
+        {"id":"kin","kind":"relation","subject":"he","target":"yan","value":"妹妹","reverse":"哥哥","secretId":"s"},
+        {"kind":"knowledge","subject":"yan","target":"s","value":"知情"}
+    ]})).unwrap();
+    b.save(&c).unwrap();
+    (c, b)
+}
+#[test]
+fn world_views_follow_event_phases_and_only_explicit_knowledge() {
+    let (c, mut b) = world_fixture();
+    let id = write(
+        &c,
+        &mut b,
+        json!({"title":"真相","start":"9","people":["阿禾"],"participantIds":["he"],"changes":[
+            {"id":"friend","kind":"relation","subject":"he","target":"yan","value":"敌对","reverse":"敌对","previous":"伙伴"},
+            {"kind":"attribute","subject":"he","name":"身份","value":"守灯人","phase":"during"},
+            {"kind":"knowledge","subject":"he","target":"s","value":"知情"}
+        ]}),
+    );
+    b.save(&c).unwrap();
+    let get = |phase: &str| {
+        world::read(
+            &c,
+            &json!({"eventId":id,"phase":phase,"viewerId":"he","includeSecrets":true}),
+        )
+        .unwrap()
+    };
+    let before = get("before");
+    assert!(!before.to_string().contains("兄妹"));
+    assert_eq!(before["total"], 1);
+    assert!(get("during").to_string().contains("守灯人"));
+    assert!(!get("during").to_string().contains("兄妹"));
+    let after = get("after");
+    assert!(after.to_string().contains("兄妹") && after.to_string().contains("敌对"));
+    let reverse = world::read(&c, &json!({"settingId":"yan","includeSecrets":true})).unwrap();
+    assert!(reverse.to_string().contains("哥哥"));
+    assert!(
+        !world::read(&c, &json!({"eventId":id,"includeHistory":true}))
+            .unwrap()
+            .to_string()
+            .contains("妹妹")
+    );
+    let p = world::read(&c, &json!({"compareEventId":id})).unwrap();
+    assert_eq!(p["total"], 2);
+    let before = world::fingerprints(&c, &b, &time::Index::load(&c, &b).unwrap()).unwrap();
+    b.events[0].start = "15".into();
+    let later = world::fingerprints(&c, &b, &time::Index::load(&c, &b).unwrap()).unwrap();
+    assert_ne!(before["he"], later["he"]);
+}
+#[test]
+fn world_approvals_are_atomic_and_invalid_writes_do_not_leak() {
+    let (c, mut b) = world_fixture();
+    let item = json!({"subject":"he","target":"yan","kind":"relation","value":"信任","level":65});
+    let a = json!({"items":[item]});
+    let r = world::propose(&c, &a, true).unwrap();
+    assert_eq!(r["status"], "candidate");
+    assert_eq!(world::read(&c, &json!({})).unwrap()["total"], 1);
+    let mut saved = Board::load(&c).unwrap();
+    apply(
+        &c,
+        &mut saved,
+        &json!({"type":"world","proposalId":r["proposalId"],"accept":true}),
+    )
+    .unwrap();
+    saved.save(&c).unwrap();
+    assert_eq!(world::read(&c, &json!({})).unwrap()["total"], 2);
+    assert!(world::propose(
+        &c,
+        &json!({"items":[item,{"kind":"attribute","subject":"a","name":"身份","value":"人"}]}),
+        true
+    )
+    .is_err());
+    b.direct = true;
+    b.save(&c).unwrap();
+    let proposed = propose(
+        &c,
+        &json!({"items":[{"title":"信任","start":"2","changes":[item]}]}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(proposed[0]["status"], "candidate");
+    let mut pending = Board::load(&c).unwrap();
+    apply(
+        &c,
+        &mut pending,
+        &json!({"type":"reject","id":proposed[0]["proposalId"]}),
+    )
+    .unwrap();
+    assert!(pending.events.is_empty());
+}
+
+#[test]
+fn relation_patch_preserves_protected_siblings() {
+    let (c, mut b) = world_fixture();
+    b.direct = true;
+    b.world.direct = true;
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"身世","start":"5","changes":[
+           {"id":"know","kind":"knowledge","subject":"he","target":"s","value":"知情"},
+           {"id":"friend","subject":"he","kind":"relation","target":"yan","value":"朋友"}
+        ]}),
+    );
+    b.save(&c).unwrap();
+    let output = read(
+        &c,
+        &json!({"eventId":event,"includeChanges":true}),
+        "get_timeline",
+    )
+    .unwrap();
+    assert_eq!(output["items"][0]["changes"].as_array().unwrap().len(), 1);
+    let mut f = output["items"][0]["changes"][0].clone();
+    f["value"] = json!("敌对");
+    propose(&c,&json!({"items":[{"eventId":event,"expectedRevision":output["items"][0]["revision"],"changes":[f]}]}),true).unwrap();
+    let private = world::read(
+        &c,
+        &json!({"eventId":event,"viewerId":"he","includeSecrets":true}),
+    )
+    .unwrap();
+    assert!(private.to_string().contains("兄妹"));
+    assert!(private.to_string().contains("敌对"));
+    assert!(!world::read(&c, &json!({"eventId":event}))
+        .unwrap()
+        .to_string()
+        .contains("兄妹"));
+}
+
+#[test]
+fn partial_updates_cannot_remove_secret_guards() {
+    let (c, mut b) = world_fixture();
+    b.direct = true;
+    b.world.direct = true;
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"家书","start":"2","changes":[
+           {"id":"kin","kind":"relation","subject":"he","target":"yan","value":"妹妹","secretId":"s"}
+        ]}),
+    );
+    b.save(&c).unwrap();
+    for args in [json!({}), json!({"eventId":event})] {
+        let mut patch = args.clone();
+        patch["items"] =
+            json!([{"id":"kin","kind":"relation","subject":"he","target":"yan","value":"亲妹妹"}]);
+        assert_eq!(
+            world::propose(&c, &patch, true).unwrap()["status"],
+            "confirmed"
+        );
+        assert!(!world::read(&c, &args)
+            .unwrap()
+            .to_string()
+            .contains("亲妹妹"));
+        let mut allowed = args;
+        allowed["viewerId"] = json!("yan");
+        assert!(world::read(&c, &allowed)
+            .unwrap()
+            .to_string()
+            .contains("亲妹妹"));
+    }
+}
+
+#[test]
+fn feedback_conflicts_are_not_removals_in_either_direction() {
+    let (c, mut b) = world_fixture();
+    let a = write(
+        &c,
+        &mut b,
+        json!({"title":"怀疑","start":"9","changes":[
+        {"id":"friend","kind":"relation","subject":"he","target":"yan","value":"怀疑"}]}),
+    );
+    let z = write(
+        &c,
+        &mut b,
+        json!({"title":"结束","start":"8","changes":[
+        {"id":"friend","kind":"relation","subject":"he","target":"yan","value":"","ended":true}]}),
+    );
+    write(
+        &c,
+        &mut b,
+        json!({"title":"信任","start":"9","relations":[{"kind":"same","target":a}],"changes":[
+        {"id":"friend","kind":"relation","subject":"he","target":"yan","value":"信任"}]}),
+    );
+    b.save(&c).unwrap();
+    let ended = world::read(&c, &json!({"compareEventId":z})).unwrap();
+    assert_eq!(ended["items"][0]["before"]["value"], "伙伴");
+    assert!(ended["items"][0]["after"].is_null() && ended["items"][0].get("needsReview").is_none());
+    for (args, side) in [
+        (json!({"compareEventId":a}), "after"),
+        (json!({"eventId":a,"compareEventId":z}), "before"),
+        (json!({"eventId":a,"compareEventId":a}), "after"),
+    ] {
+        let out = world::read(&c, &args).unwrap();
+        assert_eq!(out["items"][0]["needsReview"], true, "{out}");
+        assert_eq!(out["items"][0][side], json!({"needsReview":true}));
+        assert!(!out.to_string().contains("怀疑"));
+    }
+}
+#[test]
+fn feedback_secrets_follow_changes_across_events_and_candidate_queries() {
+    let (c, mut b) = world_fixture();
+    apply(&c,&mut b,&json!({"type":"world","initial":[
+        {"id":"kin","kind":"relation","subject":"he","target":"yan","value":"妹妹","secretId":"s"},
+        {"id":"role","kind":"attribute","subject":"he","name":"真实身份","value":"卧底","secretId":"s"}
+    ]})).unwrap();
+    let e = write(&c, &mut b, json!({"title":"相遇","start":"2"}));
+    b.save(&c).unwrap();
+    let changes = json!([
+        {"id":"kin","kind":"relation","subject":"he","target":"yan","value":"暗中保护"},
+        {"kind":"attribute","subject":"he","name":"真实身份","value":"联络员"}
+    ]);
+    let p = world::propose(&c, &json!({"eventId":e,"items":changes}), false).unwrap();
+    for tool in ["get_timeline", "list_events"] {
+        let page = read(
+            &c,
+            &json!({"status":"candidate","includeChanges":true}),
+            tool,
+        )
+        .unwrap();
+        assert_eq!(page["items"][0]["changes"], json!([]), "{tool}");
+    }
+    let mut saved = Board::load(&c).unwrap();
+    apply(
+        &c,
+        &mut saved,
+        &json!({"type":"accept","id":p["proposalId"]}),
+    )
+    .unwrap();
+    saved.save(&c).unwrap();
+    assert_eq!(world::read(&c, &json!({"eventId":e})).unwrap()["total"], 0);
+    assert!(world::read(&c, &json!({"eventId":e,"includeSecrets":true}))
+        .unwrap()
+        .to_string()
+        .contains("联络员"));
+    let mut reveal = changes[0].clone();
+    reveal["reveal"] = json!(true);
+    assert!(world::propose(&c, &json!({"eventId":e,"items":[reveal]}), true).is_err());
+    let id = write(
+        &c,
+        &mut saved,
+        json!({"title":"公开","start":"3","changes":[reveal]}),
+    );
+    saved.save(&c).unwrap();
+    assert_eq!(
+        world::read(&c, &json!({"eventId":id})).unwrap()["items"][0]["value"],
+        "暗中保护"
+    );
+    assert_eq!(world::read(&c, &json!({"eventId":e})).unwrap()["total"], 0);
+}
+#[test]
+fn feedback_typed_attributes_inherit_their_definition_before_validation() {
+    let (c, mut b) = world_fixture();
+    let attrs = json!([
+        {"id":"n","kind":"attribute","subject":"he","name":"航次","value":"9","format":"number"},
+        {"id":"b","kind":"attribute","subject":"he","name":"持有铜哨","value":"否","format":"boolean"},
+        {"id":"c","kind":"attribute","subject":"he","name":"职务","value":"见习","format":"choice","options":["见习","领航"]}
+    ]);
+    apply(&c, &mut b, &json!({"type":"world","initial":attrs})).unwrap();
+    let id = write(&c, &mut b, json!({"title":"登船","start":"1"}));
+    b.save(&c).unwrap();
+    let mut updates = vec![];
+    for (i, bad, ok) in [
+        (0, "很多次", "10"),
+        (1, "未知", "是"),
+        (2, "项目经理", "领航"),
+    ] {
+        let mut f = attrs[i].clone();
+        f["value"] = json!(bad);
+        f.as_object_mut().unwrap().remove("format");
+        f.as_object_mut().unwrap().remove("options");
+        for patch in [
+            json!({}),
+            json!({"format":"text"}),
+            json!({"format":"choice","options":[bad]}),
+        ] {
+            let mut item = f.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(
+                world::propose(&c, &json!({"eventId":id,"items":[item]}), false).is_err(),
+                "{item}"
+            );
+            assert!(propose(
+                &c,
+                &json!({"items":[{"title":"无效写入","changes":[item]}]}),
+                false
+            )
+            .is_err());
+        }
+        f["value"] = json!(ok);
+        updates.push(f)
+    }
+    assert!(Board::load(&c).unwrap().pending.is_empty());
+    world::propose(&c, &json!({"eventId":id,"items":updates}), false).unwrap();
+    let v = read(
+        &c,
+        &json!({"status":"candidate","includeChanges":true}),
+        "list_events",
+    )
+    .unwrap();
+    let changes = &v["items"][0]["changes"];
+    for i in 0..3 {
+        assert_eq!(changes[i]["format"], attrs[i]["format"]);
+    }
+    assert_eq!(changes[2]["options"], attrs[2]["options"]);
+}
+
+#[test]
+fn feedback_existing_candidates_are_filtered_before_any_save() {
+    let (c, mut b) = world_fixture();
+    let id = write(&c, &mut b, json!({"title":"身份","start":"8"}));
+    b.save(&c).unwrap();
+    world::propose(
+        &c,
+        &json!({"eventId":id,"items":[
+            {"id":"kin","kind":"relation","subject":"he","target":"yan","value":"暗中保护"}
+        ]}),
+        false,
+    )
+    .unwrap();
+    // Simulate the old wire format with a missing guard. The query must not
+    // require a migration, approval or an edit to start hiding the candidate.
+    let mut old = json!(Board::load(&c).unwrap());
+    let item = &mut old["pending"][0]["event"]["changes"][0];
+    assert_eq!(item["secretId"], "s");
+    item.as_object_mut().unwrap().remove("secretId");
+    let raw = old.to_string();
+    c.execute("UPDATE project_timeline SET data=?1 WHERE id=1", [&raw])
+        .unwrap();
+    for tool in ["get_timeline", "list_events"] {
+        let result = read(
+            &c,
+            &json!({"includeChanges":true,"status":"candidate"}),
+            tool,
+        )
+        .unwrap();
+        assert_eq!(result["items"][0]["changes"], json!([]));
+        assert!(!result.to_string().contains("暗中保护"));
+    }
+    assert_eq!(
+        c.query_row("SELECT data FROM project_timeline WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        raw
+    );
 }

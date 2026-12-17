@@ -48,6 +48,8 @@ export type Schedule = {
   detachSame?: boolean;
 };
 export type StoryEvent = {
+  changes?: import("./relations").Change[];
+  minor?: boolean;
   schedules?: Schedule[];
   plotIds?: string[];
   sequence?: number | null;
@@ -89,6 +91,7 @@ export const cleanFilter = {
 };
 export type Filters = typeof cleanFilter;
 export type Board = {
+  world?: import("./relations").World;
   orderWarning?: string;
   plots?: Plot[];
   lineOrder?: Record<string, string[]>;
@@ -115,7 +118,13 @@ export type Board = {
   pending: { id: string; base: string; event: StoryEvent }[];
   views: { id: string; name: string; filters: Filters }[];
 };
-export type TimelineRequest = { selection?: string; memory?: Memory; eventId?: string; documentId?: string };
+export type TimelineRequest = {
+  proposalId?: string;
+  selection?: string;
+  memory?: Memory;
+  eventId?: string;
+  documentId?: string;
+};
 export type TimelineSession = {
   projectId: string;
   request: TimelineRequest;
@@ -168,7 +177,10 @@ export function eventInput(e: StoryEvent) {
           }),
         }
       : {}),
+    ...(!e.schedules && e.at ? { at: e.at } : {}),
     ...(e.plotIds ? { plotIds: e.plotIds } : {}),
+    ...(e.changes ? { changes: e.changes } : {}),
+    ...(e.minor !== undefined ? { minor: e.minor } : {}),
     ...(id ? { eventId: id, expectedRevision: revision } : {}),
     title,
     description,
@@ -381,15 +393,17 @@ export function timelineRows(
           !doc.setting &&
           e.people.some((n, i) => !e.participantIds?.[i] && n === doc.title))) &&
       (!f.range ||
-        (f.range === "unplanned"
-          ? layout === "library" && !f.timelineId
-            ? hasWaiting(e)
-            : unscheduled(e)
-          : f.range === "noPlot"
-            ? !e.plotIds?.length
-            : f.range === "conflict"
-              ? e.timeConflict
-              : needsReview(e))),
+        (f.range === "minor"
+          ? e.minor
+          : f.range === "unplanned"
+            ? layout === "library" && !f.timelineId
+              ? hasWaiting(e)
+              : unscheduled(e)
+            : f.range === "noPlot"
+              ? !e.plotIds?.length
+              : f.range === "conflict"
+                ? e.timeConflict
+                : needsReview(e))),
   );
   if (layout === "narrative") {
     const idx = new Map(docs.map((d, i) => [d.id, i]));

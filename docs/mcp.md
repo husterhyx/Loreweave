@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.9.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.10.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -97,7 +97,7 @@ tool_timeout_sec = 120
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.9.0 共 40 个。若客户端仍显示 39 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_timeline`，再用只读工具 `list_events` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.10.0 共 42 个。若客户端仍显示 41 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `propose_relations`，再用只读工具 `get_relations` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -261,9 +261,15 @@ tool_timeout_sec = 120
 
 带上次的 `digest` 作为 `knownDigest`，相同结果会返回 `unchanged`。需要增量时从首次查询开始设置 `changesOnly: true`，保留各页结果。正式事件页面在成员、顺序和分页信息不变时可返回 `delta: true`，按 `eventId` 替换该页相应的整条记录。进程只暂存最近 96 页的指纹。缓存缺失、页面变化或候选查询时可能返回完整页，以实际响应标志为准。摘要仅覆盖这一页。增删或重新排序后从首页重新核对后续页。
 
-`nextOffset` 表示有后续事件，`omittedDetails` 统计因预算省略的详情。必要时指定事件、提高预算或按来源补读。`get_context` 可传 `eventId` 优先查找，跳过已转换的重复记忆。过期来源会提示核对。`get_review_context` 会跟踪文档关联的正式事件和直接关系，事件变化后可通过 `changedOnly` 复查相关章节。对于本地时间线，`get_changes` 会列出时间上下文受到影响的正文。查询事件本身的变更请使用 `get_timeline` 的 `knownDigest` 和 `changesOnly`。
+`nextOffset` 表示有后续事件，`omittedDetails` 统计因预算省略的详情。必要时指定事件、提高预算或按来源补读。`get_context` 单独传 `eventId` 可优先查找指定事件，跳过已转换的重复记忆。过期来源会提示核对。`get_review_context` 会跟踪文档关联的正式事件和直接关系，事件变化后可通过 `changedOnly` 复查相关章节。对于本地时间线，`get_changes` 会列出时间上下文受到影响的正文。查询事件本身的变更请使用 `get_timeline` 的 `knownDigest` 和 `changesOnly`。
 
-在 `get_context` 中指定 `time.timelineId`，同一事件的时间摘要优先使用该线安排。`get_review_context` 也会跟踪只通过锚点关联的正式事件，标记 `timeAnchor: true`，不会增加普通来源数。修改事件时间会使旧审阅摘要失效。
+`get_context` 和 `get_relations` 均可省略时间参数。指定时点时，正文位置 `time` 与顶层 `eventId` 二选一。即使两者指向同一事件，或未请求关系资料，同时传入也会返回 `INVALID_ARGUMENT`。
+
+- 按正文位置查询时，只传 `time`，可在其中指定 `time.timelineId`，让事件摘要优先使用该线安排。
+- 按事件查询时，传顶层 `eventId` 并省略 `time`。`get_context` 优先返回该事件，开启 `includeRelations` 后附带事件发生后的关系资料。
+- 要对照正文位置和另一事件发生后的关系，可在 `get_relations` 中同时传 `time` 与 `compareEventId`。
+
+`get_review_context` 也会跟踪只通过锚点关联的正式事件，标记 `timeAnchor: true`，不会增加普通来源数。修改事件时间会使旧审阅摘要失效。
 
 同一条时间线上，正式事件清空时间后仍可跟随「同时发生」组内的有效安排。此时 `unplanned` 按实际显示计算，`inheritedFrom` 指向提供时间的事件。原样回传 `schedules` 会保留继承，改为独立时间时需去掉该字段。要单独移入待安排，请在桌面端确认解除同时关系再保存。解除关系会影响各条时间线的分组，保留其他线已手填的时间。
 
@@ -337,6 +343,61 @@ tool_timeout_sec = 120
 
 默认在「时间线 → 待确认」审核，修改建议保留旧正式事件。可在详情面板底部直接确认或拒绝，查看长摘录时操作按钮保持可见。直接写入要求完整读写及「时间线 → 管理」单独开启。项目记忆的自动接受选项不影响该权限。保存或复制提取请求不调用模型。事件、候选和视图保存在本地，纳入项目备份，暂不扩展云同步。
 
+## 动态关系与设定变化
+
+### 按时点查询
+
+`get_relations` 默认返回已确认的初始资料。用 `settingId` 把范围缩到一个设定，包含关系两端，反向称谓在 `fromHere` 中，单向传入关系标为 `incoming`。正文中想查阿禾在某句话发生时能知道什么，可调用以下参数。示例中的项目、文档和记录 ID 均需换成实际值。
+
+```json
+{
+  "projectId": "项目ID",
+  "settingId": "阿禾ID",
+  "viewerId": "阿禾ID",
+  "includeSecrets": true,
+  "time": { "documentId": "章节ID", "blockIndex": 3, "offset": 10, "timelineId": "main" },
+  "maxTokens": 1000
+}
+```
+
+- 每次只查一个正文位置。也可去掉 `time`，改用顶层 `eventId`、`timelineId` 与 `phase`。阶段可选 `before`、`during`、`after`，按事件查询默认发生后。指定的时间线必须有该事件的有效安排。自由描述时间无法直接比较早晚时，优先定位到具体事件。
+- `compareEventId` 比较查询时点和目标事件发生后的状态，只返回差异。比较同一事件前后，可让 `eventId` 与 `compareEventId` 相同，`phase` 传 `before`。需要变化记录再加 `includeHistory: true`。同时变化矛盾或多条时间线互相冲突时，单点和对比查询都标记 `needsReview: true`。对比时，无法确定的一侧为 `{"needsReview":true}`，例如 `{"id":"信任记录","needsReview":true,"before":{"value":"信任"},"after":{"needsReview":true}}`。此时不要推断关系已结束。
+- 按正文位置查询时，`timeResolved` 表示当前位置是否有生效的时间节点（含继承）。指定的时间线在此处未生效时，返回 `timeResolved: false` 和空列表。要读取初始资料，请省略 `time` 与 `eventId`。时间线 ID 无效仍会报参数错误。
+- 公开查询省略秘密、知情记录和关联秘密的资料。传 `viewerId` 后按该人物或群体的知情状态筛选，只有「知情」才能解锁资料，「线索」不能。显式传 `includeSecrets: true` 可附带秘密内容，省略 `viewerId` 时使用作者视角。秘密由作者在关系中心建立。筛选仅限结构化记录，正文、简介、普通属性、记忆和事件描述仍可能包含剧透。
+- 默认预算约 2000 Token，可用 `maxTokens` 调整至 500～6000。每页最多 100 项，按 `nextOffset` 设置下一页的 `offset`。每页都包含两份摘要。用 `digest` 作为 `knownDigest` 只检查当前页，命中时 `scope` 为 `page`，即便本页不变，仍返回最新的 `resultDigest`。
+- 要判断所有页是否变化，优先将上次的 `resultDigest` 作为 `knownResultDigest` 传回。该摘要覆盖按权限筛选后的全部结果和时间解析状态，不受分页和预算影响。命中时返回 `unchanged: true` 和 `scope: "result"`。两种摘要同时传入时以整份结果为准。翻到未读页时只传 `offset` 和查询条件，省略两个已知摘要。
+
+### 记录变化
+
+`propose_relations` 需要 `get_project` 返回的项目 `revision`。省略 `eventId` 提交初始资料，指定事件后提交该事件的变化。示例沿用原关系 ID，只改变阿禾对沈砚的看法。
+
+```json
+{
+  "projectId": "项目ID",
+  "expectedRevision": "当前项目版本",
+  "operationId": "本次请求的唯一UUID",
+  "eventId": "发现日志被改动的事件ID",
+  "items": [
+    {
+      "id": "原关系ID", "kind": "relation", "subject": "阿禾ID", "target": "沈砚ID",
+      "value": "怀疑", "reverse": "伙伴", "previous": "信任", "phase": "after"
+    }
+  ]
+}
+```
+
+- 一次提交 1～100 条。新建关系可省略 `id`，返回的 `relations.ids` 按输入顺序排列。后续沿用同一 ID，保留原主体、对象和属性名。同一对设定可拥有多条独立关系。`reverse` 留空表示单向，和 `value` 一致表示双向相同。可附加 `level`、`properties`（字符串键值对）与 `note`。
+- `kind: "attribute"` 需要 `name`，省略 `target`。`format` 可选 `text`、`number`、`boolean`（是或否）、`choice`（配合 `options`）。`value` 一律使用字符串。后续沿用记录 ID 时可省略 `format` 和 `options`，服务端先继承原定义再校验。改传其他类型或擅自扩展选项会被拒绝。关系或属性可用 `secretId` 关联秘密。
+- `kind: "knowledge"` 的 `subject` 是人物或群体，`target` 是秘密 ID，`value` 为「线索」或「知情」。事件参与者不会自动知情。要结束一条记录，在事件中传 `ended: true` 和 `value: ""`。
+- 事件变化默认发生后生效。`previous` 可记录预期原值，用于检查事件移动后的矛盾。同一事件按 ID 和阶段更新，提交时带齐该项需要保留的字段。不会清空未提交的其他变化，跨事件省略 `secretId` 仍继承保护，候选查询同样生效。解除保护由作者在桌面端明确操作，MCP 无法通过省略字段或提交公开标记解除。
+- 初始资料在「关系中心 → 待确认」处理，事件变化在「时间线 → 待确认」处理。读写建议始终生成候选。完整读写还需开启「关系中心 → 管理」的直接写入，写入事件变化时须同时开启时间线直接写入。查看返回的 `relations.status` 区分 `candidate` 与 `confirmed`。
+
+### 与现有工具配合
+
+- `propose_events.items[]` 支持 `minor: true` 创建轻量事件，用 `changes` 同步提交设定变化。修改已有事件仍使用事件的 `expectedRevision`。`relations` 字段继续表示事件之间的先后等约束。
+- `get_timeline` 和 `list_events` 传 `includeChanges: true` 可查看公开变化。`read_document` 的 `setting` 模式传 `eventId` 查询该设定当时的公开资料，或用 `includeRelations: true` 读取初始资料。
+- `get_context` 传 `includeRelations: true` 按需附带资料，可用 `settingId` 缩小范围，按正文 `time` 或事件 `eventId` 定位。若 `omittedRelations` 大于零，用 `get_relations` 分页补读。`get_changes` 的 `relationsChanged` 提示关联资料可能变化，相关审阅摘要也会更新。
+
 ## 正文时间锚点
 
 ### 按位置或选区读取
@@ -393,7 +454,7 @@ tool_timeout_sec = 120
 - 记忆与上下文使用 `get_context`、`list_memories`、`propose_memory`。
 - 恢复：`list_recovery`、`restore_operation`。
 
-除事件、记忆和审阅列表外，列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
+除关系、事件、记忆和审阅列表外，列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
 
 写操作使用唯一 UUID `operationId`。重试同一次请求时必须保留同一 ID 和参数。`get_project` 的版本用于项目、目录、创建文档和排序；文档读取返回的版本用于已有文档编辑、移动、删除及标记修改。
 

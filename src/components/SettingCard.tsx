@@ -57,6 +57,18 @@ export default function SettingCard({
       {history && (
         <div className="story-history">
           <b>{history.when}</b>
+          {!!history.state?.facts.length && (
+            <>
+              <small>此时关系与状态 · {history.state.facts.length}</small>
+              {history.state.facts.slice(0, 3).map((s, i) => (
+                <div key={i} className="rw-card">
+                  {s}
+                </div>
+              ))}
+              {!history.total && <small>Alt + 单击正文关联词查看全部</small>}
+            </>
+          )}
+          {history.state?.uncertain && <small>部分关系时间待核对</small>}
           {history.total > 0 ? (
             <>
               <small>此前经历 · 共 {history.total} 条</small>
@@ -80,12 +92,14 @@ export default function SettingCard({
       <p>{card.summary}</p>
       {card.attributes.length > 0 && (
         <dl>
-          {card.attributes.map((a) => (
-            <div key={a.key}>
-              <dt>{a.key}</dt>
-              <dd>{a.value}</dd>
-            </div>
-          ))}
+          {card.attributes
+            .filter((a) => !history?.state?.attributes.includes(a.key))
+            .map((a) => (
+              <div key={a.key}>
+                <dt>{a.key}</dt>
+                <dd>{a.value}</dd>
+              </div>
+            ))}
         </dl>
       )}
     </div>,
@@ -181,6 +195,16 @@ export function SettingHistoryDialog({
         />
       )}
       <div className="story-experience-list" ref={list}>
+        {!!history.state?.facts.length && (
+          <section className="rw-card-state">
+            <b>此时关系与状态</b>
+            {history.state.facts
+              .filter((s) => s.toLowerCase().includes(term))
+              .map((s, i) => (
+                <p key={i}>{s}</p>
+              ))}
+          </section>
+        )}
         {groups.map(({ id, clock, when, events }) => (
           <section key={id} data-type-color={clock?.color ?? "violet"}>
             <h3>{when}</h3>

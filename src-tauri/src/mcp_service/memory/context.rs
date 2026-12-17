@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp_service::events;
 use crate::setting::{self, Hit};
 use std::cmp::Reverse;
 
@@ -55,6 +56,7 @@ fn group(kind: &str) -> &'static str {
 }
 
 pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value> {
+    let position = events::time::context_position(args)?;
     let mut sources = Sources::new(c);
     let mut focus = BTreeSet::new();
     let mut linked = BTreeSet::new();
@@ -79,7 +81,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         query.push_str(&s.title.to_lowercase());
         docs.push(json!({"documentId":id,"title":s.title,"revision":s.revision}));
     }
-    let board = crate::mcp_service::events::Board::load(c)?;
+    let board = events::Board::load(c)?;
     if let Some(id) = args["eventId"].as_str() {
         linked.extend(board.setting_links(id).cloned());
     }
@@ -221,17 +223,28 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     let limit = args["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let mut out = json!({"projectType":lib.profile.project_type, "omitted":0,"stale":stale,
         "conflictCount":conflicts.len(),"estimatedTokens":9999,"digest":"0".repeat(64)});
-    if let Some(a) = args.get("time") {
+    if let Some(a) = position {
         let id = super::super::string(a, "documentId")?;
         let d = super::super::reads::lookup(c, id)?.ok_or("NOT_FOUND: document")?;
-        out["time"] = super::super::events::time::query(c, id, &doc::parse(&d.content), a)?;
+        out["time"] =
+            events::time::Index::load(c, &board)?.query(id, &doc::parse(&d.content), a)?;
         if !fits(&out, limit.saturating_sub(40)) {
             return Err("INVALID_ARGUMENT: narrow time selection or increase maxTokens".into());
         }
     }
     let events = board.context(c, &focus, &linked, &keywords, args, &out["time"])?;
+    let relations = if args["includeRelations"] == true {
+        events::world::rows(c, &board, args, &out["time"])?
+    } else {
+        vec![]
+    };
     if !lib.profile.custom_name.is_empty() {
         out["customName"] = json!(lib.profile.custom_name)
+    }
+    // Reserve space only when the caller asked for structured facts.
+    let mut omitted_relations = 0;
+    if !relations.is_empty() {
+        out["omittedRelations"] = json!(999999);
     }
     let mut omitted = 0;
     let mut seen = BTreeSet::new();
@@ -260,7 +273,12 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
             if key == "events" && next_event.is_none() {
                 next_event = Some(skipped["eventId"].clone());
             }
-            if first_skipped.is_none() && skipped["id"].is_string() {
+            if key == "relations" {
+                omitted_relations += 1;
+            } else if matches!(key, "openQuestions" | "rejected" | "story" | "rules")
+                && first_skipped.is_none()
+                && skipped["id"].is_string()
+            {
                 first_skipped = Some(skipped["id"].clone())
             }
         }
@@ -271,6 +289,9 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         .is_some_and(|e| e["eventId"] == args["eventId"])
     {
         append("events", events.next().unwrap());
+    }
+    for fact in relations {
+        append("relations", fact)
     }
     for ids in conflicts {
         append("conflicts", json!(ids));
@@ -296,6 +317,11 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
             item["documentId"] = json!(id);
         }
         append(group(&m.kind), item);
+    }
+    if omitted_relations > 0 {
+        out["omittedRelations"] = json!(omitted_relations);
+    } else {
+        out.as_object_mut().unwrap().remove("omittedRelations");
     }
     out["omitted"] = json!(omitted + settings.len().saturating_sub(5));
     if let Some(id) = first_skipped {

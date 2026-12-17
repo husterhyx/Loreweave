@@ -96,6 +96,7 @@ fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) 
             v["uncertain"] = json!(true)
         }
     } else {
+        v["value"] = json!(value);
         let mode = field(s, "mode");
         if clock.is_none_or(|c| c.mode != mode) || !valid(mode, value) {
             v["uncertain"] = json!(true)
@@ -107,6 +108,7 @@ fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) 
         };
     }
     if let Some(d) = s["detail"].as_str().filter(|s| !s.is_empty()) {
+        v["detail"] = json!(d);
         label.push_str(&format!(" · {d}"))
     }
     v["label"] = json!(label);
@@ -326,6 +328,18 @@ impl Index {
     }
     // Explicit markers associate a document with an event. Inherited
     // chapters still depend on the time fingerprint, not a new source.
+    pub(super) fn used_lines(&self, id: &str) -> BTreeSet<&str> {
+        self.chapters
+            .get(id)
+            .into_iter()
+            .flat_map(|ch| {
+                ch.initial
+                    .keys()
+                    .map(String::as_str)
+                    .chain(ch.changes.iter().map(|(_, s, _)| field(s, "timelineId")))
+            })
+            .collect()
+    }
     pub(super) fn event_documents(&self) -> BTreeMap<&str, BTreeMap<&str, &str>> {
         let mut docs = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
         for (id, ch) in &self.chapters {
@@ -454,6 +468,21 @@ fn range_end(doc: &Value, a: &Value, start: Pos) -> Result<Pos> {
         return Err("INVALID_ARGUMENT: end must follow start".into());
     }
     Ok(end)
+}
+// A body position and a top-level event describe alternative story times.
+// Keep event ranking and the relationship snapshot on the same selector.
+pub(in crate::mcp_service) fn context_position(args: &Value) -> Result<Option<&Value>> {
+    let Some(position) = args.get("time") else {
+        return Ok(None);
+    };
+    for key in ["eventId", "timelineId", "phase"] {
+        if args.get(key).is_some() {
+            return Err(format!(
+                "INVALID_ARGUMENT: time 与顶层 {key} 不能同时使用，请按正文位置或事件时点二选一"
+            ));
+        }
+    }
+    Ok(Some(position))
 }
 pub(in crate::mcp_service) fn query(
     c: &Connection,

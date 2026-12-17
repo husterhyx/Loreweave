@@ -271,6 +271,7 @@ export function settingHistory(board: Board, times: Times, settingId: string, pr
   return {
     groups,
     conflicts,
+    state: undefined as ReturnType<typeof import("./relations").cardState> | undefined,
     when: groups.map((g) => g.when).join(" / ") || "时间未指定",
     total: past.length,
     recent,

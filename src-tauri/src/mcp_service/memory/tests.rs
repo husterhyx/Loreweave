@@ -296,3 +296,65 @@ pub(crate) fn benchmark(id: &str, did: &str, count: usize) -> Value {
     }
     samples
 }
+
+#[test]
+fn context_uses_one_time_selector_for_events_and_relations() {
+    use crate::mcp_service::events;
+    let c = fixture();
+    let mut board = events::snapshot(&c).unwrap();
+    board["clocks"][0]["mode"] = json!("day");
+    board["direct"] = json!(true);
+    board["directAnchors"] = json!(true);
+    board["world"] = json!({"direct":true});
+    events::restore(&c, &board).unwrap();
+    let event = |day: &str, status: &str| {
+        json!({
+            "title":status,"start":day,"changes":[
+                {"kind":"attribute","subject":"b","name":"供应状态","value":status}
+            ]
+        })
+    };
+    let saved = events::propose(
+        &c,
+        &json!({"items":[event("2","试做"),event("5","供应")]}),
+        true,
+    )
+    .unwrap();
+    let day2 = &saved[0]["eventId"];
+    let day5 = &saved[1]["eventId"];
+    let rev = Source::load(&c, "a").unwrap().unwrap().revision;
+    events::time::propose(
+        &c,
+        &json!({
+            "documentId":"a","expectedRevision":rev,
+            "items":[{"eventId":day2,"phase":"after","timelineId":"main","blockIndex":0,"offset":0}]
+        }),
+        true,
+    )
+    .unwrap();
+    let lib = Library::load(&c).unwrap();
+    let get = |args: Value| context::build(&c, &lib, &args);
+    let time = json!({"documentId":"a","timelineId":"main","blockIndex":0,"offset":1});
+    let at_text = get(json!({"time":time,"includeRelations":true})).unwrap();
+    assert_eq!(at_text["events"][0]["eventId"], *day2);
+    assert_eq!(at_text["relations"][0]["value"], "试做");
+    let at_event = get(json!({"eventId":day5,"includeRelations":true})).unwrap();
+    assert_eq!(at_event["events"][0]["eventId"], *day5);
+    assert_eq!(at_event["relations"][0]["value"], "供应");
+    let comparison = events::world::read(&c, &json!({"time":time,"compareEventId":day5})).unwrap();
+    assert_eq!(comparison["items"][0]["before"]["value"], "试做");
+    assert_eq!(comparison["items"][0]["after"]["value"], "供应");
+    for id in [day5, day2] {
+        for include in [true, false] {
+            let mixed = json!({"time":time,"eventId":id,"includeRelations":include});
+            let error = get(mixed).unwrap_err();
+            assert!(
+                error.starts_with("INVALID_ARGUMENT:")
+                    && error.contains("time")
+                    && error.contains("eventId")
+            );
+            let other = events::world::read(&c, &json!({"time":time,"eventId":id})).unwrap_err();
+            assert_eq!(error, other);
+        }
+    }
+}

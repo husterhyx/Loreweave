@@ -170,6 +170,13 @@ impl Event {
         } else if !self.at.is_empty() {
             v["at"] = json!(self.at);
         }
+        if self.minor {
+            v["minor"] = json!(true)
+        }
+        let n = world::change_count(self);
+        if n > 0 {
+            v["changeCount"] = json!(n)
+        }
         if !self.plot_ids.is_empty() {
             v["plotIds"] = json!(self.plot_ids)
         }
@@ -296,6 +303,10 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
                 v["staleSources"] = json!(stale)
             }
         }
+
+        if a["includeChanges"] == true {
+            v["changes"] = json!(world::public_changes(e));
+        }
         if requested {
             v["schedules"] = resolved.schedule_details(&times);
         }
@@ -310,7 +321,13 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
             next["items"][0].as_object_mut().unwrap().retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "eventId" | "title" | "revision" | "schedules" | "timeConflict" | "unplanned"
+                    "eventId"
+                        | "title"
+                        | "revision"
+                        | "schedules"
+                        | "changes"
+                        | "timeConflict"
+                        | "unplanned"
                 )
             });
             omitted += 1;

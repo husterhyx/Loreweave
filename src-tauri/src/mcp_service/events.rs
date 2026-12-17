@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 mod planning;
+pub(super) mod world;
 use planning::{Plot, Slot};
 mod query;
 pub(super) mod time;
@@ -65,6 +66,10 @@ pub(super) struct Event {
     plot_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     moves: Vec<Slot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<world::Change>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    minor: bool,
     parent_id: String,
     importance: String,
     progress: String,
@@ -99,6 +104,8 @@ struct View {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Board {
+    #[serde(default, skip_serializing_if = "world::World::empty")]
+    world: world::World,
     clocks: Vec<Clock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     plots: Vec<Plot>,
@@ -122,6 +129,7 @@ pub(super) struct Board {
 impl Default for Board {
     fn default() -> Self {
         Self {
+            world: Default::default(),
             clocks: vec![Clock {
                 id: "main".into(),
                 name: "故事时间".into(),
@@ -205,6 +213,7 @@ impl Event {
             .chain(self.sources.iter().map(|a| &a.document_id))
             .chain(self.participant_ids.iter().filter(|s| !s.is_empty()))
             .chain((!self.place_id.is_empty()).then_some(&self.place_id))
+            .chain(self.changes.iter().flat_map(world::Change::settings))
     }
     fn validate_bindings(&self, c: &Connection) -> Result<()> {
         let mut ids = BTreeSet::new();
@@ -315,10 +324,14 @@ impl Board {
             })
             .optional()
             .map_err(err)?;
-        row.map_or_else(
-            || Ok(Self::default()),
-            |s| serde_json::from_str(&s).map_err(err),
-        )
+        let mut b: Self = match row {
+            Some(s) => serde_json::from_str(&s).map_err(err)?,
+            None => Self::default(),
+        };
+        if b.has_changes() {
+            world::protect_legacy(&mut b);
+        }
+        Ok(b)
     }
     fn save(&self, c: &Connection) -> Result<()> {
         c.execute(
@@ -659,6 +672,22 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
     } else if old.is_some_and(|o| o.timeline_id != e.timeline_id || o.rank != e.rank) {
         e.sequence = None;
     }
+    if !author && a.get("changes").is_some() {
+        world::reject_reveal(&e.changes)?;
+    }
+    world::validate_changes(c, b, &mut e.changes, false)?;
+    if !author && a.get("changes").is_some() {
+        if let Some(old) = old {
+            // MCP reads may omit protected changes. Upsert the supplied fields
+            // without clearing secrets or sibling transitions on the same event.
+            let mut combined = old.changes.clone();
+            world::merge(&mut combined, e.changes);
+            if combined.len() > 100 {
+                return Err("INVALID_ARGUMENT: 变化记录过多".into());
+            }
+            e.changes = combined;
+        }
+    }
     e.title = e.title.trim().into();
     e.validate_bindings(c)?;
     let mut cache = Cache::default();
@@ -703,7 +732,14 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
 
 pub(super) fn propose(c: &Connection, a: &Value, full: bool) -> Result<Value> {
     let mut b = Board::load(c)?;
-    let direct = full && b.direct;
+    let direct = full
+        && b.direct
+        && (b.world.direct
+            || !a["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v.get("changes").is_some()));
     let mut out = vec![];
     for input in a["items"].as_array().ok_or("INVALID_ARGUMENT: items")? {
         let (e, base) = prepare(c, &b, input, false)?;
@@ -782,6 +818,7 @@ fn link_memory(
 fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
     let mut selected = String::new();
     match string(a, "type")? {
+        "world" => return world::edit(c, b, a),
         "save" => {
             let (mut e, mut base) = prepare(c, b, &a["event"], true)?;
             if a["detachSame"] == true && !base.is_empty() {
@@ -814,6 +851,8 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                     }
                 }
                 p.event.validate_bindings(c)?;
+                let mut p = p;
+                world::validate_changes(c, b, &mut p.event.changes, false)?;
                 selected = p.event.id.clone();
                 b.put(p.event, &p.base)?;
             }

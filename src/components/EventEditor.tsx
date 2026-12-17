@@ -1,3 +1,4 @@
+import { ChangesEditor, changeError, bindFields } from "./FactEditor";
 import EventSchedules from "./EventSchedules";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, GitBranch, ListTree, Plus, X } from "lucide-react";
@@ -352,6 +353,7 @@ export default function EventEditor({
   const pendingDetach = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === false);
   const detachSame = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === true);
   const incomplete =
+    !!changeError(bindFields(board, draft.changes ?? [])) ||
     pendingDetach ||
     schedules(draft).some((s) => (s.position === "before" || s.position === "after") && !s.relativeTo);
   const outdated = !!draft.id && board.events.find((e) => e.id === draft.id)?.revision !== draft.revision;
@@ -384,6 +386,7 @@ export default function EventEditor({
             ...(detachSame ? { detachSame: true } : {}),
             event: eventInput({
               ...draft,
+              ...(draft.changes ? { changes: bindFields(board, draft.changes) } : {}),
               ...(detachSame ? { relations: draft.relations.filter((r) => r.kind !== "same") } : {}),
               people: linked.map((a) => a.name),
               participantIds: linked.some((a) => a.id) ? linked.map((a) => a.id) : [],
@@ -531,6 +534,20 @@ export default function EventEditor({
             />
           </label>
         </details>
+        <label className="rw-check">
+          <input
+            type="checkbox"
+            checked={!!draft.minor}
+            onChange={(e) => patch({ minor: e.target.checked })}
+          />
+          轻量事件（故事顺序中默认收起）
+        </label>
+        <ChangesEditor
+          board={board}
+          docs={docs}
+          event={{ ...draft, participantIds: linked.map((a) => a.id) }}
+          onChange={(changes) => patch({ changes })}
+        />
         <EventRelations key={draft.id} draft={draft} options={options} patch={patch} />
         <details open={selection || undefined}>
           <summary>原文来源 · {draft.sources.length}</summary>

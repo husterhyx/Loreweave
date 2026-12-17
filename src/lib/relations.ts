@@ -59,6 +59,7 @@ export const kinds: Kind[] = [
   ["朋友", "朋友"],
   ["伙伴", "伙伴"],
   ["恋人", "恋人"],
+  ["夫妻", "夫妻"],
   ["敌对", "敌对"],
   ["合作", "合作"],
   ["父亲", "子女"],
@@ -100,7 +101,11 @@ export function describe(f: Change, names: Map<string, string>, focus = "") {
     return (focus === f.subject ? "" : subject + " · ") + f.name + "　" + (f.ended ? "已结束" : f.value);
   if (f.kind === "knowledge")
     return (focus === f.subject ? "" : subject + " · ") + (f.ended ? "不再知情" : f.value) + " · " + other;
-  const end = f.ended ? "（结束）" : f.level != null ? " · " + f.level : "";
+  if (f.ended) {
+    const previous = f.previous || f.value;
+    return "结束关系 · " + subject + " → " + other + (previous ? "（" + previous + "）" : "");
+  }
+  const end = f.level != null ? " · " + f.level : "";
   if (f.target === focus) return (f.reverse ? f.reverse + " · " + subject : subject + " → " + f.value) + end;
   if (f.subject === focus) return f.value + " · " + other + end;
   return subject + " " + (f.reverse === f.value ? " — " : " → ") + f.value + " · " + other + end;

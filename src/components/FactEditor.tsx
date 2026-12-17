@@ -18,6 +18,15 @@ import SearchSelect, { documentChoice } from "./SearchSelect";
 import "../styles/relations.css";
 
 type Base = { board: Board; docs: ProjectDocument[] };
+
+export function FactBadge({ kind }: { kind: Change["kind"] }) {
+  return (
+    <span className="rw-badge" data-fact-kind={kind}>
+      {categories[kind]}
+    </span>
+  );
+}
+
 export function newFact(subject = "", kind: Change["kind"] = "relation"): Change {
   return {
     id: crypto.randomUUID(),
@@ -173,7 +182,8 @@ export function FactForm({
           .flatMap((e) => e.changes || [])
           .find((o) => o.id === (definition?.id || f.id) && o.secretId)?.secretId);
   const protectedBy = f.secretId || guard;
-  const types = [...kinds, ...w.types];
+  // Keep a project's existing custom preset if it shares a new built-in name.
+  const types = [...new Map([...kinds, ...w.types].map((t) => [t.name, t])).values()];
   function namesForTarget() {
     return labels(board, docs).get(f.target || "") || "已删除";
   }
@@ -191,6 +201,7 @@ export function FactForm({
             <button
               key={k}
               type="button"
+              data-fact-kind={k}
               aria-pressed={f.kind === k}
               onClick={() =>
                 onChange(
@@ -479,9 +490,10 @@ export function ChangeList({ board, docs, items }: Base & { items: Change[] }) {
     <div className="rw-summary">
       {items.map((f, i) => (
         <div key={i}>
-          <small>
-            {f.phase ? phaseText[f.phase] : "初始"} · {categories[f.kind]}
-          </small>
+          <div className="rw-meta">
+            <FactBadge kind={f.kind} />
+            <small>{f.phase ? phaseText[f.phase] : "初始"}</small>
+          </div>
           <b>{describe(f, names)}</b>
           {f.previous && <small>原为 {f.previous}</small>}
           {f.note && <span>{f.note}</span>}
@@ -504,7 +516,14 @@ export function ChangesEditor({
   onChange,
   focus = "",
   expanded = false,
-}: Base & { event: StoryEvent; focus?: string; onChange: (items: Change[]) => void; expanded?: boolean }) {
+  showError = true,
+}: Base & {
+  event: StoryEvent;
+  focus?: string;
+  onChange: (items: Change[]) => void;
+  expanded?: boolean;
+  showError?: boolean;
+}) {
   const items = event.changes || [],
     w = worldOf(board),
     names = labels(board, docs);
@@ -523,7 +542,7 @@ export function ChangesEditor({
     edit(items.length);
     onChange([...items, f]);
   }
-  const err = changeError(bindFields(board, items));
+  const err = showError && changeError(bindFields(board, items));
   return (
     <section className="rw-changes">
       <div className="rw-line">
@@ -551,11 +570,11 @@ export function ChangesEditor({
         />
       )}
       {items.map((f, i) => (
-        <div className="rw-item" key={i}>
+        <div className="rw-item" data-fact-kind={f.kind} key={i}>
           <div className="rw-line">
             <button type="button" aria-expanded={editing === i} onClick={() => edit(editing === i ? -1 : i)}>
               {editing === i ? "▾" : "▸"}{" "}
-              {f.value && f.subject ? describe(f, names) : "填写" + categories[f.kind] + "变化"}
+              {f.ended || (f.value && f.subject) ? describe(f, names) : "填写" + categories[f.kind] + "变化"}
             </button>
             <button
               type="button"

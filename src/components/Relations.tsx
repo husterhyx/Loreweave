@@ -49,6 +49,7 @@ import {
 import { settingTypes } from "../lib/settings";
 import SearchSelect, { documentChoice } from "./SearchSelect";
 import {
+  FactBadge,
   FactForm,
   ChangeList,
   ChangesEditor,
@@ -174,7 +175,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const initialLine = r.line || stamp?.timelineId || origin?.timelineId || b.clocks[0].id;
   const [line, setLine] = useState(initialLine),
     [focus, center] = useState(r.focus || "");
-  const [tab, view] = useState<Request["tab"]>(
+  const [tab, setTab] = useState<Request["tab"]>(
     r.tab || (!initial.events.some((e) => e.changes) && !w.initial.length ? "list" : "graph"),
   );
   const [moment, go] = useState(
@@ -325,12 +326,20 @@ export default function Relations({ initial, docs, request: r, projectId, close,
       applies(f, focus) ||
       (tab === "graph" && visible.has(f.subject) && (!f.target || visible.has(f.target))),
   );
-  const chosen = shown.find((r) => r.fact.id === selected);
+  const details = shown.find((r) => r.fact.id === selected);
+  function view(next: Request["tab"]) {
+    if (next !== tab) pick("");
+    setTab(next);
+  }
+  function toggleSelection(id: string) {
+    pick((previous) => (previous === id ? "" : id));
+  }
   const edges: Edge[] = shown
     .filter(({ fact: f }) => f.kind === "relation")
     .map(({ fact, delta }) => ({ f: fact, delta }));
-  const detailRows = tab === "graph" ? shown.filter((r) => r.fact.kind === "relation") : shown;
-  const details = chosen || detailRows.find((r) => r.delta === "待核对") || detailRows[0];
+  // A comparison can include events that have no counterpart in the initial state.
+  const initialRelations = current ? [] : edges.filter(({ f }) => right.has(f.id));
+  const showInitial = !current && !details && tab !== "pending";
   const conflictTitle = (f: Change) => {
     const label = names.get(f.subject) || "已删除";
     return (
@@ -381,6 +390,10 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   }
   function cancel() {
     if (busy) return;
+    if (discard) {
+      ask(false);
+      return;
+    }
     if (panel && panel !== "types" && panel !== "view") {
       ask(true);
       return;
@@ -565,6 +578,17 @@ export default function Relations({ initial, docs, request: r, projectId, close,
               : "";
   const isInitial = w.initial.some((f) => f.id === fact.id);
   const isSecret = w.secrets.some((s) => s.id === secret.id);
+  const selectionHeader = details && (
+    <div className="rw-line">
+      <div className="rw-meta">
+        <FactBadge kind={details.fact.kind} />
+        <small>{details.delta || "选中资料"}</small>
+      </div>
+      <button type="button" aria-label="取消选择" title="取消选择" onClick={() => pick("")}>
+        <X size={15} />
+      </button>
+    </div>
+  );
   const headings = {
     initial: isInitial ? "修改初始资料" : "添加初始资料",
     event: "记录设定变化",
@@ -628,7 +652,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           {tab !== "pending" && (
             <>
               <fieldset disabled={!!panel} className="rw-time">
-                <div className="rw-line">
+                <div className="rw-moment">
                   <select aria-label="关系时间线" value={line} onChange={(e) => switchClock(e.target.value)}>
                     {b.clocks.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -636,13 +660,24 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       </option>
                     ))}
                   </select>
-                  <button
-                    title="上一个变化事件"
-                    disabled={index < 0}
-                    onClick={() => goto(events[index - 1]?.id || "")}
-                  >
-                    <ChevronLeft size={16} />
-                  </button>
+                  <div className="rw-step" role="group" aria-label="切换时点">
+                    <button
+                      aria-label="上一个变化事件"
+                      title={index === 0 ? "返回初始状态" : "上一个变化事件"}
+                      disabled={index < 0}
+                      onClick={() => goto(events[index - 1]?.id || "")}
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                    <button
+                      aria-label="下一个变化事件"
+                      title="下一个变化事件"
+                      disabled={index + 1 >= events.length}
+                      onClick={() => goto(events[index + 1].id)}
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  </div>
                   <SearchSelect
                     label="查看时点"
                     empty="初始状态"
@@ -650,26 +685,19 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     value={current?.id || ""}
                     change={(id) => goto(id)}
                   />
-                  <button
-                    title="下一个变化事件"
-                    disabled={index + 1 >= events.length}
-                    onClick={() => goto(events[index + 1].id)}
+                  <select
+                    aria-label="查看阶段"
+                    disabled={!current}
+                    value={current ? phase : ""}
+                    onChange={(e) => setPhase(e.target.value as Phase)}
                   >
-                    <ChevronRight size={16} />
-                  </button>
-                  {current && (
-                    <select
-                      aria-label="查看阶段"
-                      value={phase}
-                      onChange={(e) => setPhase(e.target.value as Phase)}
-                    >
-                      {Object.entries(phaseText).map(([k, v]) => (
-                        <option key={k} value={k}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                    {!current && <option value="">事件阶段</option>}
+                    {Object.entries(phaseText).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     aria-pressed={compare}
                     onClick={() => {
@@ -822,7 +850,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 docs={settings}
                 focus={focus}
                 selected={selected}
-                choose={pick}
+                choose={toggleSelection}
                 center={(id) => {
                   center(id === focus ? "" : id);
                   pick("");
@@ -841,7 +869,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                   </>
                 )}
                 {!!conflicts.size && <span data-delta="待核对">待核对</span>}
-                <button onClick={() => view("list")}>查看关系与属性列表 ↗</button>
+                <button disabled={!!panel} onClick={() => view("list")}>
+                  查看关系与属性列表 ↗
+                </button>
               </div>
             </>
           ) : (
@@ -864,9 +894,12 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       data-delta={delta}
                       aria-pressed={selected === f.id}
                       className="rw-record"
-                      onClick={() => pick(f.id)}
+                      onClick={() => toggleSelection(f.id)}
                     >
-                      <small>{delta || categories[f.kind]}</small>
+                      <span className="rw-record-kind">
+                        <FactBadge kind={f.kind} />
+                        {delta && <small>{delta}</small>}
+                      </span>
                       <strong>
                         {delta === "待核对" ? conflictTitle(f) : describe(f, names)}
                         {delta === "改变" && <small>　原为 {prev?.value}</small>}
@@ -888,9 +921,12 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                   {hist.map(({ fact: f, event: e, prior, warning }, i) => (
                     <div className="rw-block" key={i}>
                       <div className="rw-line">
-                        <small>
-                          {e ? dateLabel(e, clock) + " · " + phaseText[f.phase || "after"] : "初始状态"}
-                        </small>
+                        <div className="rw-meta">
+                          <FactBadge kind={f.kind} />
+                          <small>
+                            {e ? dateLabel(e, clock) + " · " + phaseText[f.phase || "after"] : "初始状态"}
+                          </small>
+                        </div>
                         {e && (
                           <button disabled={!!panel} onClick={() => onEvent(e.id)}>
                             {e.title} ↗
@@ -1016,12 +1052,12 @@ export default function Relations({ initial, docs, request: r, projectId, close,
             </div>
           )}
         </div>
-        <aside className="rw-side">
+        <aside className="rw-side" hidden={!panel && tab === "pending"} data-editing={!!panel}>
           {panel ? (
             <>
               <div className="rw-line rw-heading">
                 <strong>{headings[panel]}</strong>
-                <button disabled={busy} onClick={cancel}>
+                <button disabled={busy || discard} onClick={cancel}>
                   取消
                 </button>
                 {controls && (
@@ -1031,12 +1067,19 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 )}
               </div>
               {discard && (
-                <div className="rw-alert">
-                  放弃尚未保存的修改？<button onClick={() => ask(false)}>继续编辑</button>
-                  <button onClick={() => panelFor()}>放弃修改</button>
+                <div className="rw-discard" role="group" aria-label="放弃尚未保存的修改？">
+                  <strong>放弃尚未保存的修改？</strong>
+                  <div>
+                    <button className="rw-discard-action" onClick={() => panelFor()}>
+                      放弃修改
+                    </button>
+                    <button className="memory-primary" autoFocus onClick={() => ask(false)}>
+                      继续编辑
+                    </button>
+                  </div>
                 </div>
               )}
-              {issue && <small className="rw-hint">{issue}</small>}
+              {!discard && issue && <small className="rw-hint">{issue}</small>}
               <fieldset disabled={busy || discard} className="rw-scroll">
                 {panel === "initial" && (
                   <>
@@ -1091,7 +1134,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                         } else switchEditor(id);
                       }}
                     />
-                    {switchTo !== undefined && (
+                    {!discard && switchTo !== undefined && (
                       <div className="rw-alert">
                         切换后可在本次编辑中切回草稿。保存时只提交当前事件。
                         <button onClick={() => requestSwitch(undefined)}>继续编辑</button>
@@ -1175,6 +1218,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       event={{ ...(event || blank(line)), changes: items }}
                       focus={focus}
                       expanded
+                      showError={false}
                       onChange={update}
                     />
                   </>
@@ -1329,7 +1373,17 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           ) : (
             <>
               <div className="rw-heading">
-                <strong>{current ? current.title : "初始状态"}</strong>
+                {showInitial ? (
+                  <div className="rw-line">
+                    <strong>初始关系 · {initialRelations.length}</strong>
+                    <button onClick={() => openInitial()}>
+                      <Plus size={14} />
+                      添加关系
+                    </button>
+                  </div>
+                ) : (
+                  <strong>{current?.title || "初始状态"}</strong>
+                )}
                 {current && (
                   <>
                     <small>
@@ -1339,19 +1393,41 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                   </>
                 )}
               </div>
-              <div className="rw-scroll">
-                {current && (
-                  <>
-                    <div className="rw-line">
-                      <b>本次变化 · {current.changes?.length || 0}</b>
-                      <button onClick={() => transition(current.id)}>编辑变化</button>
-                    </div>
-                    <ChangeList board={b} docs={docs} items={current.changes || []} />
-                  </>
+              <div className="rw-scroll" key={details?.fact.id || current?.id}>
+                {showInitial && (
+                  <div className="rw-initial" aria-label="初始关系" role="group">
+                    {initialRelations.map(({ f }) => (
+                      <button className="rw-initial-row" key={f.id} onClick={() => pick(f.id)}>
+                        <span>
+                          <strong>
+                            {names.get(f.subject) || "已删除"} {f.reverse ? "↔" : "→"}{" "}
+                            {names.get(f.target || "") || "已删除"}
+                          </strong>
+                          <span className="rw-meta">
+                            <span className="rw-badge" data-fact-kind="relation">
+                              {f.value}
+                              {f.reverse && f.reverse !== f.value ? " / " + f.reverse : ""}
+                            </span>
+                            {f.level != null && <small>数值 {f.level}</small>}
+                            {f.secretId && <LockKeyhole size={13} aria-label="受保护" />}
+                          </span>
+                        </span>
+                        <ChevronRight size={15} />
+                      </button>
+                    ))}
+                    {!initialRelations.length && (
+                      <p>
+                        {w.initial.some((f) => f.kind === "relation")
+                          ? "当前筛选下没有初始关系。"
+                          : "还没有初始关系。可添加故事开始前就已存在的关系。"}
+                      </p>
+                    )}
+                  </div>
                 )}
                 {details?.delta === "待核对" ? (
                   <div className="rw-block rw-conflict">
-                    <strong>待核对 · {conflictTitle(details.fact)}</strong>
+                    {selectionHeader}
+                    <strong>{conflictTitle(details.fact)}</strong>
                     <small>时点存在冲突，无法确定此项的状态。请核对关联事件的时间和生效阶段。</small>
                     {[
                       ...new Map(
@@ -1368,9 +1444,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 ) : (
                   details && (
                     <div className="rw-block">
-                      <small>
-                        {details.delta || "选中资料"} · {categories[details.fact.kind]}
-                      </small>
+                      {selectionHeader}
                       <strong>{describe(details.fact, names)}</strong>
                       {details.fact.reverse && <small>反向 · {details.fact.reverse}</small>}
                       {details.delta === "改变" && <small>原为 {details.prev?.value}</small>}
@@ -1393,7 +1467,18 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     </div>
                   )
                 )}
-                <small>同一事件的变化只记录一次，调整事件时间后随之移动。关系图使用已确认资料。</small>
+                {current && (
+                  <>
+                    <div className="rw-line">
+                      <b>本次变化 · {current.changes?.length || 0}</b>
+                      <button onClick={() => transition(current.id)}>编辑变化</button>
+                    </div>
+                    <ChangeList board={b} docs={docs} items={current.changes || []} />
+                  </>
+                )}
+                {!showInitial && (
+                  <small>同一事件的变化只记录一次，调整事件时间后随之移动。关系图使用已确认资料。</small>
+                )}
               </div>
             </>
           )}

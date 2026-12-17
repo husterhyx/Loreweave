@@ -138,7 +138,10 @@ export default function RelationGraph({
         onPointerUp={() => {
           const d = drag.current;
           drag.current = undefined;
-          if (d?.id && !d.moving) center(d.id);
+          if (d && !d.moving) {
+            if (d.id) center(d.id);
+            else choose("");
+          }
         }}
         onPointerMove={(e) => {
           const d = drag.current;
@@ -207,12 +210,16 @@ export default function RelationGraph({
                   className="rw-edge"
                   data-delta={delta}
                   data-active={selected === f.id}
+                  aria-pressed={selected === f.id}
                   role="button"
                   tabIndex={0}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => choose(f.id)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") choose(f.id);
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      choose(f.id);
+                    }
                   }}
                 >
                   <title>{caption}</title>

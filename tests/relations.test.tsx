@@ -243,6 +243,8 @@ it("takes the selected relation to an existing event without adding it twice or 
       onEvent={() => {}}
     />,
   );
+  expect(screen.queryByText("记录一次变化")).toBeNull();
+  fireEvent.click(document.querySelector(".rw-record")!);
   fireEvent.click(screen.getByText("记录一次变化"));
   fireEvent.change(screen.getByLabelText("变化依据"), { target: { value: "e" } });
   expect(screen.queryByText("暂存并切换")).toBeNull();
@@ -268,6 +270,145 @@ function mount(b: Board, request: React.ComponentProps<typeof Relations>["reques
     />,
   );
 }
+it("lists initial relationships until a row or edge is chosen and restores the list on deselection", () => {
+  mount(board(), { line: "main", tab: "graph" });
+  const sidebar = document.querySelector<HTMLElement>(".rw-side")!;
+  const edge = document.querySelector(".rw-edge")!;
+  function expectOverview() {
+    expect(sidebar.hidden).toBe(false);
+    expect(screen.queryByText("选中资料")).toBeNull();
+    expect(screen.getByText("初始关系 · 1")).toBeTruthy();
+    expect(screen.getByLabelText("初始关系").textContent).toContain("伙伴");
+  }
+  expectOverview();
+  fireEvent.click(screen.getByRole("button", { name: /阿禾 ↔ 沈砚/ }));
+  expect(edge.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("选中资料")).toBeTruthy();
+  fireEvent.click(edge);
+  expectOverview();
+  fireEvent.keyDown(edge, { key: "Enter" });
+  expect(screen.getByText("修改初始资料")).toBeTruthy();
+  const canvas = screen.getByLabelText("动态关系图");
+  fireEvent.pointerDown(canvas);
+  fireEvent.pointerUp(canvas);
+  expectOverview();
+  fireEvent.click(screen.getByText("列表"));
+  const row = document.querySelector(".rw-record")!;
+  fireEvent.click(row);
+  expect(screen.getByText("选中资料")).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("取消选择"));
+  expectOverview();
+  fireEvent.click(row);
+  fireEvent.click(row);
+  expectOverview();
+});
+it("filters the initial overview and excludes attributes and comparison-only relationships", () => {
+  const b = board();
+  b.world!.initial = [
+    f,
+    { ...f, id: "teacher", value: "师父", reverse: "徒弟" },
+    { kind: "attribute", id: "job", name: "身份", subject: "p1", value: "队长" },
+  ];
+  b.events[0].changes!.push({ ...f, id: "later", value: "盟友", reverse: "盟友", phase: "after" });
+  mount(b, { line: "main", tab: "graph" });
+  fireEvent.click(screen.getByText("对比"));
+  fireEvent.change(screen.getByLabelText("对比起点"), { target: { value: "e" } });
+  const group = screen.getByLabelText("初始关系");
+  expect(group.querySelectorAll("button")).toHaveLength(2);
+  expect(group.textContent).toContain("师父 / 徒弟");
+  expect(group.textContent).not.toMatch(/队长|盟友/);
+  fireEvent.change(screen.getByLabelText("搜索关系"), { target: { value: "师父" } });
+  expect(group.querySelectorAll("button")).toHaveLength(1);
+  fireEvent.change(screen.getByLabelText("搜索关系"), { target: { value: "找不到" } });
+  expect(group.textContent).toContain("当前筛选下没有初始关系");
+});
+it("keeps the step controls and phase field mounted for continuous navigation in both directions", () => {
+  const b = board();
+  b.world!.initial = [];
+  mount(b, { line: "main", tab: "graph" });
+  const prev = screen.getByLabelText("上一个变化事件") as HTMLButtonElement;
+  const next = screen.getByLabelText("下一个变化事件") as HTMLButtonElement;
+  const phase = screen.getByLabelText("查看阶段") as HTMLSelectElement;
+  expect(prev.disabled).toBe(true);
+  expect(phase.disabled).toBe(true);
+  expect(screen.getByText("初始关系 · 0")).toBeTruthy();
+  for (const [button, id] of [
+    [next, "e"],
+    [next, "reveal"],
+    [prev, "e"],
+    [prev, ""],
+  ] as const) {
+    fireEvent.click(button);
+    expect(screen.getByLabelText("上一个变化事件")).toBe(prev);
+    expect(screen.getByLabelText("下一个变化事件")).toBe(next);
+    expect(screen.getByLabelText("查看阶段")).toBe(phase);
+    expect(phase.disabled).toBe(!id);
+    expect(next.disabled).toBe(id === "reveal");
+    expect(prev.disabled).toBe(!id);
+    expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe(id);
+    expect(document.querySelector<HTMLElement>(".rw-side")!.hidden).toBe(false);
+  }
+  fireEvent.click(screen.getByText("添加关系"));
+  expect(screen.getByText("添加初始资料")).toBeTruthy();
+});
+it("keeps event context without a selection and labels each kind in both views", () => {
+  const b = board();
+  b.world!.secrets = [{ id: "s", title: "身世", content: "秘密", settingIds: [], eventIds: [] }];
+  b.events[0].changes!.push({ id: "k", kind: "knowledge", target: "s", value: "线索", subject: "p0" });
+  mount(b, { event: "e", tab: "list" });
+  for (const scope of [".rw-record", ".rw-summary"]) {
+    const labels = document.querySelectorAll(scope + " .rw-badge");
+    expect(Array.from(labels, (el) => el.getAttribute("data-fact-kind"))).toEqual([
+      "relation",
+      "attribute",
+      "knowledge",
+    ]);
+  }
+  fireEvent.click(document.querySelector(".rw-record")!);
+  expect(screen.getByText("选中资料")).toBeTruthy();
+  fireEvent.click(screen.getByText("关系图"));
+  expect(screen.queryByText("选中资料")).toBeNull();
+  expect(screen.getByText("本次变化 · 3")).toBeTruthy();
+  expect(document.querySelector<HTMLElement>(".rw-side")!.hidden).toBe(false);
+});
+it("offers a symmetric marriage preset without overriding existing project templates", () => {
+  const b = board();
+  const change = vi.fn();
+  const form = () => <FactForm board={b} docs={docs} f={f} onChange={change} />;
+  const { rerender } = render(form());
+  const choose = () => fireEvent.change(screen.getByLabelText("常用关系"), { target: { value: "夫妻" } });
+  choose();
+  expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ value: "夫妻", reverse: "夫妻" }));
+  b.world!.types = [{ name: "夫妻", reverse: "配偶" }];
+  rerender(form());
+  expect(screen.getAllByRole("option", { name: "夫妻" })).toHaveLength(1);
+  choose();
+  expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ value: "夫妻", reverse: "配偶" }));
+});
+it("labels an ended relationship even with an empty new value and preserves it until discard", () => {
+  const save = vi.spyOn(timelineApi, "save");
+  mount(board(), { event: "e", edit: true });
+  const title = () => document.querySelector(".rw-item button[aria-expanded]")!;
+  fireEvent.change(screen.getByLabelText("关系称谓"), { target: { value: "" } });
+  expect(title().textContent).toContain("填写关系变化");
+  fireEvent.click(screen.getByLabelText("结束关系"));
+  expect(title().textContent).toContain("结束关系 · 阿禾 → 沈砚（伙伴）");
+  fireEvent.click(title());
+  expect(title().textContent).toContain("结束关系");
+  fireEvent.click(screen.getByText("取消"));
+  expect(document.activeElement).toBe(screen.getByText("继续编辑"));
+  fireEvent.click(screen.getByText("继续编辑"));
+  fireEvent.click(title());
+  expect((screen.getByLabelText("结束关系") as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByLabelText("结束关系"));
+  expect(title().textContent).toContain("填写关系变化");
+  fireEvent.click(screen.getByText("取消"));
+  expect(screen.queryByText("请补全设定变化的对象与内容")).toBeNull();
+  fireEvent.click(screen.getByText("放弃修改"));
+  expect(screen.queryByText("继续编辑")).toBeNull();
+  expect(screen.getByText("编辑变化")).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});
 it("keeps conflict edges visible without treating them as ended or added", () => {
   const b = board();
   b.events[1].relations = [{ kind: "same", target: "e" }];
@@ -279,6 +420,8 @@ it("keeps conflict edges visible without treating them as ended or added", () =>
   fireEvent.click(screen.getByText("列表"));
   expect(document.querySelector('.rw-record[data-delta="待核对"]')?.textContent).toContain("阿禾 与 沈砚");
   expect(document.querySelector('.rw-record[data-delta="结束"]')).toBeNull();
+  expect(screen.queryByText("核对 · 背叛 ↗")).toBeNull();
+  fireEvent.click(document.querySelector('.rw-record[data-delta="待核对"]')!);
   expect(screen.getByText("核对 · 背叛 ↗")).toBeTruthy();
 });
 it("uses separate parallel lanes for forward, reciprocal and reverse relationships", () => {

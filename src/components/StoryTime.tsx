@@ -2,7 +2,19 @@ import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback } fr
 import { Clock3, Eye, EyeOff, Plus, ArrowUpRight, X } from "lucide-react";
 import type { Editor } from "@tiptap/core";
 import type { ProjectDocument } from "../lib/project-api";
-import { blank, dateLabel, eventInput, modes, timelineApi, type Board, type Clock } from "../lib/timeline";
+import {
+  blank,
+  lineEvents,
+  schedules,
+  vacant,
+  useSlots,
+  dateLabel,
+  eventInput,
+  modes,
+  timelineApi,
+  type Board,
+  type Clock,
+} from "../lib/timeline";
 import {
   continuity,
   phases,
@@ -211,7 +223,7 @@ export function useStoryTime({ projectId, activeId, docs, navigate, status, back
       ...blank(clock.id),
       title,
       progress: "written" as const,
-      ...(clock.mode === "order" ? { rank: Number(value) } : { start: value }),
+      ...(clock.mode === "order" ? useSlots([{ ...vacant(clock.id), position: "last" }]) : { start: value }),
     };
     const b = await timelineApi.save(projectId, board.revision, { type: "save", event: eventInput(event) });
     ++seq.current;
@@ -460,16 +472,18 @@ function TimeDialog({
           throw Error("「" + c.name + "」已有时间范围，请先调整结束位置");
         if (from < to && points.some((p) => p.pos >= from && p.pos < to && p.stamp.timelineId === i.line))
           throw Error("选区内已有同线时间节点，请缩小选区");
-        if (i.source !== "event" && !validValue(c.mode, i.value.trim()))
+        if (
+          i.source !== "event" &&
+          !(i.source === "new" && c.mode === "order") &&
+          !validValue(c.mode, i.value.trim())
+        )
           throw Error("请填写有效的" + modes[c.mode]);
         if (i.detail && !/^([01]\d|2[0-3]):[0-5]\d$/.test(i.detail) && !c.periods?.includes(i.detail))
           throw Error("请输入 24 小时时刻（如 08:30）或选择已定义的时段");
         if (i.source === "new" && !i.title.trim()) throw Error("请填写事件名称");
         let e =
           i.source === "event"
-            ? board.events.find(
-                (e) => e.id === i.eventId && e.timelineId === c.id && e.progress !== "discarded",
-              )
+            ? lineEvents(board, c.id).find((e) => e.id === i.eventId && e.progress !== "discarded")
             : undefined;
         if (i.source === "event" && !e) throw Error("请选择有效的正式事件");
         if (i.source === "new") e = await create(c, i.title.trim(), i.value.trim());
@@ -602,11 +616,13 @@ function TimeDialog({
                                 value={i.eventId}
                                 empty="选择正式事件"
                                 change={(eventId) => change({ eventId })}
-                                options={board.events
-                                  .filter((e) => e.timelineId === i.line && e.progress !== "discarded")
+                                options={lineEvents(board, i.line)
+                                  .filter((e) => e.progress !== "discarded")
                                   .map((e) => ({ id: e.id, label: e.title, detail: dateLabel(e, c) }))}
                               />
                             </label>
+                          ) : c.mode === "order" && i.source === "new" ? (
+                            <small>新事件放在末尾，可在时间线中调整位置。</small>
                           ) : (
                             <label>
                               {modes[c.mode]}
@@ -616,7 +632,7 @@ function TimeDialog({
                                 placeholder={
                                   {
                                     day: "填写天数，如 60",
-                                    order: "输入排序序号",
+                                    order: "原有数字时间，建议直接选择事件",
                                     free: "如 第三声钟响",
                                     custom: "如 星历三年初夏",
                                     date: "",
@@ -627,6 +643,45 @@ function TimeDialog({
                               />
                             </label>
                           )}
+                          {index === 0 &&
+                            !point &&
+                            i.source === "event" &&
+                            i.eventId &&
+                            (() => {
+                              const event = board.events.find((e) => e.id === i.eventId);
+                              if (!event) return null;
+                              return schedules(event)
+                                .filter((s) => s.timelineId !== i.line)
+                                .map((s) => {
+                                  const clock = board.clocks.find((c) => c.id === s.timelineId);
+                                  const other = inputs.find((k) => k.line === s.timelineId);
+                                  if (!clock || (other && other.eventId !== i.eventId)) return null;
+                                  return (
+                                    <label key={clock.id} className="story-check">
+                                      <input
+                                        type="checkbox"
+                                        checked={!!other}
+                                        onChange={(ev) =>
+                                          set(
+                                            ev.target.checked
+                                              ? [
+                                                  ...inputs,
+                                                  {
+                                                    ...defaults(clock.id),
+                                                    source: "event",
+                                                    eventId: i.eventId,
+                                                    phase: i.phase,
+                                                  },
+                                                ]
+                                              : inputs.filter((k) => k.line !== clock.id),
+                                          )
+                                        }
+                                      />
+                                      同时更新「{clock.name}」· {dateLabel(s, clock)}
+                                    </label>
+                                  );
+                                });
+                            })()}
                           {i.source !== "direct" && (
                             <label>
                               与事件的关系
@@ -652,9 +707,7 @@ function TimeDialog({
                               onChange={(e) => change({ detail: e.target.value })}
                             />
                             <datalist id={"periods" + index}>
-                              {c.periods?.map((p) => (
-                                <option key={p}>{p}</option>
-                              ))}
+                              {c.periods?.map((p) => <option key={p}>{p}</option>)}
                             </datalist>
                           </label>
                         </>

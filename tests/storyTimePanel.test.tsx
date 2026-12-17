@@ -228,3 +228,30 @@ it("can end a restored clock inherited from another chapter at the caret without
   });
   expect(screen.queryByText(/结束「故乡」/)).toBeNull();
 });
+
+it("updates another clock only when selected for the same event", async () => {
+  const shared = {
+    ...board,
+    events: [
+      {
+        ...board.events[0],
+        schedules: [
+          { timelineId: "a", start: "5", end: "", duration: "" },
+          { timelineId: "b", start: "2", end: "", duration: "" },
+        ],
+      },
+    ],
+  };
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(shared);
+  const form = await start();
+  fireEvent.click(form.getByText("已有事件"));
+  value(form.getByLabelText("关联事件"), "event");
+  const linked = form.getByLabelText(/同时更新「故乡」/) as HTMLInputElement;
+  expect(linked.checked).toBe(false);
+  fireEvent.click(linked);
+  fireEvent.click(form.getByText("插入时间"));
+  const marks = parsed().marks.map((m) => m.stamp);
+  expect(marks.map((s) => s.timelineId)).toEqual(["a", "b"]);
+  expect(marks.map((s) => s.eventId)).toEqual(["event", "event"]);
+  expect(marks[1].value).toContain("第 2 天");
+});

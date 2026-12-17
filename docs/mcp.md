@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.8.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.9.0 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -97,7 +97,7 @@ tool_timeout_sec = 120
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.8.0 共 39 个。若客户端仍显示 29、32、35 或 38 个，先检查服务是否运行、连接地址是否一致，再重新连接客户端并查询工具清单。可用只读工具 `list_events` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.9.0 共 40 个。若客户端仍显示 39 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_timeline`，再用只读工具 `list_events` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -224,24 +224,31 @@ tool_timeout_sec = 120
 
 - 浏览时点右上角 × 或按 Esc 可暂时收起时间线。点事件的「相关资料」或「原文来源」也会收起时间线并跳到文档。再点侧栏「时间线」可回到上次的视图、筛选、选中事件和滚动位置，已展开的对照详情、折叠的子事件及已加载的列表页也会保留。期间文档或候选有改动时，点「刷新」核对。
 - 浏览位置仅保存在当前项目的本次会话中。切换项目、退出应用或从本文事件、选区、项目记忆等入口打开指定内容，会结束之前的查看。未保存的事件或时间线修改仍需确认后才会放弃。
-- 「故事顺序」显示事件日期。公历填 YYYY-MM-DD，相对天数填整数。自定义纪年和自由描述按序号排序。明确的先后关系优先于日期或排序序号。同一时间线中的明确日期与先后关系矛盾时可筛选「时间待核对」。
+- 「故事顺序」按时间线分别排列。公历填 YYYY-MM-DD，相对天数填整数，可加时刻。自由描述、自定义纪年和纯顺序可选开头、末尾、另一事件之前或之后。点间隙的 ＋ 可插入，右击卡片可新建同时事件。拖动只调整本条时间线，跨日移动需确认。已有关系和时刻与目标位置冲突时取消移动。
+- 「同时发生」的事件在同一节点并列，移动时整组移动。可在详情中单独解除同时关系。仅仅同日不会建立同时关系。「必须早于」与「必须晚于」是持续约束，普通插入不会自动创建。日期与明确关系有矛盾时请查「时间待核对」。
+- 「事件库」每件事只计一次。可以先保存标题，在待安排、未分配剧情线、时间待核对、已废弃等分类中查找。多选可批量加入时间线或剧情线，保留已有归属。
+- 「剧情线」可设置分组、名称、颜色和简介。多选筛选匹配任一所选剧情线，创建事件时默认带入所选剧情线。「剧情线泳道」按时间线分表、剧情线分行。交汇事件可联动高亮，起止日期明确时在经过的时间列提示持续中。
 - 「叙述顺序」按正文阅读顺序和原文位置显示各处来源。没有原文的构思仍在故事视图。来源删除或无法唯一定位时会保留摘录，选择新原文关联后可移除旧来源。
 - 「事件层级」可折叠父子事件，层级不推导发生顺序。「参与者对照」每列一个事件，每行一个人物或群体，可按参与者类型筛选。同日的连续事件共享时间表头。勾表示已标注参与，空缺表示尚未记录此人参与。点击事件标题或勾可查看详情。未填写人物的事件单列在「未标注参与者」行。
-- 顶部「新建时间线」可创建独立时间线。创建后自动切换到新时间线，点「新建事件」即可添加第一个事件。写事件时，也可在「所属时间线」旁点「新建时间线」，选择「创建并选用」后继续编辑事件草稿。
+- 顶部「新建时间线」可创建独立时间线。创建后自动切换到新时间线，点「新建事件」即可添加第一个事件。写事件时，也可在「时间安排」旁点「新建时间线」，选择「创建并选用」后继续编辑事件草稿。
 - 「管理」列出各条时间线的计时方式和事件数。点击名称可查看整条时间线，点击「编辑」可修改名称和时间表达。编辑中仍可新建时间线，未保存的修改会保留。只有没有事件或候选的附加时间线可以删除，删除前会提示一并删除专属视图。
-- 跨线只使用指定的关联，不换算时差。整理同一世界的主线和支线时，给事件添加不同标签，筛选后点「保存视图」。视图只保存筛选条件。删除视图保留原有事件。
+- 「添加时间安排」可让一个事件出现在多套时间体系中，分别填写时间，互不换算。移除所有时间安排仍保留事件。剧情线、标签和其他条件筛选后可点「保存视图」。视图只保存筛选条件。删除视图保留原有事件。
 - 「项目记忆」中的已确认关键事件可保留原样，或点「转为或关联事件」。关联后可以查看原始记忆，当前内容由时间线维护。其他创作意图、偏好、疑问单独保留。
 
 ### list_events 与 get_timeline
 
-两者均需项目只读以上权限。默认只看已确认且未废弃的事件。列表按标识查询单个事件时展开来源和说明。时间线查询会附带时间体系、人物和关联，优先保留基本事件信息。候选列表、待确认面板和正式事件采用相同的时间规则，先排序再筛选和分页。自由描述按序号和明确关系排列，不推断短语的语义。时间相同时保留相对提交顺序。多个提案互相冲突成环时，候选回退到日期与序号，正式采纳仍会检查循环。
+两者均需项目只读以上权限。默认只看已确认且未废弃的事件。列表按标识查询单个事件时展开来源和说明。时间线查询会附带时间体系、人物和关联，优先保留基本事件信息。候选列表、待确认面板和正式事件采用相同的时间规则，先排序再筛选和分页。自由描述依据位置和明确关系排列，不推断短语的语义。多个提案冲突时，候选可回退到原有顺序，正式采纳仍会检查循环和参照事件。
 
 传入未支持的 `importance` 或 `progress` 会收到 `INVALID_ARGUMENT`、错误字段和允许值。两个查询都会校验当前项目中的 `participantId`、`placeId`、`documentId`、`timelineId`、`eventId` 和 `parentId`。传入不存在的 ID 或类型不符的设定会返回 `INVALID_ARGUMENT` 并指出参数名。参与者接受人物和组织与群体，地点只接受地点，均按继承的基础类型判断。查询候选事件请用 `eventId`，不要传 `proposalId`。空字符串 `parentId` 可筛选顶层事件。合法但未匹配的查询会返回空列表。
 
 | 参数 | 用途 |
 | --- | --- |
 | `projectId` | 必填。先用 `list_projects` 获取授权项目 |
-| `timelineId`、`person`、`documentId`、`parentId`、`query` | 按时间线、人物名称、来源或关联文档、直接父事件、关键词筛选 |
+| `timelineId`、`person`、`documentId`、`parentId` | 按时间线、人物名称、来源或关联文档（含时间锚点）、直接父事件筛选 |
+| `query` | 关键词还可匹配剧情线名、分组、时间线名、时间描述、日期、时刻及持续时间。指定时间线后，时间字段只查该线 |
+| `plotId` | 限定已有剧情线。无效 ID 会报参数错误。`get_timeline` 按预算附带 `plots` 中的 ID、名称与分组 |
+| `unplanned` | 传 true 查尚未加入时间线或有待安排位置的事件。指定 `timelineId` 后只判断该线 |
+| `includeSchedules` | 显式传 true 时，先保留每条事件的全部时间安排，再按预算补充目录、人物和标签。单条仍超预算时需提高 `maxTokens`。按 `eventId` 单查时默认尝试展开 |
 | `participantId`、`placeId` | 分别按参与者、地点的设定 ID 精确筛选。按称谓搜索仍使用 `person` |
 | `importance` | `core` 核心、`major` 重要、`normal` 普通、`detail` 细节 |
 | `progress` | `idea` 构思、`planned` 已确定、`written` 已写入正文、`discarded` 已废弃 |
@@ -250,9 +257,38 @@ tool_timeout_sec = 120
 | `offset`、`limit`、`maxTokens` | 默认从 0 开始，每页 10 条，最多 50 条。预算 500–6,000，默认 2,000，另有 32 KiB 限制 |
 | `knownDigest`、`changesOnly` | 同一查询同一页的摘要和可选增量模式 |
 
+跨时间线查询按事件去重，时间摘要默认采用第一条安排。传 `timelineId` 后改用这条线的起止时间、时刻和排列顺序，正文时间节点也只计这一条线。响应可含 `plotIds`、`scheduleCount`、`at`、`unplanned` 和 `timeConflict`。同一事件始终共用 `eventId` 和版本。详读前先确认 `omittedDetails`，避免把预算省略误认为没有时间安排。
+
 带上次的 `digest` 作为 `knownDigest`，相同结果会返回 `unchanged`。需要增量时从首次查询开始设置 `changesOnly: true`，保留各页结果。正式事件页面在成员、顺序和分页信息不变时可返回 `delta: true`，按 `eventId` 替换该页相应的整条记录。进程只暂存最近 96 页的指纹。缓存缺失、页面变化或候选查询时可能返回完整页，以实际响应标志为准。摘要仅覆盖这一页。增删或重新排序后从首页重新核对后续页。
 
 `nextOffset` 表示有后续事件，`omittedDetails` 统计因预算省略的详情。必要时指定事件、提高预算或按来源补读。`get_context` 可传 `eventId` 优先查找，跳过已转换的重复记忆。过期来源会提示核对。`get_review_context` 会跟踪文档关联的正式事件和直接关系，事件变化后可通过 `changedOnly` 复查相关章节。对于本地时间线，`get_changes` 会列出时间上下文受到影响的正文。查询事件本身的变更请使用 `get_timeline` 的 `knownDigest` 和 `changesOnly`。
+
+在 `get_context` 中指定 `time.timelineId`，同一事件的时间摘要优先使用该线安排。`get_review_context` 也会跟踪只通过锚点关联的正式事件，标记 `timeAnchor: true`，不会增加普通来源数。修改事件时间会使旧审阅摘要失效。
+
+同一条时间线上，正式事件清空时间后仍可跟随「同时发生」组内的有效安排。此时 `unplanned` 按实际显示计算，`inheritedFrom` 指向提供时间的事件。原样回传 `schedules` 会保留继承，改为独立时间时需去掉该字段。要单独移入待安排，请在桌面端确认解除同时关系再保存。解除关系会影响各条时间线的分组，保留其他线已手填的时间。
+
+### manage_timeline
+
+仅限完整读写。直接创建或更新目录，不经过事件候选审核。不能删除、授权或修改直接写入开关。`expectedRevision` 使用 `get_project` 的 `revision`，后续操作可使用上次写入返回的 `projectRevision`。每次新操作使用新的 UUID，重试相同请求沿用原 UUID。
+
+| action | 参数 |
+| --- | --- |
+| `createTimeline`、`updateTimeline` | 创建必填 `name`，修改必填 `timelineId`。可选 `mode`（默认 `free`，可选 `date`、`day`、`order`、`custom`）、`periods` 和 `color` |
+| `createPlot`、`updatePlot` | 创建必填 `name`，修改必填 `plotId`。可选 `group`、`description` 和 `color` |
+
+修改时省略的字段保持原值。创建后使用返回的 `plotId` 或 `timelineId` 安排事件。
+
+```json
+{
+  "projectId": "项目ID",
+  "operationId": "新生成的UUID",
+  "expectedRevision": "项目版本",
+  "action": "createPlot",
+  "name": "守灯人 · 潮汐",
+  "group": "铜章之谜",
+  "color": "teal"
+}
+```
 
 ### propose_events
 
@@ -275,6 +311,27 @@ tool_timeout_sec = 120
   }]
 }
 ```
+
+跨线事件使用 `plotIds` 和 `schedules`。以下是一条同时归入两条剧情线的事件，示例中的 `main` 是自由描述，另一条为公历。
+
+```json
+{
+  "projectId": "项目ID",
+  "operationId": "新的UUID",
+  "items": [{
+    "title": "第三声钟响",
+    "plotIds": ["灯塔线ID", "渔船线ID"],
+    "schedules": [
+      {"timelineId":"main","start":"入夜后","position":"before","relativeTo":"归港事件ID"},
+      {"timelineId":"公历线ID","start":"2026-06-03","at":"21:30"}
+    ]
+  }]
+}
+```
+
+- 更新时省略 `schedules` 可保留时间安排。传入时整体替换，每条时间线最多一项。请先读全所有安排，保留仍需要的条目。空数组表示仅留在事件库。`plotIds` 也整体替换，最多 100 条。
+- 每项可含 `timelineId`、`start`、`end`、`at`（HH:mm，需有开始时间）及 `duration`。`position` 可选 `first`、`last`、`before`、`after` 或 `waiting`。前后插入需提供同线已安排事件的 `relativeTo`。按日期计时的线只允许同日插入，未填日期时可沿用参照事件的日期。`waiting` 清除该线起止时间、时刻与位置，保留时长。
+- `position` 只指定这次的插入位置。长期约束请使用 `relations`。禁止将 `schedules` 与旧式顶层单线时间字段混用。旧客户端可继续按原方式编辑第一条安排。
 
 默认主时间线 `main` 初始为自由描述。若已改为相对天数，请传 `"60"`。来源角色可用 `primary`、`recall`、`mention`、`note`。关系形如 `{"kind":"after","target":"另一事件ID"}`，表示当前事件发生在目标之后。还可用 `before`、`same`、`parallel`（跨线对应）、`causes`。
 
@@ -320,7 +377,7 @@ tool_timeout_sec = 120
 }
 ```
 
-每项在 `value`、`eventId`、`endOf` 中选一个。日期采用 YYYY-MM-DD，相对天数和纯事件顺序采用整数字符串。事件必须是同线的正式有效事件，`phase` 可选 `before`、`during`（默认）或 `after`。用 `endOf` 指定当前有效的起点 ID，可跨连续章节结束。可选 `inline: true` 和 `detail`（HH:mm 或该线的命名时段）。只向可包含行内文字的顶层段落、标题或标注块写入，不拆开 Flag。
+每项在 `value`、`eventId`、`endOf` 中选一个。日期采用 YYYY-MM-DD，相对天数和纯事件顺序采用整数字符串。事件必须是同线的正式有效事件。共享事件默认只推进指定的时间线，要在同一位置推进多条线，请为每条线各提交一项。`phase` 可选 `before`、`during`（默认）或 `after`。用 `endOf` 指定当前有效的起点 ID，可跨连续章节结束。可选 `inline: true` 和 `detail`（HH:mm 或该线的命名时段）。只向可包含行内文字的顶层段落、标题或标注块写入，不拆开 Flag。
 
 只读拒绝。读写建议总是返回 `time.status="candidate"`，整批在「时间线 → 待确认」审核。完整读写还需作者单独开启「直接插入正文时间节点」才能返回 `confirmed`。确认时会再次校验正文版本、继承时间与事件。普通 `edit_document` 不可替换含节点的块，使用其他块或交给作者调整。失败时不写入部分节点，重试同一请求仍沿用原 `operationId`。
 
@@ -331,7 +388,7 @@ tool_timeout_sec = 120
 - 文档：`list_documents`、`read_document`、`read_documents`、`create_document`、`update_document`、`edit_document`、`move_document`、`delete_document`、`reorder_documents`。
 - 检索：`search_documents`、`get_references`、`get_changes`。
 - 引用及 Flag：`insert_reference`、`remove_reference`、`insert_flag`、`update_flag`、`remove_flag`。
-- 时间线使用 `list_events`、`get_timeline`、`propose_events`、`propose_time_anchors`。
+- 时间线使用 `manage_timeline`、`list_events`、`get_timeline`、`propose_events`、`propose_time_anchors`。
 - 审阅使用 `get_review_context`、`list_reviews`、`submit_review`。
 - 记忆与上下文使用 `get_context`、`list_memories`、`propose_memory`。
 - 恢复：`list_recovery`、`restore_operation`。

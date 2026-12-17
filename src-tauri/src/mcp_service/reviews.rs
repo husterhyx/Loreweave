@@ -246,11 +246,12 @@ impl<'a> Index<'a> {
             }
             memories.entry(key.into()).or_default().push(m.clone());
         }
+        let times = super::events::time::Index::load(c, &board)?;
         Ok(Self {
             c,
             sources: BTreeMap::new(),
-            events: board.dependencies(c)?,
-            times: super::events::time::Index::load(c, &board)?,
+            events: board.dependencies(c, &times)?,
+            times,
             global: doc::hash(&json!(memories.get(""))),
             memories,
         })
@@ -596,7 +597,15 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     }
     let mut seen = BTreeSet::new();
     let mut omitted = 0;
-    let signature = doc::hash(&json!([&queue, selection, &details]));
+    // A page already marked unchecked/recheck can still have a new
+    // inherited time, even when the body revision is unchanged.
+    let time_keys = queue
+        .iter()
+        .skip(offset)
+        .take(count)
+        .map(|(id, _)| index.times.document_digest(id))
+        .collect::<Vec<_>>();
+    let signature = doc::hash(&json!([&queue, selection, &details, time_keys]));
     for (key, item) in details {
         if !seen.insert(item.to_string()) {
             continue;

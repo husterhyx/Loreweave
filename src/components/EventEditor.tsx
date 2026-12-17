@@ -1,3 +1,4 @@
+import EventSchedules from "./EventSchedules";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, GitBranch, ListTree, Plus, X } from "lucide-react";
 import { matchesSetting } from "../lib/settings";
@@ -10,7 +11,10 @@ import {
   levels,
   stages,
   roles,
-  modes,
+  schedules,
+  useSlots,
+  vacant,
+  unscheduled,
   type Board,
   type StoryEvent,
   type Anchor,
@@ -94,8 +98,8 @@ function BindingRow({
 }
 type RelationKind = StoryEvent["relations"][number]["kind"];
 const relationLabels: Record<RelationKind, string> = {
-  before: "本事件早于所选事件",
-  after: "本事件晚于所选事件",
+  before: "本事件必须早于所选事件",
+  after: "本事件必须晚于所选事件",
   same: "两件事同时发生",
   parallel: "两件事跨线对应",
   causes: "本事件导致所选事件",
@@ -221,7 +225,7 @@ function ExtractionRequest({ projectId, active }: { projectId: string; active?: 
     "请用 Loreweave MCP 整理项目 " +
     projectId +
     (active ? " 的文档 " + active.id + "《" + active.title + "》" : " 的近期正文") +
-    "。先用 list_events 和 get_timeline 查重，按需读取来源。只提取重要事件，区分回忆与实际发生时间，保留不确定信息。用 propose_events 批量提交，引用原文和版本，不修改正文。";
+    "。先用 list_events 和 get_timeline 查重，按需读取来源。只提取重要事件，区分回忆与实际发生时间。跨线共用同一事件，修改时间前读全 schedules。时间不明时留待安排。用 propose_events 批量提交，引用原文和版本，不修改正文。";
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
@@ -290,7 +294,7 @@ export default function EventEditor({
         ...item,
         title: memory ? Array.from(memory.text).slice(0, 60).join("") : "",
         description: memory?.text ?? "",
-        tags: memory?.tags ?? [],
+        tags: memory?.tags ?? item.tags,
         progress: request?.selection ? "written" : item.progress,
       };
     if (request?.selection && active) {
@@ -307,7 +311,19 @@ export default function EventEditor({
   const [draft, set] = useState(() => seed(initial));
   useEffect(() => {
     if (!createdTimelineId) return;
-    set((d) => ({ ...d, timelineId: createdTimelineId }));
+    set((d) => {
+      const previous = schedules(d);
+      if (previous.some((s) => s.timelineId === createdTimelineId)) return d;
+      const keep =
+        !d.id &&
+        previous.length === 1 &&
+        unscheduled(previous[0]) &&
+        !previous[0].duration &&
+        !previous[0].end
+          ? []
+          : previous;
+      return { ...d, ...useSlots([...keep, vacant(createdTimelineId)]) };
+    });
     document.getElementById("event-timeline")?.focus();
   }, [createdTimelineId]);
   const [people, setPeople] = useState(() => initialBindings(draft));
@@ -332,16 +348,24 @@ export default function EventEditor({
   const [docQuery, setDocQuery] = useState("");
   const [showDocs, setShowDocs] = useState(false);
   const patch = (v: Partial<StoryEvent>) => set((d) => ({ ...d, ...v }));
-  const clock = board.clocks.find((c) => c.id === draft.timelineId) ?? board.clocks[0];
+
+  const pendingDetach = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === false);
+  const detachSame = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === true);
+  const incomplete =
+    pendingDetach ||
+    schedules(draft).some((s) => (s.position === "before" || s.position === "after") && !s.relativeTo);
   const outdated = !!draft.id && board.events.find((e) => e.id === draft.id)?.revision !== draft.revision;
   const events = useMemo(() => {
     const clocks = new Map(board.clocks.map((c) => [c.id, c]));
     return board.events.map((e) => {
-      const line = clocks.get(e.timelineId);
+      const positions = schedules(e).map((s) => {
+        const c = clocks.get(s.timelineId);
+        return [c?.name, dateLabel(s, c)].filter(Boolean).join(" · ");
+      });
       return {
         id: e.id,
         label: e.title,
-        detail: [line?.name, dateLabel(e, line)].filter(Boolean).join(" · "),
+        detail: positions.join(" / ") || "尚未安排",
       };
     });
   }, [board]);
@@ -349,30 +373,18 @@ export default function EventEditor({
   const selection = !!request?.selection;
   const changeAnchor = (index: number, values: Partial<Anchor>) =>
     patch({ sources: draft.sources.map((s, i) => (i === index ? { ...s, ...values } : s)) });
-  const time = (k: "start" | "end") => (
-    <label>
-      {k === "start" ? "开始" : "结束"}
-      {clock.mode === "day" ? "（第几天）" : ""}
-      <input
-        value={draft[k]}
-        type={clock.mode === "date" ? "date" : clock.mode === "day" ? "number" : "text"}
-        placeholder={
-          clock.mode === "day" ? "如 60" : clock.mode === "custom" ? "如 星历三年 · 初夏" : "如 告别前夜"
-        }
-        onChange={(e) => patch({ [k]: e.target.value })}
-      />
-    </label>
-  );
   return (
     <form
       className="tl-editor"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!busy && !outdated && draft.title.trim())
+        if (!busy && !outdated && !incomplete && draft.title.trim())
           save({
             type: "save",
+            ...(detachSame ? { detachSame: true } : {}),
             event: eventInput({
               ...draft,
+              ...(detachSame ? { relations: draft.relations.filter((r) => r.kind !== "same") } : {}),
               people: linked.map((a) => a.name),
               participantIds: linked.some((a) => a.id) ? linked.map((a) => a.id) : [],
               placeId: draft.placeId ?? "",
@@ -389,7 +401,7 @@ export default function EventEditor({
         <button type="button" disabled={busy} onClick={cancel}>
           取消
         </button>
-        <button className="memory-primary" disabled={busy || outdated || !draft.title.trim()}>
+        <button className="memory-primary" disabled={busy || outdated || incomplete || !draft.title.trim()}>
           保存事件
         </button>
       </div>
@@ -443,32 +455,7 @@ export default function EventEditor({
             placeholder="只填名称即可保存"
           />
         </label>
-        <div className="tl-clock-picker">
-          <label htmlFor="event-timeline">所属时间线</label>
-          <button type="button" onClick={createTimeline}>
-            <Plus size={13} />
-            新建时间线
-          </button>
-          <SearchSelect
-            id="event-timeline"
-            label="所属时间线"
-            value={draft.timelineId}
-            options={board.clocks.map((c) => ({ id: c.id, label: c.name, detail: modes[c.mode] }))}
-            change={(timelineId) => patch({ timelineId })}
-          />
-        </div>
-        <div className="tl-pair">
-          {clock.mode !== "order" && time("start")}
-          <label>
-            排序序号
-            <input
-              type="number"
-              placeholder="可留空"
-              value={draft.rank ?? ""}
-              onChange={(e) => patch({ rank: e.target.value === "" ? null : Number(e.target.value) })}
-            />
-          </label>
-        </div>
+        <EventSchedules board={board} draft={draft} patch={patch} createTimeline={createTimeline} />
         <div className="lw-binding-list">
           <div className="lw-field-head">
             <b>参与者</b>
@@ -520,22 +507,7 @@ export default function EventEditor({
           </label>
         </div>
         <details>
-          <summary>时间范围与事件内容</summary>
-          <div className="tl-pair">
-            {clock.mode !== "order" && time("end")}
-            <label>
-              持续时间
-              <input
-                value={draft.duration}
-                onChange={(e) => patch({ duration: e.target.value })}
-                placeholder="如 两个小时"
-              />
-            </label>
-          </div>
-          <small>
-            公历和相对天数按时间排列，序号用于同日排序。其他时间线按序号排列。明确的先后关系优先。
-          </small>
-
+          <summary>标签与事件内容</summary>
           <label>
             标签
             <input value={tags} placeholder="如 主线、旅店经营史" onChange={(e) => setTags(e.target.value)} />

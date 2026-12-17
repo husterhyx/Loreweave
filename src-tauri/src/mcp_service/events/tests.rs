@@ -271,10 +271,68 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
     assert!(!ctx["story"]
         .as_array()
         .is_some_and(|l| l.iter().any(|e| e["id"] == m["id"])));
+    let create = json!({"projectId":id,"operationId":uuid(),"expectedRevision":execute("get_project",&json!({"projectId":id})).unwrap()["revision"],"action":"createPlot","name":"守灯人","group":"主线","color":"teal"});
+    for access in ["read", "suggest"] {
+        set(access);
+        assert!(execute("manage_timeline", &create)
+            .unwrap_err()
+            .starts_with("PERMISSION_DENIED"));
+    }
+    set("write");
+    let created = execute("manage_timeline", &create).unwrap();
+    assert_eq!(execute("manage_timeline", &create).unwrap(), created);
+    let mut change = json!({"projectId":id,"operationId":uuid(),"action":"updatePlot","plotId":created["plotId"],"name":"灯塔","expectedRevision":create["expectedRevision"]});
+    assert!(execute("manage_timeline", &change)
+        .unwrap_err()
+        .starts_with("VERSION_CONFLICT"));
+    change["expectedRevision"] = created["projectRevision"].clone();
+    let updated = execute("manage_timeline", &change).unwrap();
+    let clock=execute("manage_timeline",&json!({"projectId":id,"operationId":uuid(),"expectedRevision":updated["projectRevision"],"action":"createTimeline","mode":"day","name":"出海","periods":["初更"]})).unwrap();
+    let changed=execute("manage_timeline",&json!({"projectId":id,"operationId":uuid(),"expectedRevision":clock["projectRevision"],"action":"updateTimeline","timelineId":clock["timelineId"],"name":"出海天数"})).unwrap();
+    for bad in [
+        json!({"action":"deletePlot","plotId":created["plotId"]}),
+        json!({"action":"createPlot","name":"灯塔"}),
+        json!({"action":"updatePlot","plotId":"bad","name":"其他"}),
+        json!({"action":"createTimeline","name":"另一线","group":"错误"}),
+    ] {
+        let mut bad = bad;
+        bad["projectId"] = json!(id);
+        bad["operationId"] = json!(uuid());
+        bad["expectedRevision"] = changed["projectRevision"].clone();
+        assert!(execute("manage_timeline", &bad).is_err());
+    }
+    let selected = b["selected"].clone();
+    let b = project_timeline(id.into()).unwrap();
+    assert_eq!(b["plots"][0]["color"], "teal");
+    assert_eq!(b["plots"][0]["name"], "灯塔");
+    assert_eq!(b["clocks"][1]["mode"], "day");
+    assert_eq!(b["clocks"][1]["periods"][0], "初更");
+    let plotted = save(
+        &b,
+        json!({"type":"plot","name":"归乡线","color":"teal","group":"主线"}),
+    );
+    let added = save(
+        &plotted,
+        json!({"type":"clock","name":"镇历","mode":"date"}),
+    );
+    let base_event = b["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == selected)
+        .unwrap();
+    let shared = json!({"projectId":id,"operationId":uuid(),"items":[{"eventId":base_event["id"],"expectedRevision":base_event["revision"],"plotIds":[plotted["selected"]],"schedules":[{"timelineId":"main","start":"当晚"},{"timelineId":added["selected"],"start":"2026-10-06","at":"20:00"}]}]});
+    let updated = execute("propose_events", &shared).unwrap();
+    assert_eq!(updated, execute("propose_events", &shared).unwrap());
+    let subset=execute("get_timeline",&json!({"projectId":id,"timelineId":added["selected"],"plotId":plotted["selected"],"includeSchedules":true,"unplanned":false})).unwrap();
+    assert_eq!(subset["total"], 1);
+    assert_eq!(subset["items"][0]["start"], "2026-10-06");
+    assert_eq!(subset["items"][0]["schedules"].as_array().unwrap().len(), 2);
+    let refreshed = project_timeline(id.to_string()).unwrap();
     let copy = store::import_project(store::create_auto_backup(id.into(), 3).unwrap()).unwrap();
     assert_eq!(
         project_timeline(copy.id.clone()).unwrap()["events"],
-        b["events"]
+        refreshed["events"]
     );
     assert!(execute("list_events", &json!({"projectId":copy.id})).is_err());
 
@@ -303,7 +361,7 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
         .find(|v| v["id"] == m["id"])
         .unwrap();
     assert_eq!(row["sourceState"], "current");
-    assert_eq!(row["event"]["eventId"], b["selected"]);
+    assert_eq!(row["event"]["eventId"], selected);
     assert_eq!(row["text"], m["text"]);
     assert!(!memory::stale_memories(copy.id.clone(), None)
         .unwrap()
@@ -561,10 +619,16 @@ fn bound_participants_and_places_validate_and_follow_document_identity() {
     )
     .is_err());
     b.save(&c).unwrap();
-    let before = b.dependencies(&c).unwrap();
+    let before = b
+        .dependencies(&c, &time::Index::load(&c, &b).unwrap())
+        .unwrap();
     c.execute("UPDATE documents SET title='新名' WHERE id='p'", [])
         .unwrap();
-    assert_ne!(before["g"], b.dependencies(&c).unwrap()["g"]);
+    assert_ne!(
+        before["g"],
+        b.dependencies(&c, &time::Index::load(&c, &b).unwrap())
+            .unwrap()["g"]
+    );
     for filter in [json!({"participantId":"p"}), json!({"placeId":"l"})] {
         assert_eq!(read(&c, &filter, "get_timeline").unwrap()["total"], 1);
     }
@@ -610,7 +674,10 @@ fn bound_participants_and_places_validate_and_follow_document_identity() {
         assert_eq!(out["items"][0]["participantIds"], json!(["p", "g", ""]));
         assert_eq!(out["items"][0]["people"][0], "父亲");
         assert_eq!(out["items"][0]["placeId"], "l");
-        assert!(b.dependencies(&c).unwrap().contains_key(target));
+        assert!(b
+            .dependencies(&c, &time::Index::load(&c, &b).unwrap())
+            .unwrap()
+            .contains_key(target));
     }
 }
 
@@ -887,6 +954,22 @@ pub(crate) fn exercise_time(id: &str) {
         .find(|x| x.id == d.id)
         .unwrap();
     assert_eq!(restored.content, before.content);
+    let day =
+        save(json!({"type":"clock","name":"航行天数","mode":"day"})).unwrap()["selected"].clone();
+    save(json!({"type":"save","event":{"eventId":event,"expectedRevision":reversed["items"][0]["revision"],"schedules":[{"timelineId":"main","start":"清晨","at":"20:15"},{"timelineId":day,"start":"9","at":"20:27"}]}})).unwrap();
+    let mut extra = req();
+    extra["items"] = json!([{"timelineId":day,"eventId":event,"blockIndex":0,"offset":2}]);
+    assert_eq!(
+        execute(tool, &extra).unwrap()["time"]["status"],
+        "confirmed"
+    );
+    let ctx=execute("get_context",&json!({"projectId":id,"time":{"documentId":d.id,"timelineId":day,"blockIndex":0,"offset":3}})).unwrap();
+    assert_eq!(ctx["events"][0]["timelineId"], day);
+    assert_eq!(ctx["events"][0]["at"], "20:27");
+    assert!(ctx["time"]["segments"][0]["times"][0]["label"]
+        .as_str()
+        .unwrap()
+        .contains("20:27"));
     let cursor = execute("get_changes", &json!({"projectId":id})).unwrap()["cursor"].clone();
     save(json!({"type":"delete","id":event})).unwrap();
     let delta = execute("get_changes", &json!({"projectId":id,"cursor":cursor})).unwrap();
@@ -1060,4 +1143,561 @@ fn restored_clock_can_end_in_the_next_chapter_without_affecting_another_clock() 
     assert_eq!(after[0]["label"], "旅店第60天 · 21:30");
     assert!(submit("b", json!([{"timelineId":home,"endOf":origin,"offset":2}])).is_err());
     assert_eq!(at(2), after);
+}
+
+fn titles_on(b: &Board, id: &str) -> Vec<String> {
+    b.line_order(id)
+        .unwrap()
+        .iter()
+        .map(|e| e.title.clone())
+        .collect()
+}
+#[test]
+fn library_batch_shared_slots_and_plot_roundtrip() {
+    let c = fixture();
+    let mut b = Board::default();
+    let clock = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"镇历","mode":"date"}),
+    )
+    .unwrap();
+    let plot = apply(
+        &c,
+        &mut b,
+        &json!({"type":"plot","name":"灯塔线","group":"主线","color":"blue","description":"守塔"}),
+    )
+    .unwrap();
+    let id = write(&c, &mut b, json!({"title":"点灯","schedules":[]}));
+    let other = write(
+        &c,
+        &mut b,
+        json!({"title":"归航","schedules":[{"timelineId":"main","start":"雾散后"},{"timelineId":clock,"start":"2026-10-07"}]}),
+    );
+    assert!(b.get(&id).unwrap().slots().is_empty());
+    for (kind, target) in [
+        ("plot", plot.as_str()),
+        ("clock", clock.as_str()),
+        ("clock", "main"),
+    ] {
+        apply(
+            &c,
+            &mut b,
+            &json!({"type":"batch","kind":kind,"target":target,"ids":[id,other]}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        b.get(&other).unwrap().slot(&clock).unwrap().start,
+        "2026-10-07"
+    );
+    assert!(apply(&c, &mut b, &json!({"type":"removeClock","id":clock})).is_err());
+    let rev = b.get(&id).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":id,"expectedRevision":rev,"title":"阿禾点灯","schedules":[{"timelineId":clock,"start":"2026-10-06","at":"21:00"},{"timelineId":"main","position":"waiting"}]}),
+    );
+    b.save(&c).unwrap();
+    let backup = snapshot(&c).unwrap();
+    let restored = fixture();
+    restore(&restored, &backup).unwrap();
+    assert_eq!(snapshot(&restored).unwrap(), backup);
+    let board = Board::load(&restored).unwrap();
+    assert_eq!(titles_on(&board, &clock), ["阿禾点灯", "归航"]);
+    let desktop = display(&restored, &board, String::new()).unwrap();
+    assert_eq!(desktop["events"].as_array().unwrap().len(), 2);
+    assert_eq!(desktop["lineOrder"][&clock], json!([id, other]));
+    let all = read(
+        &restored,
+        &json!({"plotId":plot,"includeSchedules":true}),
+        "get_timeline",
+    )
+    .unwrap();
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["plots"][0]["name"], "灯塔线");
+    assert_eq!(all["items"][0]["schedules"].as_array().unwrap().len(), 2);
+    let local = read(
+        &restored,
+        &json!({"timelineId":"main","unplanned":true}),
+        "list_events",
+    )
+    .unwrap();
+    assert_eq!(local["total"], 1);
+    assert_eq!(local["items"][0]["eventId"], id);
+    assert!(local["items"][0].get("schedules").is_none());
+    assert_eq!(
+        read(
+            &restored,
+            &json!({"timelineId":clock,"unplanned":true}),
+            "list_events"
+        )
+        .unwrap()["total"],
+        0
+    );
+    assert!(read(&restored, &json!({"plotId":"bad"}), "get_timeline").is_err());
+    apply(&c, &mut b, &json!({"type":"removePlot","id":plot})).unwrap();
+    assert!(b.events.iter().all(|e| e.plot_ids.is_empty()));
+    assert_eq!(b.events.len(), 2);
+}
+
+#[test]
+fn insert_and_group_moves_keep_ids_other_clocks_and_story_constraints() {
+    let c = fixture();
+    let mut b = Board::default();
+    let other = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"旧港","mode":"day"}),
+    )
+    .unwrap();
+    let a = write(&c, &mut b, json!({"title":"登塔","rank":1}));
+    let bell = write(&c, &mut b, json!({"title":"摇铃","rank":2}));
+    let end = write(&c, &mut b, json!({"title":"归港","rank":3}));
+    let light = write(
+        &c,
+        &mut b,
+        json!({"title":"点灯","schedules":[{"timelineId":"main","position":"before","relativeTo":bell},{"timelineId":other,"start":"20"}]}),
+    );
+    assert_eq!(titles_on(&b, "main"), ["登塔", "点灯", "摇铃", "归港"]);
+    assert_eq!(b.get(&bell).unwrap().rank, Some(2));
+    let flag = write(
+        &c,
+        &mut b,
+        json!({"title":"升旗","schedules":[{"timelineId":"main","start":"清晨"}],"relations":[{"kind":"same","target":light}]}),
+    );
+    let revision = b.get(&light).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":light,"expectedRevision":revision,"schedules":[{"timelineId":"main","position":"after","relativeTo":end},{"timelineId":other,"start":"20"}]}),
+    );
+    assert_eq!(
+        titles_on(&b, "main"),
+        ["登塔", "摇铃", "归港", "点灯", "升旗"]
+    );
+    assert_eq!(b.get(&light).unwrap().slot(&other).unwrap().start, "20");
+    apply(&c, &mut b, &json!({"type":"detachSame","id":light})).unwrap();
+    assert!(b.get(&flag).unwrap().relations.is_empty());
+    let rev = b.get(&end).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":end,"expectedRevision":rev,"relations":[{"kind":"after","target":a}]}),
+    );
+    let rev = b.get(&end).unwrap().revision();
+    b.direct = true;
+    b.save(&c).unwrap();
+    let before = snapshot(&c).unwrap();
+    assert!(propose(&c,&json!({"items":[{"eventId":end,"expectedRevision":rev,"schedules":[{"timelineId":"main","position":"first"}]}]}),true).is_err());
+    assert_eq!(snapshot(&c).unwrap(), before);
+}
+#[test]
+fn local_times_sorted_candidates_and_constraints_do_not_shift_unrelated_events() {
+    let c = fixture();
+    let mut b = Board::default();
+    let _ = write(&c, &mut b, json!({"title":"登塔","rank":1}));
+    let bell = write(&c, &mut b, json!({"title":"摇铃","rank":2}));
+    let _ = write(&c, &mut b, json!({"title":"归港","rank":3}));
+    write(
+        &c,
+        &mut b,
+        json!({"title":"点灯","relations":[{"kind":"before","target":bell}]}),
+    );
+    assert_eq!(titles_on(&b, "main"), ["登塔", "点灯", "摇铃", "归港"]);
+    let day = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"旅店","mode":"day"}),
+    )
+    .unwrap();
+    let late = write(
+        &c,
+        &mut b,
+        json!({"title":"晚餐","schedules":[{"timelineId":day,"start":"1","at":"18:00"}]}),
+    );
+    write(
+        &c,
+        &mut b,
+        json!({"title":"早餐","schedules":[{"timelineId":day,"start":"1","at":"08:00"}]}),
+    );
+    write(
+        &c,
+        &mut b,
+        json!({"title":"休息","schedules":[{"timelineId":day,"position":"before","relativeTo":late}]}),
+    );
+    assert_eq!(titles_on(&b, &day), ["早餐", "休息", "晚餐"]);
+    b.save(&c).unwrap();
+    let proposals=propose(&c,&json!({"items":[{"title":"较晚","schedules":[{"timelineId":"main","position":"last"}]},{"title":"最早","schedules":[{"timelineId":"main","position":"first"}]}]}),false).unwrap();
+    let list = read(
+        &c,
+        &json!({"status":"candidate","timelineId":"main"}),
+        "get_timeline",
+    )
+    .unwrap();
+    assert_eq!(list["items"][0]["title"], "最早");
+    let mut b = Board::load(&c).unwrap();
+    for p in proposals.as_array().unwrap() {
+        apply(&c, &mut b, &json!({"type":"accept","id":p["proposalId"]})).unwrap();
+    }
+    let names = titles_on(&b, "main");
+    assert_eq!(names.first().unwrap(), "最早");
+    assert_eq!(names.last().unwrap(), "较晚");
+}
+
+#[test]
+fn accepts_only_valid_schedules_and_rechecks_existing_secondary_anchors() {
+    let c = fixture();
+    let mut b = Board::default();
+    let second = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"旅店","mode":"day"}),
+    )
+    .unwrap();
+    for slots in [
+        json!([{"timelineId":second,"start":"one"}]),
+        json!([{"timelineId":"bad"}]),
+        json!([{"timelineId":"main"},{"timelineId":"main"}]),
+        json!([{"timelineId":"main","position":"after","relativeTo":"missing"}]),
+        json!([{"timelineId":second,"start":"5","at":"25:00"}]),
+        json!([{"timelineId":second,"start":"5","end":"2"}]),
+    ] {
+        assert!(prepare(&c, &b, &json!({"title":"错","schedules":slots}), false).is_err());
+    }
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"同步","schedules":[{"timelineId":"main","start":"入夜"},{"timelineId":second,"start":"6","at":"21:30"}]}),
+    );
+    b.direct_anchors = true;
+    b.save(&c).unwrap();
+    let rev = Source::load(&c, "a").unwrap().unwrap().revision;
+    time::propose(&c,&json!({"documentId":"a","expectedRevision":rev,"items":[{"timelineId":second,"blockIndex":0,"offset":0,"eventId":event}]}),true).unwrap();
+    let info = read(
+        &c,
+        &json!({"timelineId":second,"eventId":event}),
+        "get_timeline",
+    )
+    .unwrap();
+    assert_eq!(info["items"][0]["start"], "6");
+    assert_eq!(info["items"][0]["at"], "21:30");
+    assert_eq!(info["items"][0]["timeAnchors"][0]["timelineId"], second);
+    let doc = doc::parse(&Source::load(&c, "a").unwrap().unwrap().text);
+    let query = |b: &Board| {
+        time::Index::load(&c, b)
+            .unwrap()
+            .query("a", &doc, &json!({"blockIndex":0,"offset":1}))
+            .unwrap()
+            .to_string()
+    };
+    assert!(query(&b).contains("21:30"));
+    let digest = |board: &Board| {
+        time::Index::load(&c, board)
+            .unwrap()
+            .document_times()
+            .find(|(id, _)| *id == "a")
+            .unwrap()
+            .1
+    };
+    let initial = digest(&b);
+    b.events[0].sequence = Some(9);
+    assert_eq!(initial, digest(&b));
+    b.events[0].extra_times[0].sequence = Some(8);
+    assert_ne!(initial, digest(&b));
+    assert!(!query(&b).contains("_placement"));
+    let rev = b.get(&event).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":event,"expectedRevision":rev,"schedules":[{"timelineId":"main","start":"入夜"}]}),
+    );
+    assert!(query(&b).contains("uncertain"));
+}
+
+#[test]
+fn detaching_or_deleting_the_center_preserves_other_simultaneous_events() {
+    let c = fixture();
+    let mut b = Board::default();
+    let hub = write(&c, &mut b, json!({"title":"钟响"}));
+    for title in ["点灯", "靠岸", "升旗"] {
+        write(
+            &c,
+            &mut b,
+            json!({"title":title,"relations":[{"kind":"same","target":hub}]}),
+        );
+    }
+    for action in ["detachSame", "delete"] {
+        let mut copy = b.clone();
+        apply(&c, &mut copy, &json!({"type":action,"id":hub})).unwrap();
+        let rest: Vec<_> = copy.events.iter().filter(|e| e.id != hub).collect();
+        assert_eq!(planning::clusters(&rest), [0, 0, 0]);
+        assert!(copy
+            .events
+            .iter()
+            .all(|e| e.relations.iter().all(|r| r.target != hub)));
+        assert!(copy.get(&hub).is_none_or(|e| e.relations.is_empty()));
+    }
+}
+
+#[test]
+fn contradictory_legacy_groups_can_be_opened_and_repaired() {
+    let c = fixture();
+    let mut b = Board::default();
+    let bell = write(&c, &mut b, json!({"title":"钟响"}));
+    write(
+        &c,
+        &mut b,
+        json!({"title":"升旗","relations":[{"kind":"same","target":bell}]}),
+    );
+    b.events[1].relations.push(Relation {
+        kind: "before".into(),
+        target: bell.clone(),
+    });
+    assert!(b.ordered().is_err());
+    let old = display(&c, &b, String::new()).unwrap();
+    assert!(old["orderWarning"].is_string());
+    assert_eq!(old["events"].as_array().unwrap().len(), 2);
+    apply(&c, &mut b, &json!({"type":"detachSame","id":bell})).unwrap();
+    assert!(display(&c, &b, String::new()).unwrap()["orderWarning"].is_null());
+}
+
+#[test]
+fn simultaneous_order_only_and_rebalanced_batch_revisions() {
+    let c = fixture();
+    let mut b = Board::default();
+    b.clocks[0].mode = "order".into();
+    let first = write(&c, &mut b, json!({"title":"响铃","rank":1}));
+    let second = write(&c, &mut b, json!({"title":"归港","rank":2}));
+    let shared = write(
+        &c,
+        &mut b,
+        json!({"title":"升旗","relations":[{"kind":"same","target":first}]}),
+    );
+    let peer = b.get(&shared).unwrap();
+    assert!(peer.slots()[0].waiting());
+    assert!(!planning::SimultaneousTimes::new(&b).view(peer).slots()[0].waiting());
+    b.direct = true;
+    b.save(&c).unwrap();
+    let results=propose(&c,&json!({"items":[
+        {"eventId":first,"expectedRevision":b.get(&first).unwrap().revision(),"title":"钟声"},
+        {"title":"扬帆","schedules":[{"timelineId":"main","position":"before","relativeTo":second}]}
+    ]}),true).unwrap();
+    let final_board = Board::load(&c).unwrap();
+    assert_eq!(
+        results[0]["revision"],
+        final_board.get(&first).unwrap().revision()
+    );
+    assert_eq!(
+        titles_on(&final_board, "main"),
+        ["钟声", "升旗", "扬帆", "归港"]
+    );
+}
+
+#[test]
+fn anchor_only_review_and_context_use_local_time_and_invalidate_unchanged() {
+    let c = fixture();
+    let mut b = Board {
+        direct_anchors: true,
+        ..Board::default()
+    };
+    let day = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"出海天数","mode":"day"}),
+    )
+    .unwrap();
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"两船交换引航暗号","schedules":[{"timelineId":"main","start":"当晚","at":"20:15"},{"timelineId":day,"start":"9","at":"20:27"}]}),
+    );
+    b.save(&c).unwrap();
+    time::propose(
+        &c,
+        &json!({"documentId":"a","expectedRevision":source(&c)["sourceRevision"],"items":[
+            {"timelineId":day,"blockIndex":0,"offset":0,"eventId":event},
+            {"timelineId":day,"blockIndex":0,"offset":1,"eventId":event}
+        ]}),
+        true,
+    )
+    .unwrap();
+    let get = |args: Value| reviews::read(&c, &args, "get_review_context").unwrap();
+    let first = get(json!({"documentId":"a","maxTokens":6000}));
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["events"][0]["eventId"], event);
+    assert_eq!(first["events"][0]["timeAnchor"], true);
+    assert_eq!(first["events"][0]["at"], "20:27");
+    let query = json!({"documentId":"a","maxTokens":6000,"knownDigest":first["digest"]});
+    assert_eq!(get(query.clone())["unchanged"], true);
+    assert!(get(json!({"documentId":"b"}))["events"].is_null());
+    let rev = b.get(&event).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":event,"expectedRevision":rev,"schedules":[{"timelineId":"main","start":"当晚","at":"20:15"},{"timelineId":day,"start":"9","at":"20:40"}]}),
+    );
+    b.save(&c).unwrap();
+    assert_eq!(get(query)["events"][0]["at"], "20:40");
+    reviews::submit(&c,&json!({"items":[{"documentId":"a","sourceRevision":Source::load(&c,"a").unwrap().unwrap().revision,"completed":true}]})).unwrap();
+    let changed = json!({"documentId":"a","changedOnly":true});
+    assert_eq!(get(changed.clone())["total"], 0);
+    let rev = b.get(&event).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":event,"expectedRevision":rev,"outcome":"暗号有误"}),
+    );
+    b.save(&c).unwrap();
+    assert_eq!(get(changed)["documents"][0]["state"], "recheck");
+}
+
+#[test]
+fn simultaneous_peers_follow_per_line_until_detached() {
+    let c = fixture();
+    let mut b = Board::default();
+    let day = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"出海天数","mode":"day"}),
+    )
+    .unwrap();
+    let light = write(
+        &c,
+        &mut b,
+        json!({"title":"蓝灯","schedules":[{"timelineId":day,"start":"9","at":"20:00"}]}),
+    );
+    let signal = write(
+        &c,
+        &mut b,
+        json!({"title":"暗号","schedules":[{"timelineId":"main","start":"天亮"},{"timelineId":day,"start":"9","at":"20:00"}],"relations":[{"kind":"same","target":light}]}),
+    );
+    let rev = b.get(&signal).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":signal,"expectedRevision":rev,"schedules":[{"timelineId":"main","start":"天亮"},{"timelineId":day,"position":"waiting"}]}),
+    );
+    let waiting = json!({"timelineId":day,"unplanned":true});
+    for at in ["20:00", "20:27"] {
+        b.events[0].at = at.into();
+        b.save(&c).unwrap();
+        let shown = display(&c, &b, String::new()).unwrap();
+        let item = shown["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == signal)
+            .unwrap();
+        assert_eq!(item["schedules"][1]["inheritedFrom"], light);
+        assert_eq!(item["schedules"][1]["at"], at);
+        assert_eq!(item["schedules"][0]["start"], "天亮");
+        assert!(b.get(&signal).unwrap().slot(&day).unwrap().waiting());
+        for tool in ["list_events", "get_timeline"] {
+            assert_eq!(read(&c, &waiting, tool).unwrap()["total"], 0);
+            let result = read(
+                &c,
+                &json!({"eventId":signal,"timelineId":day,"unplanned":false}),
+                tool,
+            )
+            .unwrap();
+            assert_eq!(result["items"][0]["at"], at);
+            assert_eq!(result["items"][0]["inheritedFrom"], light);
+        }
+    }
+    let rev = b.get(&signal).unwrap().revision();
+    let readback = read(
+        &c,
+        &json!({"eventId":signal,"includeSchedules":true}),
+        "get_timeline",
+    )
+    .unwrap();
+    let mut update = json!({"eventId":signal,"expectedRevision":rev,"schedules":readback["items"][0]["schedules"]});
+    assert!(prepare(&c, &b, &update, false)
+        .unwrap()
+        .0
+        .slot(&day)
+        .unwrap()
+        .waiting());
+    update["schedules"][1]["at"] = json!("20:31");
+    assert!(prepare(&c, &b, &update, false).is_err());
+    let earlier = write(
+        &c,
+        &mut b,
+        json!({"title":"前奏","schedules":[{"timelineId":day,"position":"before","relativeTo":signal}]}),
+    );
+    assert_eq!(b.get(&earlier).unwrap().start, "9");
+    let light_rev = b.get(&light).unwrap().revision();
+    write(
+        &c,
+        &mut b,
+        json!({"eventId":light,"expectedRevision":light_rev,"schedules":[{"timelineId":day,"start":"10","at":"20:27","position":"first"}]}),
+    );
+    assert!(b.get(&signal).unwrap().slot(&day).unwrap().waiting());
+    assert_eq!(
+        planning::SimultaneousTimes::new(&b)
+            .view(b.get(&signal).unwrap())
+            .slot(&day)
+            .unwrap()
+            .start,
+        "10"
+    );
+    apply(&c,&mut b,&json!({"type":"save","detachSame":true,"event":{"eventId":signal,"expectedRevision":rev,"schedules":[{"timelineId":day,"position":"waiting"}]}})).unwrap();
+    b.save(&c).unwrap();
+    assert_eq!(read(&c, &waiting, "get_timeline").unwrap()["total"], 1);
+}
+#[test]
+fn catalog_search_and_tiny_budget_prioritize_requested_times() {
+    let c = fixture();
+    let mut b = Board::default();
+    let plot = apply(
+        &c,
+        &mut b,
+        &json!({"type":"plot","name":"守灯人 · 潮汐","group":"铜章之谜"}),
+    )
+    .unwrap();
+    let other = apply(&c, &mut b, &json!({"type":"plot","name":"渔船"})).unwrap();
+    let day = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"出海天数","mode":"day"}),
+    )
+    .unwrap();
+    let cal = apply(
+        &c,
+        &mut b,
+        &json!({"type":"clock","name":"港务日历","mode":"date"}),
+    )
+    .unwrap();
+    let event = write(
+        &c,
+        &mut b,
+        json!({"title":"两船交换引航暗号","plotIds":[plot,other],"people":["甲","乙"],"tags":["雾"],"schedules":[{"timelineId":"main","start":"第三声之后"},{"timelineId":cal,"start":"2026-10-06","at":"20:15"},{"timelineId":day,"start":"9","at":"20:27"}]}),
+    );
+    b.save(&c).unwrap();
+    for tool in ["get_timeline", "list_events"] {
+        for q in [
+            "守灯人 · 潮汐",
+            "铜章之谜",
+            "第三声之后",
+            "港务日历",
+            "2026-10-06",
+            "第 9 天",
+            "20:27",
+        ] {
+            assert_eq!(
+                read(&c, &json!({"query":q}), tool).unwrap()["total"],
+                1,
+                "{q}"
+            );
+        }
+        let output = read(
+            &c,
+            &json!({"eventId":event,"maxTokens":500,"includeSchedules":true}),
+            tool,
+        )
+        .unwrap();
+        assert_eq!(output["items"][0]["schedules"].as_array().unwrap().len(), 3);
+        assert!(memory::context::fits(&output, 500));
+    }
 }

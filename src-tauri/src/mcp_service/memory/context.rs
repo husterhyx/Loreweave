@@ -129,7 +129,6 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         settings.sort_by_key(|v| v.0);
     }
     let keywords = terms(&query);
-    let events = board.context(c, &focus, &linked, &keywords, args["eventId"].as_str())?;
     let mut ranked = vec![];
     let mut stale = 0;
     let mut conflict_keys = BTreeMap::<String, Vec<&str>>::new();
@@ -230,6 +229,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
             return Err("INVALID_ARGUMENT: narrow time selection or increase maxTokens".into());
         }
     }
+    let events = board.context(c, &focus, &linked, &keywords, args, &out["time"])?;
     if !lib.profile.custom_name.is_empty() {
         out["customName"] = json!(lib.profile.custom_name)
     }

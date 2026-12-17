@@ -8,8 +8,11 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+mod planning;
+use planning::{Plot, Slot};
 mod query;
 pub(super) mod time;
+pub(super) use planning::manage;
 pub(super) use query::{read, schema};
 #[cfg(test)]
 pub(crate) mod tests;
@@ -52,6 +55,16 @@ pub(super) struct Event {
     end: String,
     duration: String,
     rank: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_times: Vec<Slot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plot_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<Slot>,
     parent_id: String,
     importance: String,
     progress: String,
@@ -84,9 +97,11 @@ struct View {
     name: String,
     filters: BTreeMap<String, String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Board {
     clocks: Vec<Clock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plots: Vec<Plot>,
     views: Vec<View>,
     events: Vec<Event>,
     pending: Vec<Proposal>,
@@ -114,6 +129,7 @@ impl Default for Board {
                 color: String::new(),
                 periods: vec![],
             }],
+            plots: vec![],
             views: vec![],
             events: vec![],
             pending: vec![],
@@ -215,38 +231,6 @@ impl Event {
             .map(|r| r.target.as_str())
             .chain((!self.parent_id.is_empty()).then_some(self.parent_id.as_str()))
     }
-    // Compare explicit dates only within the same clock. A tie can still be ordered within a day.
-    fn time_conflict(&self, board: &Board) -> bool {
-        if self.start.is_empty() || self.relations.is_empty() {
-            return false;
-        }
-        let Some(clock) = board.clocks.iter().find(|c| c.id == self.timeline_id) else {
-            return false;
-        };
-        self.relations.iter().any(|r| {
-            let Some(target) = board.get(&r.target) else {
-                return false;
-            };
-            if target.timeline_id != self.timeline_id || target.start.is_empty() {
-                return false;
-            }
-            let cmp = match clock.mode.as_str() {
-                "date" => self.start.cmp(&target.start),
-                "day" => self
-                    .start
-                    .parse::<i32>()
-                    .ok()
-                    .cmp(&target.start.parse::<i32>().ok()),
-                _ => return false,
-            };
-            match r.kind.as_str() {
-                "before" => cmp.is_gt(),
-                "after" => cmp.is_lt(),
-                "same" => !cmp.is_eq(),
-                _ => false,
-            }
-        })
-    }
     fn active(&self) -> bool {
         self.progress != "discarded"
     }
@@ -257,11 +241,7 @@ impl Event {
         {
             return Err("无效的事件级别或进度".into());
         }
-        let clock = b
-            .clocks
-            .iter()
-            .find(|c| c.id == self.timeline_id)
-            .ok_or("NOT_FOUND: 时间线")?;
+        self.validate_plan(b)?;
         if self.description.chars().count() > 4000
             || self.outcome.chars().count() > 2000
             || self.sources.len() > 50
@@ -279,29 +259,6 @@ impl Event {
             for s in v {
                 required(s, 120)?;
             }
-        }
-        for s in [&self.start, &self.end, &self.duration, &self.place] {
-            if s.chars().count() > 120 {
-                return Err("时间、时长或地点超过 120 字".into());
-            }
-        }
-        for s in [&self.start, &self.end]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-        {
-            match clock.mode.as_str() {
-                "date" if !valid_date(s) => return Err("请输入有效公历日期 YYYY-MM-DD".into()),
-                "day" if s.parse::<i32>().is_err() => return Err("相对天数请填写整数".into()),
-                _ => (),
-            }
-        }
-        if !self.start.is_empty()
-            && !self.end.is_empty()
-            && ((clock.mode == "date" && self.start > self.end)
-                || (clock.mode == "day"
-                    && self.start.parse::<i32>().ok() > self.end.parse::<i32>().ok()))
-        {
-            return Err("结束时间早于开始时间".into());
         }
         if self.relations.iter().any(|r| {
             !matches!(
@@ -382,6 +339,8 @@ impl Board {
     }
     fn put(&mut self, mut e: Event, base: &str) -> Result<()> {
         e.validate(self)?;
+        let id = e.id.clone();
+        let moves = std::mem::take(&mut e.moves);
         if let Some(i) = self.events.iter().position(|x| x.id == e.id) {
             if self.events[i].revision() != base {
                 return Err(conflict());
@@ -396,12 +355,15 @@ impl Board {
             self.events.push(e)
         }
         self.ordered()?;
+        for movement in moves {
+            self.place(&id, &movement)?;
+        }
         Ok(())
     }
     fn ordered(&self) -> Result<Vec<&Event>> {
         let events: Vec<_> = self.events.iter().collect();
         Ok(self
-            .chronological_order(&events)?
+            .chronological_order(&events, None)?
             .into_iter()
             .map(|i| events[i])
             .collect())
@@ -410,16 +372,46 @@ impl Board {
     // Mix in unchanged events so "before X" and "after X" still have a common
     // anchor. Keep alternatives for the same event as separate proposals.
     fn ordered_pending(&self) -> Vec<&Proposal> {
+        self.pending_on(None)
+    }
+    fn pending_on(&self, line: Option<&str>) -> Vec<&Proposal> {
         if self.pending.len() < 2 {
             return self.pending.iter().collect();
+        }
+        // Preview positional proposals on a copy. Preserve conflicting alternatives for rejection.
+        if self.pending.iter().any(|p| !p.event.moves.is_empty()) {
+            let by_id: BTreeMap<_, _> = self
+                .pending
+                .iter()
+                .map(|p| (p.event.id.as_str(), p))
+                .collect();
+            if by_id.len() == self.pending.len() {
+                let mut preview = self.clone();
+                if self
+                    .pending
+                    .iter()
+                    .all(|p| preview.put(p.event.clone(), &p.base).is_ok())
+                {
+                    let ordered = match line {
+                        Some(id) => preview.line_order(id),
+                        None => preview.ordered(),
+                    };
+                    if let Ok(rows) = ordered {
+                        return rows
+                            .into_iter()
+                            .filter_map(|e| by_id.get(e.id.as_str()).copied())
+                            .collect();
+                    }
+                }
+            }
         }
         let mut events: Vec<_> = self.pending.iter().map(|p| &p.event).collect();
         let replaced: BTreeSet<_> = events.iter().map(|e| &e.id).collect();
         events.extend(self.events.iter().filter(|e| !replaced.contains(&e.id)));
         // Mutually incompatible proposals must still be available for rejection.
-        let order = self.chronological_order(&events).unwrap_or_else(|_| {
+        let order = self.chronological_order(&events, line).unwrap_or_else(|_| {
             let mut indices: Vec<_> = (0..self.pending.len()).collect();
-            indices.sort_by_key(|&i| self.time_key(events[i], i));
+            indices.sort_by_key(|&i| self.time_key(events[i], i, line));
             indices
         });
         order
@@ -427,25 +419,26 @@ impl Board {
             .filter_map(|i| self.pending.get(i))
             .collect()
     }
-    fn time_key(
-        &self,
-        e: &Event,
-        i: usize,
-    ) -> (usize, bool, Option<i64>, bool, Option<i64>, usize) {
+    fn time_key(&self, e: &Event, i: usize, line: Option<&str>) -> planning::OrderKey {
+        let id = line.unwrap_or(&e.timeline_id);
         let line = self
             .clocks
             .iter()
-            .position(|t| t.id == e.timeline_id)
-            .unwrap_or_default();
-        let sort = match self.clocks.get(line).map(|c| c.mode.as_str()) {
-            Some("date") => e.start.replace('-', "").parse().ok(),
-            Some("day") => e.start.parse().ok(),
-            _ => e.rank,
+            .position(|c| c.id == id)
+            .unwrap_or(self.clocks.len());
+        let s = e.slot(id).unwrap_or_default();
+        let order = s.sequence.or(s.rank);
+        let (sort, at) = match self.clocks.get(line).map(|c| c.mode.as_str()) {
+            Some("date") => (
+                s.start.replace('-', "").parse().ok(),
+                s.at.replace(':', "").parse().ok(),
+            ),
+            Some("day") => (s.start.parse().ok(), s.at.replace(':', "").parse().ok()),
+            _ => (order, None),
         };
-        (line, sort.is_none(), sort, e.rank.is_none(), e.rank, i)
+        (line, sort.is_none(), sort, at, order.is_none(), order, i)
     }
-    // Stable topological order. Parentage and temporal precedence are independent graphs.
-    fn chronological_order(&self, events: &[&Event]) -> Result<Vec<usize>> {
+    fn chronological_order(&self, events: &[&Event], line: Option<&str>) -> Result<Vec<usize>> {
         let idx: BTreeMap<_, _> = events
             .iter()
             .enumerate()
@@ -454,7 +447,35 @@ impl Board {
         let mut edges = vec![vec![]; events.len()];
         let mut incoming = vec![0; events.len()];
         let mut checked = BTreeSet::new();
-        let mut keys = vec![];
+        let groups = planning::clusters(events);
+        let mut members = vec![vec![]; events.len()];
+        let mut keys: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| self.time_key(e, i, line))
+            .collect();
+        // An explicit move can put an untimed event between two known
+        // times without inventing a timestamp. The prior known hour is a
+        // local sort key only, never exposed as evidence in story time.
+        if events
+            .iter()
+            .any(|e| e.sequence.is_some() || e.extra_times.iter().any(|s| s.sequence.is_some()))
+        {
+            let mut manual: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|k| k.2.is_some() && k.5.is_some())
+                .collect();
+            manual.sort_by_key(|k| (k.0, k.2, k.5, k.6));
+            let mut prior = None;
+            for k in manual {
+                if k.3.is_some() {
+                    prior = Some(k);
+                } else if let Some(last) = prior.filter(|last| last.0 == k.0 && last.2 == k.2) {
+                    keys[k.6].3 = last.3
+                }
+            }
+        }
         for (i, &e) in events.iter().enumerate() {
             let mut path = BTreeSet::new();
             let mut cursor = e;
@@ -468,29 +489,60 @@ impl Board {
                 cursor = events[p];
             }
             checked.extend(path);
+            members[groups[i]].push(i);
+            keys[groups[i]] = keys[groups[i]].min(keys[i]);
+            keys[groups[i]].6 = groups[i];
             for r in &e.relations {
                 let Some(&j) = idx.get(r.target.as_str()) else {
                     continue;
                 };
                 let (a, z) = match r.kind.as_str() {
-                    "before" => (i, j),
-                    "after" => (j, i),
+                    "before" => (groups[i], groups[j]),
+                    "after" => (groups[j], groups[i]),
                     _ => continue,
                 };
+                if a == z {
+                    return Err("同时发生的事件不能互相指定先后，请先解除关系".into());
+                }
                 edges[a].push(z);
                 incoming[z] += 1;
             }
-            keys.push(self.time_key(e, i));
+        }
+        // Give prerequisites the priority of their earliest dependent. A new
+        // "before B" must not let unrelated C overtake B in an A,B,C story.
+        if edges.iter().any(|v| !v.is_empty()) {
+            let mut blocked = incoming.clone();
+            let mut queue: Vec<usize> = (0..events.len()).filter(|i| blocked[*i] == 0).collect();
+            let mut i = 0;
+            while i < queue.len() {
+                for &j in &edges[queue[i]] {
+                    blocked[j] -= 1;
+                    if blocked[j] == 0 {
+                        queue.push(j);
+                    }
+                }
+                i += 1
+            }
+            for &i in queue.iter().rev() {
+                for &j in &edges[i] {
+                    if keys[i].0 == keys[j].0 && keys[i] > keys[j] {
+                        keys[i] = keys[j];
+                        keys[i].6 = i
+                    }
+                }
+            }
         }
         let mut ready: BTreeSet<_> = keys
             .iter()
             .copied()
-            .filter(|k| incoming[k.5] == 0)
+            .enumerate()
+            .filter(|(i, _)| !members[*i].is_empty() && incoming[*i] == 0)
+            .map(|(_, k)| k)
             .collect();
         let mut out = vec![];
         while let Some(k) = ready.pop_first() {
-            out.push(k.5);
-            for &j in &edges[k.5] {
+            out.extend_from_slice(&members[k.6]);
+            for &j in &edges[k.6] {
                 incoming[j] -= 1;
                 if incoming[j] == 0 {
                     ready.insert(keys[j]);
@@ -563,6 +615,22 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
     {
         return Err("INVALID_ARGUMENT: protected field".into());
     }
+    let schedules = patch.remove("schedules");
+    if schedules.is_some() {
+        for field in ["timelineId", "start", "end", "duration", "rank", "at"] {
+            if patch.remove(field).is_some() && !author {
+                return Err("INVALID_ARGUMENT: schedules 不能与单线时间字段混用".into());
+            }
+        }
+    } else if patch.get("timelineId").is_some_and(|v| v == "") {
+        return Err("INVALID_ARGUMENT: 无时间线请使用 schedules: []".into());
+    }
+    if ["sequence", "extraTimes", "moves"]
+        .iter()
+        .any(|key| patch.contains_key(*key))
+    {
+        return Err("INVALID_ARGUMENT: use schedules".into());
+    }
     let mut value = json!(old.cloned().unwrap_or_else(|| Event {
         id: uuid(),
         importance: "normal".into(),
@@ -583,6 +651,14 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
     }
     value.as_object_mut().unwrap().extend(patch);
     let mut e: Event = serde_json::from_value(value).map_err(err)?;
+    if let Some(mut input) = schedules {
+        planning::restore_inheritance(b, old, &mut input)?;
+        let slots: Vec<Slot> = serde_json::from_value(input)
+            .map_err(|x| format!("INVALID_ARGUMENT: schedules {x}"))?;
+        e.set_schedules(b, slots)?;
+    } else if old.is_some_and(|o| o.timeline_id != e.timeline_id || o.rank != e.rank) {
+        e.sequence = None;
+    }
     e.title = e.title.trim().into();
     e.validate_bindings(c)?;
     let mut cache = Cache::default();
@@ -634,11 +710,18 @@ pub(super) fn propose(c: &Connection, a: &Value, full: bool) -> Result<Value> {
         if direct {
             let id = e.id.clone();
             b.put(e, &base)?;
-            out.push(json!({"eventId":id,"revision":b.get(&id).unwrap().revision(),"status":"confirmed"}));
+            out.push(json!({"eventId":id,"status":"confirmed"}));
         } else {
             let id = uuid();
             out.push(json!({"eventId":e.id,"proposalId":id,"status":"candidate"}));
             b.pending.push(Proposal { id, base, event: e });
+        }
+    }
+    // A later move in this batch can rebalance positions of earlier items.
+    if direct {
+        for item in &mut out {
+            let event = b.get(string(item, "eventId")?).ok_or("NOT_FOUND: event")?;
+            item["revision"] = json!(event.revision());
         }
     }
     b.save(c)?;
@@ -700,7 +783,12 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
     let mut selected = String::new();
     match string(a, "type")? {
         "save" => {
-            let (mut e, base) = prepare(c, b, &a["event"], true)?;
+            let (mut e, mut base) = prepare(c, b, &a["event"], true)?;
+            if a["detachSame"] == true && !base.is_empty() {
+                b.detach_same(&e.id)?;
+                e.relations.retain(|r| r.kind != "same");
+                base = b.get(&e.id).unwrap().revision();
+            }
             if let Some(id) = a["memoryId"].as_str() {
                 link_memory(c, b, id, string(a, "memoryRevision")?, &mut e)?
             }
@@ -730,6 +818,7 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                 b.put(p.event, &p.base)?;
             }
         }
+        "plot" | "removePlot" | "batch" | "detachSame" => return b.plan_action(a),
         "delete" => {
             let id = string(a, "id")?;
             let pos = b
@@ -737,6 +826,7 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                 .iter()
                 .position(|e| e.id == id)
                 .ok_or("NOT_FOUND: event")?;
+            b.detach_same(id)?;
             b.events.remove(pos);
             for e in &mut b.events {
                 if e.parent_id == id {
@@ -799,7 +889,7 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                 if a.get("periods").is_some() {
                     line.periods = periods
                 }
-                for e in b.events.iter().filter(|e| e.timeline_id == id) {
+                for e in b.events.iter().filter(|e| e.on(id)) {
                     e.validate(b)?;
                 }
             } else {
@@ -816,8 +906,8 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
         "removeClock" => {
             let id = string(a, "id")?;
             if id == "main"
-                || b.events.iter().any(|e| e.timeline_id == id)
-                || b.pending.iter().any(|p| p.event.timeline_id == id)
+                || b.events.iter().any(|e| e.on(id))
+                || b.pending.iter().any(|p| p.event.on(id))
             {
                 return Err("仅可删除空的附加时间线".into());
             }
@@ -850,11 +940,50 @@ fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
     let mut result = json!(b);
     result["revision"] = json!(doc::hash(&result));
     result["selected"] = json!(selected);
+    // A 1.8 board could contain both "same" and "before". Keep it
+    // accessible for repair without relaxing validation for new writes.
+    let ordered = b.ordered().unwrap_or_else(|err| {
+        result["orderWarning"] = json!(err);
+        b.events.iter().collect()
+    });
+    let mut orders = BTreeMap::new();
+    for clock in &b.clocks {
+        orders.insert(
+            &clock.id,
+            b.line_order(&clock.id)
+                .unwrap_or_else(|err| {
+                    result["orderWarning"] = json!(err);
+                    b.events.iter().filter(|e| e.on(&clock.id)).collect()
+                })
+                .into_iter()
+                .map(|e| &e.id)
+                .collect::<Vec<_>>(),
+        );
+    }
+    result["lineOrder"] = json!(orders);
     result["projectType"] = json!(memory::Profile::load(c)?.project_type);
-    let mut row = |e: &Event| -> Result<Value> {
+    let times = planning::SimultaneousTimes::new(b);
+    let pending_times = planning::SimultaneousTimes::default();
+    let mut row = |e: &Event, times: &planning::SimultaneousTimes| -> Result<Value> {
         let mut v = json!(e);
         v["revision"] = json!(e.revision());
-        if e.time_conflict(b) {
+        let resolved = times.view(e);
+        v["schedules"] = json!(resolved.slots());
+        if let Some(slots) = v["schedules"].as_array_mut() {
+            for s in slots {
+                if let Some(from) = times.from(e, s["timelineId"].as_str().unwrap_or_default()) {
+                    s["inheritedFrom"] = json!(from);
+                }
+            }
+        }
+        if times.from(e, &e.timeline_id).is_some() {
+            v["start"] = json!(resolved.start);
+            v["at"] = json!(resolved.at);
+            v["sequence"] = json!(resolved.sequence);
+        }
+        v.as_object_mut().unwrap().remove("extraTimes");
+        v.as_object_mut().unwrap().remove("moves");
+        if times.conflict(e) || resolved.time_conflict(b) {
             v["timeConflict"] = json!(true);
         }
         for (i, s) in e.sources.iter().enumerate() {
@@ -865,15 +994,15 @@ fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
         Ok(v)
     };
     result["events"] = Value::Array(
-        b.ordered()?
+        ordered
             .into_iter()
-            .map(&mut row)
+            .map(|e| row(e, &times))
             .collect::<Result<_>>()?,
     );
     result["pending"] = Value::Array(
         b.ordered_pending()
             .into_iter()
-            .map(|p| Ok(json!({"id":p.id,"base":p.base,"event":row(&p.event)?})))
+            .map(|p| Ok(json!({"id":p.id,"base":p.base,"event":row(&p.event, &pending_times)?})))
             .collect::<Result<_>>()?,
     );
     Ok(result)

@@ -1,3 +1,6 @@
+import { PlotBar, PlotManager, EventLibrary, LibraryTabs, Positions } from "./PlotManager";
+import { StoryBoard, Swimlanes } from "./StoryBoard";
+import { PlotTags } from "./EventSchedules";
 import { memo, useState, useRef, useMemo, useEffect, useLayoutEffect } from "react";
 import {
   X,
@@ -10,6 +13,8 @@ import {
   ListOrdered,
   GitCommitVertical,
   Columns3,
+  Library,
+  Rows3,
   Settings2,
   Search,
   RefreshCw,
@@ -24,6 +29,10 @@ import {
 } from "lucide-react";
 import {
   timelineApi,
+  viewEvents,
+  plotIds,
+  schedules,
+  useSlots,
   blank,
   cleanFilter,
   dateLabel,
@@ -50,6 +59,7 @@ import SearchSelect, { documentChoice } from "./SearchSelect";
 import TimelineEditor from "./TimelineEditor";
 import "../styles/memory.css";
 import "../styles/timeline.css";
+import "../styles/planning.css";
 
 type Props = {
   projectId: string;
@@ -67,6 +77,8 @@ type Props = {
 };
 const layouts = [
   ["story", "故事顺序", GitCommitVertical],
+  ["lanes", "剧情线泳道", Rows3],
+  ["library", "事件库", Library],
   ["narrative", "叙述顺序", ListOrdered],
   ["tree", "事件层级", ListTree],
   ["tracks", "参与者对照", Columns3],
@@ -215,9 +227,11 @@ function Details({
   locate,
   source,
   timeLinks = [],
+  jump,
   locateTime,
 }: {
   timeLinks?: Point[];
+  jump?: (id: string) => void;
   locateTime?: Props["locateTime"];
   item: StoryEvent;
   board: Board;
@@ -226,14 +240,11 @@ function Details({
   locate: Props["locate"];
   source?: Occurrence["source"];
 }) {
-  const clock = board.clocks.find((c) => c.id === item.timelineId);
   const find = (id: string) => board.events.find((e) => e.id === id);
   return (
     <div className="tl-detail">
-      <small>
-        {clock?.name}　/　{dateLabel(item, clock)} {item.duration && " · " + item.duration}
-      </small>
       <h2>{item.title}</h2>
+      <Positions board={board} event={item} jump={jump} />
       {item.timeConflict && (
         <small className="tl-alert">日期与关联事件的先后或同时关系不一致，请核对时间。</small>
       )}
@@ -344,6 +355,7 @@ function Timeline(props: Props) {
   const [fault, setFault] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [plotForm, resetPlotForm] = useState(0);
   const [pendingDirect, setPendingDirect] = useState<boolean>();
   const [pendingAnchors, setPendingAnchors] = useState<boolean>();
   const switching = pendingDirect !== undefined || pendingAnchors !== undefined;
@@ -353,7 +365,7 @@ function Timeline(props: Props) {
   const [collapsed, fold] = useState(new Set<string>());
   const [selected, pick] = useState(request.eventId ?? "");
   const [anchor, setAnchor] = useState<Occurrence["source"]>();
-  const [panel, show] = useState<"browse" | "settings" | "pending" | "view">("browse");
+  const [panel, show] = useState<"browse" | "settings" | "pending" | "view" | "plots">("browse");
   const [draft, edit] = useState<StoryEvent | undefined>(
     request.memory || request.selection ? blank("main") : undefined,
   );
@@ -375,6 +387,7 @@ function Timeline(props: Props) {
   const pane = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const reveal = useRef(!!request.eventId);
+  const focusLine = useRef("");
   const returnPoint = useRef<{
     positions: { element: HTMLElement; top: number; left: number }[];
     revisions: Map<string, string>;
@@ -392,25 +405,59 @@ function Timeline(props: Props) {
     return map;
   }, [props.timeChapters]);
   const rows = useMemo(
-    () => timelineRows(data?.events ?? [], filters, layout, docs, collapsed, timeLinks),
+    () =>
+      timelineRows(
+        data ? viewEvents(data, layout, filters) : [],
+        filters,
+        layout,
+        docs,
+        collapsed,
+        timeLinks,
+        data,
+      ),
     [data, filters, layout, docs, collapsed, timeLinks],
   );
+  const libraryScope = useMemo(() => {
+    if (layout !== "library" || !data) return [];
+    const events = viewEvents(data, layout, filters);
+    return ["", "discarded"].flatMap((progress) =>
+      timelineRows(events, { ...filters, progress, range: "" }, layout, docs, collapsed, timeLinks, data).map(
+        (r) => r.event,
+      ),
+    );
+  }, [data, filters, layout, docs, collapsed, timeLinks]);
   // Deep links and edits may point beyond the first rendered page.
   useEffect(() => {
     if (!reveal.current || !selected || panel !== "browse" || draft || layout === "tracks") return;
-    const index = rows.findIndex((r) => r.event.id === selected && (!anchor || r.source === anchor));
+    const onClock =
+      layout === "story" &&
+      focusLine.current &&
+      rows.some((r) => r.event.id === selected && r.event.timelineId === focusLine.current);
+    const index = rows.findIndex(
+      (r) =>
+        r.event.id === selected &&
+        (!onClock || r.event.timelineId === focusLine.current) &&
+        (!anchor || r.source === anchor),
+    );
     if (index >= page) {
       setPage(Math.ceil((index + 1) / 100) * 100);
       return;
     }
     if (index >= 0) {
-      scroll.current?.querySelectorAll(".tl-card")[index]?.scrollIntoView?.({ block: "nearest" });
+      const card = scroll.current?.querySelectorAll(".tl-card")[index];
+      const node = ["story", "library"].includes(layout)
+        ? Array.from(scroll.current?.querySelectorAll<HTMLElement>("[data-event]") ?? []).find(
+            (el) => el.dataset.event === selected && (!onClock || el.dataset.line === focusLine.current),
+          )
+        : card;
+      node?.scrollIntoView?.({ block: "nearest" });
       reveal.current = false;
     }
   }, [selected, panel, draft, layout, rows, page, anchor, more]);
   const candidate = data?.pending.find((p) => p.id === proposal) ?? data?.pending[0];
   const current = panel === "pending" ? candidate?.event : data?.events.find((e) => e.id === selected);
-  const pickEvent = (id: string, source?: Occurrence["source"]) => {
+  const pickEvent = (id: string, source?: Occurrence["source"], line = "") => {
+    focusLine.current = line;
     reveal.current = !!id && layout !== "tracks";
     show("browse");
     pick(id);
@@ -457,6 +504,8 @@ function Timeline(props: Props) {
     edit(
       item ?? {
         ...blank(filters.timelineId),
+        ...(layout === "library" && !filters.timelineId ? useSlots([]) : {}),
+        plotIds: plotIds(filters),
         people: filters.person ? [people.get(filters.person)?.label ?? filters.person] : [],
         participantIds: people.get(filters.person)?.id ? [people.get(filters.person)!.id] : [],
         tags: filters.tag ? [filters.tag] : [],
@@ -569,7 +618,7 @@ function Timeline(props: Props) {
         setSeed(undefined);
         if (
           panel === "pending" ||
-          !timelineRows(b.events, filters, layout, docs, collapsed, timeLinks).some(
+          !timelineRows(viewEvents(b, layout, filters), filters, layout, docs, collapsed, timeLinks, b).some(
             (r) => r.event.id === b.selected,
           )
         ) {
@@ -578,8 +627,28 @@ function Timeline(props: Props) {
           if (b.events.find((e) => e.id === b.selected)?.progress === "discarded")
             filter({ progress: "discarded" });
         }
-        pickEvent(b.selected);
+        const changed = action.event as { schedules?: { timelineId: string; position?: string }[] };
+        pickEvent(
+          b.selected,
+          undefined,
+          changed.schedules?.find((s) => s.position)?.timelineId ?? focusLine.current,
+        );
       }
+      if (action.type === "plot" || action.type === "removePlot") {
+        resetPlotForm((n) => n + 1);
+        setNote(
+          action.type === "plot" ? "已保存剧情线「" + action.name + "」。" : "已删除剧情线，保留所有事件。",
+        );
+        if (action.type === "removePlot")
+          setFilters((f) => ({
+            ...f,
+            plots: plotIds(f)
+              .filter((id) => id !== action.id)
+              .join(","),
+          }));
+      }
+      if (action.type === "batch") setNote("已更新所选事件，原有归属和时间安排均保留。");
+      if (action.type === "detachSame") setNote("已解除此事件的同时关系。");
       if (action.type === "delete") pickEvent("");
       if (action.type === "clock") {
         discard(false);
@@ -650,9 +719,72 @@ function Timeline(props: Props) {
   );
   const clockName = (id: string) => board?.clocks.find((c) => c.id === id);
   const emptyClock =
-    filters.timelineId && !board?.events.some((e) => e.timelineId === filters.timelineId)
+    filters.timelineId &&
+    !board?.events.some((e) => schedules(e).some((s) => s.timelineId === filters.timelineId))
       ? clockName(filters.timelineId)
       : undefined;
+  function renderCard(e: StoryEvent, source?: Occurrence["source"]) {
+    const date = dateLabel(e, clockName(e.timelineId));
+    const chapter = source && docIndex.get(source.documentId)?.title;
+    return (
+      <button
+        className="tl-card"
+        aria-pressed={selected === e.id && (!anchor || source === anchor)}
+        onClick={() => pickEvent(e.id, source, e.timelineId)}
+      >
+        <span className="tl-title">
+          <b>{e.title}</b>
+          <small>{stages[e.progress]}</small>
+        </span>
+        {source && (
+          <strong>
+            <BookOpen size={13} /> {chapter ?? "来源已删除"} · {date}
+          </strong>
+        )}
+        <span className="tl-meta">
+          <PlotTags plots={board?.plots} ids={e.plotIds} />
+          {schedules(e).length > 1 && (
+            <span>
+              <Clock3 size={13} />
+              {schedules(e).length} 条时间线
+            </span>
+          )}
+          {e.importance !== "normal" && <em>{levels[e.importance]}</em>}
+          {!!e.people.length && (
+            <span>
+              <Users size={13} /> {e.people.join("、")}
+            </span>
+          )}
+          {e.place && (
+            <span>
+              <MapPin size={13} /> {e.place}
+            </span>
+          )}
+          {!source && timeLinks.has(e.id) && (
+            <span>
+              <Clock3 size={13} />
+              {timeLinks.get(e.id)!.length} 处时间节点
+            </span>
+          )}
+          {!source && !!e.sources.length && (
+            <span>
+              <BookOpen size={13} /> {e.sources.length} 处原文
+            </span>
+          )}
+          {e.timeConflict && <em className="tl-alert">时间待核对</em>}
+          {(source ? source.state !== "current" : needsReview(e)) && <em className="tl-alert">来源待复核</em>}
+        </span>
+        {(source?.excerpt || e.description) && (
+          <span className="tl-preview">{source?.excerpt || e.description}</span>
+        )}
+      </button>
+    );
+  }
+  function managePlots() {
+    show(panel === "plots" ? "browse" : "plots");
+    pick("");
+    ask("");
+  }
   const previous = board?.events.find((e) => e.id === candidate?.event.id);
   return (
     <dialog
@@ -755,6 +887,11 @@ function Timeline(props: Props) {
           </button>
         </div>
       )}
+      {board?.orderWarning && (
+        <div className="tl-notice" role="alert">
+          原有事件关系冲突，顺序待核对。{board.orderWarning}
+        </div>
+      )}
       {!board && !fault && <p>正在读取事件…</p>}
       {board && (
         <div className="tl-work" inert={switching}>
@@ -777,16 +914,6 @@ function Timeline(props: Props) {
                   </button>
                 ))}
               </div>
-              {panel !== "pending" && (
-                <button
-                  onClick={() => {
-                    show("view");
-                    pick("");
-                  }}
-                >
-                  保存视图
-                </button>
-              )}
             </div>
             {panel !== "pending" && (
               <>
@@ -802,7 +929,7 @@ function Timeline(props: Props) {
                     <Search size={15} />
                     <input
                       type="search"
-                      placeholder="搜索事件、人物或地点"
+                      placeholder="搜索事件、人物、地点、剧情线或时间"
                       value={filters.query}
                       onChange={(e) => filter({ query: e.target.value })}
                     />
@@ -812,6 +939,7 @@ function Timeline(props: Props) {
                     筛选
                   </button>
                 </div>
+                <PlotBar board={board} filters={filters} filter={filter} manage={managePlots} />
                 {more && (
                   <div className="tl-more">
                     <SearchSelect
@@ -845,7 +973,12 @@ function Timeline(props: Props) {
                     {filterOptions(
                       "range",
                       "全部范围",
-                      choices({ unplanned: "未排期", stale: "来源待复核", conflict: "时间待核对" }),
+                      choices({
+                        unplanned: "待安排",
+                        noPlot: "未分配剧情线",
+                        stale: "来源待复核",
+                        conflict: "时间待核对",
+                      }),
                     )}
                   </div>
                 )}
@@ -853,7 +986,7 @@ function Timeline(props: Props) {
                   <small>
                     {layout === "narrative"
                       ? rows.length + " 处原文 · " + (narrativeLabel[board.projectType ?? ""] ?? "按阅读顺序")
-                      : rows.length + " 个事件"}
+                      : new Set(rows.map((r) => r.event.id)).size + " 个事件"}
                   </small>
                   {board.views.map((v) => (
                     <button
@@ -867,8 +1000,20 @@ function Timeline(props: Props) {
                     </button>
                   ))}
                   {Object.values(filters).some(Boolean) && <button onClick={reset}>清除筛选</button>}
+                  <button
+                    className="pl-save-view"
+                    onClick={() => {
+                      show("view");
+                      pick("");
+                    }}
+                  >
+                    保存视图
+                  </button>
                 </div>
               </>
+            )}
+            {layout === "library" && panel !== "pending" && (
+              <LibraryTabs events={libraryScope} filters={filters} change={filter} />
             )}
             <div className="tl-scroll" ref={scroll}>
               {panel === "pending" ? (
@@ -973,6 +1118,34 @@ function Timeline(props: Props) {
                     </button>
                   )}
                 </div>
+              ) : layout === "story" ? (
+                <StoryBoard
+                  board={board}
+                  events={rows.slice(0, page).map((r) => r.event)}
+                  selected={selected}
+                  start={start}
+                  plots={plotIds(filters)}
+                  save={save}
+                  card={renderCard}
+                />
+              ) : layout === "library" ? (
+                <EventLibrary
+                  key={board.revision + JSON.stringify(filters)}
+                  board={board}
+                  events={rows.slice(0, page).map((r) => r.event)}
+                  selected={selected}
+                  pick={pickEvent}
+                  save={save}
+                />
+              ) : layout === "lanes" ? (
+                <Swimlanes
+                  board={board}
+                  events={rows.slice(0, page).map((r) => r.event)}
+                  selected={selected}
+                  pick={(id, line) => pickEvent(id, undefined, line)}
+                  plots={plotIds(filters)}
+                  manage={managePlots}
+                />
               ) : layout === "tracks" ? (
                 <Tracks
                   docs={docs}
@@ -984,16 +1157,8 @@ function Timeline(props: Props) {
               ) : (
                 rows.slice(0, page).map(({ event: e, depth, source, children }, i) => {
                   const date = dateLabel(e, clockName(e.timelineId));
-                  const group = layout === "story" && rows[i - 1]?.event.timelineId !== e.timelineId;
-                  const chapter = source && docs.find((d) => d.id === source.documentId)?.title;
                   return (
                     <div key={e.id + "-" + i}>
-                      {group && (
-                        <div className="tl-group">
-                          {clockName(e.timelineId)?.name}
-                          <small>{modes[clockName(e.timelineId)!.mode]}</small>
-                        </div>
-                      )}
                       <div
                         className={"tl-row is-" + e.importance}
                         style={{ paddingLeft: Math.min(depth, 6) * 17 }}
@@ -1015,52 +1180,7 @@ function Timeline(props: Props) {
                             <i />
                           )}
                         </div>
-                        <button
-                          className="tl-card"
-                          aria-pressed={selected === e.id && (!anchor || source === anchor)}
-                          onClick={() => pickEvent(e.id, source)}
-                        >
-                          <span className="tl-title">
-                            <b>{e.title}</b>
-                            <small>{stages[e.progress]}</small>
-                          </span>
-                          {source && (
-                            <strong>
-                              <BookOpen size={13} /> {chapter ?? "来源已删除"} · {date}
-                            </strong>
-                          )}
-                          <span className="tl-meta">
-                            {e.importance !== "normal" && <em>{levels[e.importance]}</em>}
-                            {!!e.people.length && (
-                              <span>
-                                <Users size={13} /> {e.people.join("、")}
-                              </span>
-                            )}
-                            {e.place && (
-                              <span>
-                                <MapPin size={13} /> {e.place}
-                              </span>
-                            )}
-                            {!source && timeLinks.has(e.id) && (
-                              <span>
-                                <Clock3 size={13} />
-                                {timeLinks.get(e.id)!.length} 处时间节点
-                              </span>
-                            )}
-                            {!source && !!e.sources.length && (
-                              <span>
-                                <BookOpen size={13} /> {e.sources.length} 处原文
-                              </span>
-                            )}
-                            {e.timeConflict && <em className="tl-alert">时间待核对</em>}
-                            {(source ? source.state !== "current" : needsReview(e)) && (
-                              <em className="tl-alert">来源待复核</em>
-                            )}
-                          </span>
-                          {(source?.excerpt || e.description) && (
-                            <span className="tl-preview">{source?.excerpt || e.description}</span>
-                          )}
-                        </button>
+                        {renderCard(e, source)}
                       </div>
                     </div>
                   );
@@ -1097,6 +1217,19 @@ function Timeline(props: Props) {
                   ...(clock.periods && { periods: clock.periods.map((s) => s.trim()).filter(Boolean) }),
                 })
               }
+            />
+          )}
+          {panel === "plots" && !draft && !clock && (
+            <PlotManager
+              key={plotForm}
+              board={board}
+              save={save}
+              busy={busy}
+              close={() => show("browse")}
+              select={(id) => {
+                setLayout("story");
+                filter({ ...cleanFilter, plots: id });
+              }}
             />
           )}
           {(draft || panel === "settings" || panel === "view" || current) && (
@@ -1147,8 +1280,12 @@ function Timeline(props: Props) {
                     {panel === "settings" ? (
                       <>
                         {board.clocks.map((c) => {
-                          const count = board.events.filter((e) => e.timelineId === c.id).length;
-                          const pending = board.pending.filter((p) => p.event.timelineId === c.id).length;
+                          const count = board.events.filter((e) =>
+                            schedules(e).some((s) => s.timelineId === c.id),
+                          ).length;
+                          const pending = board.pending.filter((p) =>
+                            schedules(p.event).some((s) => s.timelineId === c.id),
+                          ).length;
                           const removable = c.id !== "main" && !count && !pending;
                           return (
                             <div className="tl-clock-row" key={c.id}>
@@ -1260,6 +1397,14 @@ function Timeline(props: Props) {
                           <Details
                             board={board}
                             item={current}
+                            jump={
+                              panel === "browse"
+                                ? (id) => {
+                                    openClock(id);
+                                    pickEvent(current.id, undefined, id);
+                                  }
+                                : undefined
+                            }
                             docs={docs}
                             source={anchor}
                             timeLinks={panel === "browse" ? timeLinks.get(current.id) : undefined}
@@ -1270,6 +1415,15 @@ function Timeline(props: Props) {
                             select={pickEvent}
                             locate={locate}
                           />
+                          {panel === "browse" &&
+                            (current.relations.some((r) => r.kind === "same") ||
+                              board.events.some((e) =>
+                                e.relations.some((r) => r.kind === "same" && r.target === current.id),
+                              )) && (
+                              <button onClick={() => save({ type: "detachSame", id: current.id })}>
+                                单独解除同时关系
+                              </button>
+                            )}
                           {panel === "browse" &&
                             (deleting === current.id ? (
                               <div className="tl-notice">
@@ -1283,7 +1437,12 @@ function Timeline(props: Props) {
                               <div className="tl-line">
                                 <button
                                   onClick={() =>
-                                    start({ ...blank(current.timelineId), parentId: current.id })
+                                    start({
+                                      ...blank(focusLine.current || filters.timelineId || current.timelineId),
+                                      ...(!schedules(current).length ? useSlots([]) : {}),
+                                      parentId: current.id,
+                                      plotIds: current.plotIds ?? plotIds(filters),
+                                    })
                                   }
                                 >
                                   ＋ 添加子事件

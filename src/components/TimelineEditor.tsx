@@ -4,11 +4,11 @@ import { typePalette } from "../lib/settings";
 import { choices } from "./EventEditor";
 
 const examples: Record<Clock["mode"], string> = {
-  free: "如「入夜后」。按排序序号排列。",
+  free: "如「入夜后」。可拖动事件调整顺序。",
   date: "例如 2026-05-01。事件按公历日期排列。",
   day: "例如第 1 天、第 30 天。填写整数，按天数排列。",
-  custom: "例如「星历三年 · 初夏」。用排序序号安排先后。",
-  order: "只用排序序号安排先后，无需填写日期。",
+  custom: "例如「星历三年 · 初夏」。可指定前后位置。",
+  order: "直接安排事件先后，无需填写日期。",
 };
 
 type Props = {

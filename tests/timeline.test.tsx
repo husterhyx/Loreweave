@@ -331,7 +331,9 @@ it("creates from the toolbar and starts the first event on the new line without 
   vi.mocked(timelineApi.save).mockResolvedValueOnce(withNewClock);
   show();
   fireEvent.click(await screen.findByText("叙述顺序"));
-  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物或地点"), { target: { value: "阿棠" } });
+  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物、地点、剧情线或时间"), {
+    target: { value: "阿棠" },
+  });
   fireEvent.click(screen.getByRole("button", { name: "新建时间线" }));
   expect(document.activeElement).toBe(screen.getByLabelText("时间线名称"));
   changeClock(" 旅店 ");
@@ -343,7 +345,9 @@ it("creates from the toolbar and starts the first event on the new line without 
   expect(await screen.findByText("「旧港」还没有事件")).toBeTruthy();
   expect(timelineApi.save).toHaveBeenCalledWith("p", "v", { type: "clock", name: "旧港", mode: "free" });
   expect((screen.getByLabelText("全部时间线") as HTMLSelectElement).value).toBe("past");
-  expect((screen.getByPlaceholderText("搜索事件、人物或地点") as HTMLInputElement).value).toBe("");
+  expect((screen.getByPlaceholderText("搜索事件、人物、地点、剧情线或时间") as HTMLInputElement).value).toBe(
+    "",
+  );
   fireEvent.click(screen.getAllByText("新建事件").at(-1)!);
   expect((screen.getByLabelText("所属时间线") as HTMLSelectElement).value).toBe("past");
 });
@@ -537,7 +541,9 @@ it("returns to the same occurrence, filters and both scroll positions without re
   fireEvent.click(await screen.findByText("叙述顺序"));
   fireEvent.click(screen.getByText("筛选"));
   fireEvent.change(screen.getByLabelText("全部参与者"), { target: { value: "小禾" } });
-  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物或地点"), { target: { value: "离开" } });
+  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物、地点、剧情线或时间"), {
+    target: { value: "离开" },
+  });
   fireEvent.click(screen.getByText("她挥挥手"));
   const dialog = screen.getByRole<HTMLDialogElement>("dialog");
   const list = dialog.querySelector<HTMLElement>(".tl-scroll")!;
@@ -625,7 +631,9 @@ it("resumes the most recent reading position after repeated close, Escape and so
   const resume = showWithResume();
   fireEvent.click(await screen.findByText("叙述顺序"));
   fireEvent.change(screen.getByLabelText("全部时间线"), { target: { value: "main" } });
-  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物或地点"), { target: { value: "阿棠" } });
+  fireEvent.change(screen.getByPlaceholderText("搜索事件、人物、地点、剧情线或时间"), {
+    target: { value: "阿棠" },
+  });
   fireEvent.click(screen.getByText("她挥挥手"));
   const dialog = screen.getByRole<HTMLDialogElement>("dialog");
   const list = dialog.querySelector<HTMLElement>(".tl-scroll")!;
@@ -1011,4 +1019,246 @@ it("lists events linked only by time markers and jumps separately from sources",
   expect(locateTime).toHaveBeenCalledWith(chapters.get("a")!.points[0]);
   expect(close).toHaveBeenCalledTimes(1);
   expect(locate).not.toHaveBeenCalled();
+});
+
+function plannedBoard(): Board {
+  const later = {
+    ...event,
+    id: "late",
+    title: "航海日志",
+    start: "62",
+    plotIds: ["sea"],
+    schedules: [
+      { timelineId: "main", start: "62", end: "", duration: "" },
+      { timelineId: "past", start: "", end: "", duration: "" },
+    ],
+  };
+  const shared = {
+    ...event,
+    plotIds: ["tower", "sea"],
+    schedules: [
+      { timelineId: "main", start: "60", end: "", duration: "" },
+      { timelineId: "past", start: "入夜后", end: "", duration: "" },
+    ],
+  };
+  const same = {
+    ...event,
+    id: "flag",
+    title: "升旗",
+    plotIds: ["tower"],
+    relations: [{ kind: "same" as const, target: "x" }],
+  };
+  return {
+    ...withNewClock,
+    events: [shared, same, later],
+    plots: [
+      { name: "船队线", id: "sea", group: "主线", color: "teal", description: "" },
+      { name: "灯塔线", id: "tower", group: "主线", color: "violet", description: "" },
+    ],
+  };
+}
+it("shows simultaneous events on one node, shares lane selection and preserves the plotted event", async () => {
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(plannedBoard());
+  show();
+  const row = (await screen.findByText(/同时发生 · 2/)).closest(".tl-row")!;
+  expect(row.querySelectorAll(".tl-card")).toHaveLength(2);
+  expect(screen.getByText(/待安排 · 1/)).toBeTruthy();
+  fireEvent.click(screen.getByText("剧情线泳道"));
+  const table = screen.getByRole("table", { name: "旅店 · 剧情线泳道" });
+  const forks = within(table).getAllByText("阿棠离开");
+  expect(forks).toHaveLength(2);
+  fireEvent.click(forks[0]);
+  expect(table.querySelectorAll("button[aria-pressed=true]")).toHaveLength(2);
+  expect(document.querySelector(".pl-positions")?.textContent).toContain("入夜后");
+  fireEvent.click(screen.getByText("单独解除同时关系"));
+  await waitFor(() =>
+    expect(timelineApi.save).toHaveBeenCalledWith("p", "v2", { type: "detachSame", id: "x" }),
+  );
+});
+it("allows an event to exist without a timeline and batches only checked library items", async () => {
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(plannedBoard());
+  vi.mocked(timelineApi.save).mockResolvedValueOnce({ ...plannedBoard(), revision: "3" });
+  show();
+  fireEvent.click(await screen.findByText("事件库"));
+  expect(document.querySelectorAll(".pl-library-row")).toHaveLength(3);
+  fireEvent.click(screen.getByRole("button", { name: /待安排 1/ }));
+  expect(document.querySelectorAll(".pl-library-row")).toHaveLength(1);
+  fireEvent.click(screen.getByLabelText("选择「航海日志」"));
+  fireEvent.change(screen.getByLabelText("批量目标"), { target: { value: "tower" } });
+  fireEvent.click(screen.getByText("应用"));
+  await waitFor(() =>
+    expect(timelineApi.save).toHaveBeenCalledWith("p", "v2", {
+      type: "batch",
+      kind: "plot",
+      target: "tower",
+      ids: ["late"],
+    }),
+  );
+  fireEvent.click(screen.getByText("新建事件"));
+  fireEvent.change(screen.getByLabelText("事件名称"), { target: { value: "灵感" } });
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(timelineApi.save).mock.calls[1][2].event).toMatchObject({ title: "灵感", schedules: [] });
+});
+it("edits each schedule independently and strips internal sort keys", async () => {
+  const b = plannedBoard();
+  b.events[0].schedules![1].sequence = 2048;
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(b);
+  show();
+  fireEvent.click((await screen.findAllByText("阿棠离开"))[1]);
+  fireEvent.click(screen.getByText("编辑"));
+  expect(screen.queryByText("排序序号")).toBeNull();
+  fireEvent.change(screen.getByDisplayValue("入夜后"), { target: { value: "黎明前" } });
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalled());
+  const savedEvent = vi.mocked(timelineApi.save).mock.calls[0][2].event as StoryEvent;
+  expect(savedEvent.schedules).toEqual([
+    { timelineId: "main", start: "60", end: "", duration: "" },
+    { timelineId: "past", start: "黎明前", end: "", duration: "" },
+  ]);
+  expect(savedEvent.plotIds).toEqual(["tower", "sea"]);
+});
+it("inserts in a gap without adding an implicit relationship and can opt into one", async () => {
+  show();
+  fireEvent.click(await screen.findByLabelText("在「阿棠离开」之前新建事件"));
+  fireEvent.change(screen.getByLabelText("事件名称"), { target: { value: "来信" } });
+  expect(screen.getByDisplayValue("60")).toBeTruthy();
+  const check = screen.getByLabelText(/同时建立/) as HTMLInputElement;
+  expect(check.checked).toBe(false);
+  fireEvent.click(check);
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
+    title: "来信",
+    schedules: [{ timelineId: "main", start: "60", position: "before", relativeTo: "x" }],
+    relations: [{ kind: "before", target: "x" }],
+  });
+});
+it("asks before dragging a dated event to another day and preserves its other schedule", async () => {
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(plannedBoard());
+  show();
+  const target = (await screen.findAllByLabelText("在「阿棠离开」之前新建事件"))[0];
+  const item = document.querySelector(".pl-tile[data-event=late][data-line=main]")!;
+  const dataTransfer = { setData: vi.fn() };
+  fireEvent.dragStart(item, { dataTransfer });
+  fireEvent.dragOver(target, { dataTransfer });
+  fireEvent.drop(target, { dataTransfer });
+  expect(timelineApi.save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("确认移动"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
+    eventId: "late",
+    schedules: [
+      { timelineId: "main", start: "60", position: "before", relativeTo: "x" },
+      { timelineId: "past", start: "" },
+    ],
+  });
+});
+it("creates a grouped colored plot, filters by multiple plots and seeds new events", async () => {
+  const b = plannedBoard();
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(b);
+  vi.mocked(timelineApi.save).mockResolvedValueOnce({ ...b, revision: "3" });
+  show();
+  fireEvent.click(await screen.findByText("剧情线"));
+  fireEvent.change(screen.getByLabelText("剧情线名称"), { target: { value: "追查旧案" } });
+  fireEvent.change(screen.getByLabelText("分组"), { target: { value: "支线" } });
+  fireEvent.change(screen.getByLabelText("颜色"), { target: { value: "blue" } });
+  fireEvent.click(screen.getByText("创建剧情线"));
+  await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
+  expect(timelineApi.save).toHaveBeenCalledWith(
+    "p",
+    "v2",
+    expect.objectContaining({ type: "plot", name: "追查旧案", group: "支线", color: "blue" }),
+  );
+  fireEvent.click(screen.getByLabelText("关闭剧情线管理"));
+  const bar = within(document.querySelector(".pl-filter")! as HTMLElement);
+  fireEvent.click(bar.getByText("灯塔线"));
+  expect(screen.queryByText("航海日志")).toBeNull();
+  fireEvent.click(bar.getByText("船队线"));
+  expect(screen.getAllByText("航海日志")).toHaveLength(2);
+  fireEvent.click(screen.getByText("新建事件"));
+  expect(screen.getByLabelText("移除剧情线 灯塔线")).toBeTruthy();
+  expect(screen.getByLabelText("移除剧情线 船队线")).toBeTruthy();
+});
+
+it("clears only the draft placement constraint when the author chooses a different position", async () => {
+  show();
+  fireEvent.click(await screen.findByLabelText("在「阿棠离开」之前新建事件"));
+  fireEvent.change(screen.getByLabelText("事件名称"), { target: { value: "来信" } });
+  fireEvent.click(screen.getByLabelText(/同时建立/));
+  fireEvent.change(screen.getByLabelText("同日位置"), { target: { value: "last" } });
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalled());
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2].event).toMatchObject({
+    schedules: [{ position: "last" }],
+    relations: [],
+  });
+});
+it("scopes the waiting count to the selected clock and keeps simultaneous waiting cards together", async () => {
+  const b = plannedBoard();
+  b.events.push({
+    ...event,
+    id: "dusk",
+    title: "退潮",
+    start: "",
+    schedules: [{ timelineId: "past", start: "", end: "", duration: "" }],
+    relations: [{ kind: "same", target: "late" }],
+  });
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(b);
+  show();
+  const waiting = (await screen.findByText(/待安排 · 2/)).closest("details")!;
+  expect(waiting.querySelectorAll(".pl-unplaced .tl-card")).toHaveLength(2);
+  fireEvent.click(screen.getByText("事件库"));
+  fireEvent.change(screen.getByLabelText("全部时间线"), { target: { value: "main" } });
+  expect(screen.getByRole("button", { name: /待安排 0/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /全部事件 3/ })).toBeTruthy();
+});
+
+it("explains inherited group time, keeps it dynamic on edit and confirms explicit detachment", async () => {
+  const b = plannedBoard();
+  const flag = b.events[1];
+  flag.schedules = [
+    { timelineId: "main", start: "60", at: "20:00", duration: "", end: "", inheritedFrom: "x" },
+  ];
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(b);
+  show();
+  fireEvent.click(await screen.findByText("升旗"));
+  expect(screen.getByText("随「阿棠离开」同时发生")).toBeTruthy();
+  expect(eventInput(flag).schedules).toEqual([
+    { timelineId: "main", start: "", at: "", duration: "", end: "" },
+  ]);
+  fireEvent.click(screen.getByText("编辑"));
+  const select = screen.getByLabelText("同日位置");
+  fireEvent.change(select, { target: { value: "waiting" } });
+  expect(screen.getByText("解除同时关系并移至待安排？")).toBeTruthy();
+  expect((screen.getByText("保存事件") as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByText("保留同时关系"));
+  expect((select as HTMLSelectElement).value).toBe("");
+  expect(timelineApi.save).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: "waiting" } });
+  fireEvent.click(screen.getByText("解除并移至待安排"));
+  expect(timelineApi.save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("保存事件"));
+  await waitFor(() => expect(timelineApi.save).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(timelineApi.save).mock.calls[0][2]).toMatchObject({
+    detachSame: true,
+    event: { eventId: "flag", relations: [], schedules: [{ timelineId: "main", position: "waiting" }] },
+  });
+});
+it("searches by plot, group, clock and local time in the event library", async () => {
+  const b = plannedBoard();
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(b);
+  show();
+  fireEvent.click(await screen.findByText("事件库"));
+  const search = screen.getByPlaceholderText("搜索事件、人物、地点、剧情线或时间");
+  for (const [term, count] of [
+    ["灯塔线", 2],
+    ["主线", 3],
+    ["旅店", 3],
+    ["入夜后", 1],
+    ["第 62 天", 1],
+  ] as const) {
+    fireEvent.change(search, { target: { value: term } });
+    expect(document.querySelectorAll(".pl-library-row")).toHaveLength(count);
+  }
 });

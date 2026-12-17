@@ -420,7 +420,7 @@ impl ServerHandler for McpServer {
                     if let Some(app) = app {
                         let _ = app.emit(
                             "loreweave-mcp-changed",
-                            json!({"projectId":args["projectId"],"timelineOnly":name == "propose_events" || (name=="propose_time_anchors" && r.as_ref().is_ok_and(|v|v["time"]["status"]=="candidate")),"memoryOnly":name == "propose_memory","reviewOnly":name == "submit_review"}),
+                            json!({"projectId":args["projectId"],"timelineOnly":matches!(name.as_str(),"propose_events"|"manage_timeline") || (name=="propose_time_anchors" && r.as_ref().is_ok_and(|v|v["time"]["status"]=="candidate")),"memoryOnly":name == "propose_memory","reviewOnly":name == "submit_review"}),
                         );
                     }
                 }
@@ -477,9 +477,9 @@ pub fn exercise_http(project_id: &str) {
         let tools:Value=send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).send().await.unwrap().json().await.unwrap();let advertised=tools["result"]["tools"].as_array().unwrap();
         let status = mcp_status().unwrap();
         assert_eq!(info["result"]["serverInfo"]["version"], status["serverVersion"]);
-        assert_eq!(advertised.len(), 39);
+        assert_eq!(advertised.len(), 40);
         assert_eq!(status["tools"], json!(advertised.iter().map(|t| &t["name"]).collect::<Vec<_>>()));
-        for name in ["list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory","list_reviews","get_review_context","submit_review","list_events","get_timeline","propose_events","propose_time_anchors"] {
+        for name in ["list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory","list_reviews","get_review_context","submit_review","list_events","get_timeline","propose_events","propose_time_anchors","manage_timeline"] {
             let tool=advertised.iter().find(|t| t["name"]==name).expect(name);
             assert_eq!(tool["annotations"]["readOnlyHint"],!crate::mcp_service::is_write(name));
         }

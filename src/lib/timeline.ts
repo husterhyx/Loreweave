@@ -12,8 +12,8 @@ export const levels = { core: "核心事件", major: "重要事件", normal: "�
 export const stages = { idea: "构思中", planned: "已确定", written: "已写入正文", discarded: "已废弃" };
 export const roles = { primary: "主要来源", recall: "回忆", mention: "提及", note: "补充说明" };
 export const links = {
-  before: "发生在此事之前",
-  after: "发生在此事之后",
+  before: "必须早于",
+  after: "必须晚于",
   same: "同时发生",
   parallel: "跨线对应",
   causes: "导致此事发生",
@@ -33,7 +33,25 @@ export type Anchor = {
   state?: "current" | "missing" | "stale";
   position?: number | null;
 };
+export type Plot = { id: string; name: string; description: string; group: string; color: string };
+export type Schedule = {
+  timelineId: string;
+  start: string;
+  end: string;
+  at?: string;
+  duration: string;
+  rank?: number | null;
+  sequence?: number | null;
+  position?: "before" | "after" | "first" | "last" | "waiting";
+  relativeTo?: string;
+  inheritedFrom?: string;
+  detachSame?: boolean;
+};
 export type StoryEvent = {
+  schedules?: Schedule[];
+  plotIds?: string[];
+  sequence?: number | null;
+  at?: string;
   timeConflict?: boolean;
   id: string;
   revision: string;
@@ -59,6 +77,7 @@ export type StoryEvent = {
   memoryIds: string[];
 };
 export const cleanFilter = {
+  plots: "",
   timelineId: "",
   person: "",
   query: "",
@@ -70,6 +89,9 @@ export const cleanFilter = {
 };
 export type Filters = typeof cleanFilter;
 export type Board = {
+  orderWarning?: string;
+  plots?: Plot[];
+  lineOrder?: Record<string, string[]>;
   projectType?: string;
   revision: string;
   selected: string;
@@ -138,6 +160,15 @@ export function eventInput(e: StoryEvent) {
     sources,
   } = e;
   return {
+    ...(e.schedules
+      ? {
+          schedules: e.schedules.map(({ sequence, rank, inheritedFrom, detachSame, ...s }) => {
+            // Display-only time must not become an explicit date on a title edit.
+            return inheritedFrom && !s.position ? { ...s, start: "", at: "" } : s;
+          }),
+        }
+      : {}),
+    ...(e.plotIds ? { plotIds: e.plotIds } : {}),
     ...(id ? { eventId: id, expectedRevision: revision } : {}),
     title,
     description,
@@ -184,11 +215,91 @@ export function blank(timelineId: string): StoryEvent {
     memoryIds: [],
   };
 }
-export const unscheduled = (e: StoryEvent) => !e.start && e.rank == null;
-export function dateLabel(e: StoryEvent, clock?: Clock) {
+export const unscheduled = (e: Schedule) =>
+  e.position === "waiting" || (!e.start && e.rank == null && e.sequence == null && !e.position);
+export function schedules(e: StoryEvent): Schedule[] {
+  if (e.schedules) return e.schedules;
+  const { timelineId, start, end, at, duration, rank, sequence } = e;
+  return timelineId ? [{ timelineId, start, end, duration, at, rank, sequence }] : [];
+}
+export const vacant = (timelineId: string): Schedule => ({ timelineId, start: "", end: "", duration: "" });
+export function useSlots(slots: Schedule[]): Partial<StoryEvent> {
+  const s = slots[0] ?? vacant("");
+  return {
+    schedules: slots,
+    timelineId: s.timelineId,
+    start: s.start,
+    end: s.end,
+    duration: s.duration,
+    rank: s.rank ?? null,
+    at: s.at,
+    sequence: s.sequence,
+  };
+}
+export function onLine(e: StoryEvent, line: string): StoryEvent | undefined {
+  if (!e.schedules) return e.timelineId === line ? e : undefined;
+  const s = e.schedules.find((s) => s.timelineId === line);
+  return s ? { ...e, ...s, rank: s.rank ?? null, at: s.at, sequence: s.sequence } : undefined;
+}
+const projected = new WeakMap<Board, Map<string, StoryEvent[]>>();
+export function lineEvents(b: Board, line: string) {
+  let byLine = projected.get(b);
+  if (!byLine) {
+    byLine = new Map();
+    projected.set(b, byLine);
+  }
+  const cached = byLine.get(line);
+  if (cached) return cached;
+  const order = b.lineOrder?.[line];
+  const index = new Map(order?.map((id, i) => [id, i]));
+  const events = b.events.flatMap((e) => onLine(e, line) ?? []);
+  if (order) events.sort((a, b) => (index.get(a.id) ?? Infinity) - (index.get(b.id) ?? Infinity));
+  byLine.set(line, events);
+  return events;
+}
+export function viewEvents(b: Board, layout: string, filter: Filters) {
+  if (["story", "tracks", "lanes"].includes(layout)) {
+    const all = b.clocks
+      .filter((c) => !filter.timelineId || c.id === filter.timelineId)
+      .flatMap((c) => lineEvents(b, c.id));
+    if (!filter.timelineId && layout === "story") all.push(...b.events.filter((e) => !schedules(e).length));
+    return all;
+  }
+  return filter.timelineId ? lineEvents(b, filter.timelineId) : b.events;
+}
+export function simultaneous(events: StoryEvent[]) {
+  const links = new Map<string, string[]>();
+  const groups = new Map<string, string[]>();
+  for (const e of events) links.set(e.id, []);
+  for (const e of events)
+    for (const r of e.relations)
+      if (r.kind === "same" && links.has(r.target)) {
+        links.get(e.id)!.push(r.target);
+        links.get(r.target)!.push(e.id);
+      }
+  for (const e of events) {
+    if (groups.has(e.id)) continue;
+    const group = [e.id];
+    groups.set(e.id, group);
+    for (let i = 0; i < group.length; i++)
+      for (const id of links.get(group[i])!)
+        if (!groups.has(id)) {
+          group.push(id);
+          groups.set(id, group);
+        }
+  }
+  return groups;
+}
+export function plotIds(f: Filters) {
+  return f.plots?.split(",").filter(Boolean) ?? [];
+}
+export const hasWaiting = (e: StoryEvent) => !schedules(e).length || schedules(e).some(unscheduled);
+
+export function dateLabel(e: Schedule, clock?: Clock) {
   const fmt = (v: string) => (clock?.mode === "day" ? "第 " + v + " 天" : v);
   return (
-    (e.start ? fmt(e.start) : e.rank != null ? "顺序 " + e.rank : "未排期") +
+    (e.start ? fmt(e.start) : unscheduled(e) ? "待安排" : "已安排") +
+    (e.at ? " · " + e.at : "") +
     (e.end ? " – " + fmt(e.end) : "")
   );
 }
@@ -210,13 +321,36 @@ export function timelineRows(
   docs: ProjectDocument[],
   collapsed: Set<string>,
   timeLinks?: ReadonlyMap<string, readonly { docId: string }[]>,
+  board?: Board,
 ): Occurrence[] {
   const byId = new Map(docs.map((d) => [d.id, d]));
   const doc = byId.get(f.documentId);
   const q = f.query.trim().toLowerCase();
+  const wanted = plotIds(f);
+  const plotNames = new Map(board?.plots?.map((p) => [p.id, [p.name, p.group]]));
+  const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
+  function planTerms(e: StoryEvent) {
+    const slots = ["story", "tracks", "lanes"].includes(layout) || f.timelineId ? [e] : schedules(e);
+    return [
+      ...(e.plotIds ?? []).flatMap((id) => plotNames.get(id) ?? []),
+      ...slots.flatMap((s) => {
+        const c = clocks.get(s.timelineId);
+        return [
+          c?.name ?? "",
+          s.start,
+          s.end,
+          s.at ?? "",
+          s.duration,
+          dateLabel(s, c),
+          c?.mode === "day" ? "第" + s.start + "天" : "",
+        ];
+      }),
+    ];
+  }
   const matches = events.filter(
     (e) =>
       (!f.timelineId || f.timelineId === e.timelineId) &&
+      (!wanted.length || wanted.some((id) => e.plotIds?.includes(id))) &&
       (!f.person ||
         actors(e, byId).some((a) => a.key === f.person) ||
         (!f.person.startsWith("id:") && e.people.includes(f.person))) &&
@@ -231,6 +365,7 @@ export function timelineRows(
           e.place,
           ...e.tags,
           ...e.people,
+          ...planTerms(e),
           ...[...(e.participantIds ?? []), e.placeId ?? ""].flatMap((id) => {
             const d = byId.get(id);
             return d ? [d.title, ...(d.setting?.aliases.map((a) => a.name) ?? [])] : [];
@@ -247,10 +382,14 @@ export function timelineRows(
           e.people.some((n, i) => !e.participantIds?.[i] && n === doc.title))) &&
       (!f.range ||
         (f.range === "unplanned"
-          ? unscheduled(e)
-          : f.range === "conflict"
-            ? e.timeConflict
-            : needsReview(e))),
+          ? layout === "library" && !f.timelineId
+            ? hasWaiting(e)
+            : unscheduled(e)
+          : f.range === "noPlot"
+            ? !e.plotIds?.length
+            : f.range === "conflict"
+              ? e.timeConflict
+              : needsReview(e))),
   );
   if (layout === "narrative") {
     const idx = new Map(docs.map((d, i) => [d.id, i]));

@@ -73,6 +73,7 @@ export default function SettingCard({
           ) : (
             <small>暂无可确认的此前经历</small>
           )}
+          {!!history.conflicts && <small>部分经历的时间依据不一致，已暂时隐藏。</small>}
           <small>通用资料</small>
         </div>
       )}

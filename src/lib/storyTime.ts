@@ -1,4 +1,12 @@
-import { dateLabel, type Board, type Clock, type StoryEvent } from "./timeline";
+import {
+  lineEvents,
+  onLine,
+  simultaneous,
+  dateLabel,
+  type Board,
+  type Clock,
+  type StoryEvent,
+} from "./timeline";
 import type { JSONContent } from "@tiptap/core";
 
 export const phases = { before: "发生前", during: "进行中", after: "发生后" };
@@ -51,7 +59,7 @@ export function validValue(mode: Clock["mode"], value: string) {
 }
 export function eventTime(e: StoryEvent, c: Clock, phase: keyof typeof phases) {
   const date = dateLabel(e, c);
-  return (date === "未排期" ? "" : date + " · ") + e.title + " · " + phases[phase];
+  return (date === "待安排" || date === "已安排" ? "" : date + " · ") + e.title + " · " + phases[phase];
 }
 export function stampLabel(s: Stamp) {
   return s.endOf
@@ -106,7 +114,8 @@ export function storyTime(docs: Body[], board?: Board) {
     for (const { pos, stamp: s } of marks) {
       const line = s.timelineId,
         clock = clocks.get(line),
-        event = s.eventId ? events.get(s.eventId) : undefined;
+        original = s.eventId ? events.get(s.eventId) : undefined,
+        event = original ? onLine(original, line) : undefined;
       const p: Point = {
         stamp: s,
         pos,
@@ -167,44 +176,75 @@ export function timesAt(chapter: Chapter | undefined, pos: number): Times {
   const l = timeIndex(chapter, pos);
   return l ? chapter.states[l - 1] : chapter.initial;
 }
+// A second clock can confirm or contradict a past experience. Never infer
+// chronology from the visual order of two unplaced, simultaneous or tied items.
+function evidence(board: Board, times: Times, settingId: string, primary = "") {
+  const past = new Map<string, StoryEvent>(),
+    blocked = new Set<string>(),
+    uncertain = new Set<string>();
+  for (const [line, { point }] of [...times].sort(
+    ([a], [b]) => Number(b === primary) - Number(a === primary),
+  )) {
+    const a = point.stamp,
+      events = lineEvents(board, line);
+    const ref = a.eventId ? events.find((e) => e.id === a.eventId) : undefined;
+    const mode = board.clocks.find((c) => c.id === line)?.mode;
+    const groups = ref ? simultaneous(events) : undefined;
+    const value = ref ? ref.start : a.value;
+    const when = a.detail || ref?.at;
+    const refIndex = ref ? events.indexOf(ref) : -1;
+    for (const [index, e] of events.entries()) {
+      if (
+        e.progress === "discarded" ||
+        !(
+          e.placeId === settingId ||
+          e.participantIds?.includes(settingId) ||
+          e.documentIds.includes(settingId)
+        )
+      )
+        continue;
+      let prior: boolean | undefined;
+      if (board.orderWarning || point.warning || ref?.timeConflict || e.timeConflict) {
+        uncertain.add(e.id);
+        continue;
+      }
+      if (ref && groups?.get(ref.id) === groups?.get(e.id)) prior = a.phase === "after";
+      else if (
+        ref?.relations.some((r) => r.target === e.id && r.kind === "after") ||
+        e.relations.some((r) => r.target === ref?.id && r.kind === "before")
+      )
+        prior = true;
+      else if (
+        ref?.relations.some((r) => r.target === e.id && r.kind === "before") ||
+        e.relations.some((r) => r.target === ref?.id && r.kind === "after")
+      )
+        prior = false;
+      else if ((mode === "day" || mode === "date") && value && e.start) {
+        const n = (s: string) => (mode === "day" ? Number(s) : Date.parse(s));
+        if (n(e.end || e.start) < n(value)) prior = true;
+        else if (n(e.start) > n(value) || (e.end && n(e.end) >= n(value))) prior = false;
+        else if (e.at && when && /^\d\d:\d\d$/.test(when)) prior = e.at < when;
+      } else if (mode === "order" && !ref && e.rank != null) prior = e.rank < Number(value);
+      else if (mode === "order" && ref) {
+        const order = e.sequence ?? e.rank,
+          reference = ref.sequence ?? ref.rank;
+        if (order != null && reference != null && order !== reference)
+          prior = board.lineOrder?.[line] ? index < refIndex : order < reference;
+      }
+      if (prior === true && !past.has(e.id)) past.set(e.id, e);
+      if (prior === false) blocked.add(e.id);
+    }
+  }
+  let conflicts = 0;
+  for (const id of past.keys())
+    if (blocked.has(id) || uncertain.has(id)) {
+      past.delete(id);
+      conflicts++;
+    }
+  return { events: [...past.values()], conflicts };
+}
 export function pastEvents(board: Board, times: Times, settingId: string) {
-  // Resolve the reference event once per active timeline, not once per related event.
-  const context = new Map(
-    [...times].map(([id, { point }]) => {
-      const eventId = point.stamp.eventId;
-      const ref = eventId ? board.events.find((e) => e.id === eventId) : undefined;
-      const mode = board.clocks.find((c) => c.id === id)?.mode;
-      return [id, { point, ref, mode }] as const;
-    }),
-  );
-  return board.events.filter((e) => {
-    const line = context.get(e.timelineId);
-    if (
-      !line ||
-      line.point.warning ||
-      e.timeConflict ||
-      e.progress === "discarded" ||
-      !(e.placeId === settingId || e.participantIds?.includes(settingId) || e.documentIds.includes(settingId))
-    )
-      return false;
-    const {
-      point: { stamp: a },
-      ref,
-      mode,
-    } = line;
-    if (a.eventId === e.id) return a.phase === "after";
-    if (
-      ref?.relations.some((r) => r.target === e.id && r.kind === "after") ||
-      e.relations.some((r) => r.target === ref?.id && r.kind === "before")
-    )
-      return true;
-    const value = ref ? ref.start : a.value,
-      end = e.end || e.start;
-    if (mode === "order" && e.rank != null)
-      return ref ? ref.rank != null && e.rank < ref.rank : e.rank < Number(value);
-    if (!value || !end) return false;
-    return mode === "day" ? Number(end) < Number(value) : mode === "date" && end < value;
-  });
+  return evidence(board, times, settingId).events;
 }
 
 export function settingHistory(board: Board, times: Times, settingId: string, primary: string) {
@@ -218,7 +258,7 @@ export function settingHistory(board: Board, times: Times, settingId: string, pr
       events: [] as StoryEvent[],
     }));
   const byLine = new Map(groups.map((g) => [g.id, g]));
-  const past = pastEvents(board, times, settingId);
+  const { events: past, conflicts } = evidence(board, times, settingId, primary);
   for (const event of past.reverse()) byLine.get(event.timelineId)?.events.push(event);
   const recent: { id: string; time: string; title: string }[] = [];
   for (const group of groups) {
@@ -228,6 +268,12 @@ export function settingHistory(board: Board, times: Times, settingId: string, pr
     }
     if (recent.length === 3) break;
   }
-  return { groups, when: groups.map((g) => g.when).join(" / ") || "时间未指定", total: past.length, recent };
+  return {
+    groups,
+    conflicts,
+    when: groups.map((g) => g.when).join(" / ") || "时间未指定",
+    total: past.length,
+    recent,
+  };
 }
 export type SettingHistory = ReturnType<typeof settingHistory>;

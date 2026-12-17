@@ -141,6 +141,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("list_events","Filter confirmed active events. documentId includes sources and time anchors. eventId adds detail.",vec!["projectId"]),
         ("get_timeline","Ordered events. documentId includes sources and time anchors. changesOnly + knownDigest may return rows to replace by eventId.",vec!["projectId"]),
         ("propose_time_anchors","Insert body time changes. Unicode offsets within semantic block. Use value, confirmed eventId, or endOf anchor ID. Optional exclusive end makes a range. Reviewed by default.",vec!["projectId","operationId","documentId","expectedRevision","items"]),
+        ("manage_timeline","Full write only. Use get_project revision. Create with name, update by timelineId or plotId. No deletion.",vec!["projectId","operationId","expectedRevision","action"]),
         ("propose_events","Up to 10 new events (title) or patches (eventId,expectedRevision). Sources need documentId and sourceRevision. Pending unless direct writes enabled.",vec!["projectId","operationId","items"]),
         ("list_reviews","Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
         ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
@@ -224,7 +225,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             else {properties.insert("time".into(),time);}
         }
         let optional:&[&str]=match name {
-            "list_events"|"get_timeline"=> &["eventId","timelineId","person","participantId","placeId","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
+            "manage_timeline"=> &["name","timelineId","plotId","group","description","mode","color","periods"],
+            "list_events"|"get_timeline"=> &["eventId","timelineId","plotId","unplanned","includeSchedules","person","participantId","placeId","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
             "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
             "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
             "get_context"=> &["time","eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
@@ -575,7 +577,7 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if matches!(name,"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
+    let (documents, assets) = if matches!(name,"manage_timeline"|"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
@@ -608,6 +610,7 @@ fn mutate_database(
             let full=crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p|p=="write");
             result["time"]=events::time::propose(&tx,a,full)?;
         }
+        "manage_timeline" => events::manage(&tx,a,&mut result)?,
         "propose_events" => {
             let direct = crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p| p == "write");
             result["items"] = events::propose(&tx, a, direct)?;

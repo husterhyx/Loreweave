@@ -28,6 +28,7 @@ fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
 fn event_label(e: &Event, clock: &Clock, phase: &str) -> String {
+    let slot = e.slot(&clock.id).unwrap_or_default();
     let date = |s: &str| {
         if clock.mode == "day" {
             format!("第 {s} 天")
@@ -35,15 +36,16 @@ fn event_label(e: &Event, clock: &Clock, phase: &str) -> String {
             s.to_owned()
         }
     };
-    let mut label = if !e.start.is_empty() {
-        date(&e.start)
-    } else if let Some(n) = e.rank {
-        format!("顺序 {n}")
+    let mut label = if !slot.start.is_empty() {
+        date(&slot.start)
     } else {
         String::new()
     };
-    if !e.end.is_empty() {
-        label.push_str(&format!(" – {}", date(&e.end)))
+    if !slot.at.is_empty() {
+        label.push_str(&format!(" · {}", slot.at))
+    }
+    if !slot.end.is_empty() {
+        label.push_str(&format!(" – {}", date(&slot.end)))
     }
     if !label.is_empty() {
         label.push_str(" · ")
@@ -70,7 +72,7 @@ fn valid(mode: &str, value: &str) -> bool {
             _ => true,
         }
 }
-fn resolve(b: &Board, s: &Value, id: &str) -> Value {
+fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) -> Value {
     let line = field(s, "timelineId");
     let clock = b.clocks.iter().find(|t| t.id == line);
     let mut v = json!({"timelineId":line,"name":clock.map_or(field(s,"name"),|c|&c.name),"sourceDocumentId":id,"anchorId":s["id"]});
@@ -79,12 +81,15 @@ fn resolve(b: &Board, s: &Value, id: &str) -> Value {
     if let Some(eid) = s["eventId"].as_str() {
         v["eventId"] = json!(eid);
         v["phase"] = s["phase"].clone();
-        if let (Some(clock), Some(e)) = (
-            clock,
-            b.get(eid).filter(|e| e.active() && e.timeline_id == line),
-        ) {
-            label = event_label(e, clock, field(s, "phase"));
-            if e.time_conflict(b) {
+        if let (Some(clock), Some(e)) = (clock, b.get(eid).filter(|e| e.active() && e.on(line))) {
+            let e = times.view(e);
+            label = event_label(&e, clock, field(s, "phase"));
+            // Position affects inherited time even if the event label stays the same.
+            // Include it in local fingerprints, never in compact time reads.
+            if let Some(order) = e.slot(line).and_then(|s| s.sequence.or(s.rank)) {
+                v["_placement"] = json!(order);
+            }
+            if times.conflict(&e) || e.time_conflict(b) {
                 v["uncertain"] = json!(true)
             }
         } else {
@@ -169,7 +174,7 @@ pub(super) fn event_uses(
                 {
                     continue;
                 }
-                uses.entry(e.into()).or_default().push(json!({"documentId":id,"blockIndex":block,"offset":pos,"anchorId":s["id"],"phase":s["phase"]}))
+                uses.entry(e.into()).or_default().push(json!({"documentId":id,"blockIndex":block,"offset":pos,"anchorId":s["id"],"timelineId":s["timelineId"],"phase":s["phase"]}))
             }
         }
     }
@@ -185,6 +190,7 @@ impl Index {
             clocks: b.clocks.iter().map(|t| t.id.clone()).collect(),
             ..Self::default()
         };
+        let times = planning::SimultaneousTimes::new(b);
         let mut state = State::new();
         let mut paired = BTreeSet::new();
         // Don't deserialize entire manuscripts just to compute inheritance.
@@ -242,7 +248,7 @@ impl Index {
                             index.invalid.insert(key.into());
                         }
                     } else {
-                        let now = resolve(b, &s, &id);
+                        let now = resolve(b, &times, &s, &id);
                         if s["paired"] == true {
                             paired.insert(key.to_owned());
                         }
@@ -267,13 +273,18 @@ impl Index {
             .extend(paired.difference(&index.closed).cloned());
         Ok(index)
     }
-    fn values(&self, state: &State, line: Option<&str>) -> Value {
+    fn values(&self, state: &State, line: Option<&str>, for_digest: bool) -> Value {
         Value::Array(
             state
                 .iter()
                 .filter(|(k, _)| line.is_none_or(|id| k.as_str() == id))
                 .map(|(_, s)| {
                     let mut v = s.now.clone();
+                    if !for_digest {
+                        if let Some(fields) = v.as_object_mut() {
+                            fields.remove("_placement");
+                        }
+                    }
                     if self.invalid.contains(field(&v, "anchorId")) {
                         v["uncertain"] = json!(true)
                     }
@@ -313,6 +324,28 @@ impl Index {
         };
         Ok(self.digest(ch, range))
     }
+    // Explicit markers associate a document with an event. Inherited
+    // chapters still depend on the time fingerprint, not a new source.
+    pub(super) fn event_documents(&self) -> BTreeMap<&str, BTreeMap<&str, &str>> {
+        let mut docs = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
+        for (id, ch) in &self.chapters {
+            for (_, stamp, _) in &ch.changes {
+                if stamp["endOf"].is_string() {
+                    continue;
+                }
+                if let Some(event) = stamp["eventId"].as_str() {
+                    docs.entry(event)
+                        .or_default()
+                        .entry(id)
+                        .or_insert(field(stamp, "timelineId"));
+                }
+            }
+        }
+        docs
+    }
+    pub(in crate::mcp_service) fn document_digest(&self, id: &str) -> Option<String> {
+        self.digest(self.chapters.get(id)?, None)
+    }
     pub(in crate::mcp_service) fn document_times(&self) -> impl Iterator<Item = (&str, String)> {
         self.chapters
             .iter()
@@ -338,13 +371,13 @@ impl Index {
                 s["id"],
                 s["endOf"],
                 self.invalid.contains(field(s, "id")),
-                self.values(state, None)
+                self.values(state, None, true)
             ]))
         }
         if rows.is_empty() && first.is_empty() {
             return None;
         }
-        Some(doc::hash(&json!([self.values(first, None), rows])))
+        Some(doc::hash(&json!([self.values(first, None, true), rows])))
     }
     pub(in crate::mcp_service) fn query(
         &self,
@@ -377,12 +410,12 @@ impl Index {
                 warnings.push(s["id"].clone())
             }
             if *pos > from {
-                rows.push(json!({"from":from,"to":pos,"times":self.values(state,line)}));
+                rows.push(json!({"from":from,"to":pos,"times":self.values(state,line,false)}));
                 from = *pos;
             }
             state = next
         }
-        rows.push(json!({"from":from,"to":end,"times":self.values(state,line)}));
+        rows.push(json!({"from":from,"to":end,"times":self.values(state,line,false)}));
         let mut out = json!({"documentId":id,"mode":ch.mode,"segments":rows});
         if !warnings.is_empty() {
             out["checkAnchors"] = json!(warnings)
@@ -518,12 +551,13 @@ fn stamp(b: &Board, a: &Value) -> Result<Value> {
     } else if let Some(id) = a["eventId"].as_str() {
         let e = b
             .get(id)
-            .filter(|e| e.timeline_id == line && e.active())
+            .filter(|e| e.on(line) && e.active())
             .ok_or("INVALID_ARGUMENT: confirmed eventId on same timeline required")?;
         let phase = a["phase"].as_str().unwrap_or("during");
         s["eventId"] = json!(id);
         s["phase"] = json!(phase);
-        s["value"] = json!(event_label(e, clock, phase));
+        let times = planning::SimultaneousTimes::new(b);
+        s["value"] = json!(event_label(&times.view(e), clock, phase));
     } else {
         let value = string(a, "value")?.trim();
         if !valid(&clock.mode, value) {

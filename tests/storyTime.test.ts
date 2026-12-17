@@ -209,3 +209,53 @@ it("does not split a code block or create a partial range at an invalid endpoint
   expect(editor.getJSON()).toEqual(before);
   editor.destroy();
 });
+
+it("counts shared past events once and hides inconsistent or simultaneous experiences", () => {
+  const both = {
+    ...blank("A"),
+    id: "x",
+    title: "回家",
+    participantIds: ["p"],
+    schedules: [
+      { timelineId: "A", start: "1", end: "", duration: "" },
+      { timelineId: "B", start: "7", end: "", duration: "", at: "18:00" },
+    ],
+  };
+  const b = { ...board, events: [both] };
+  const history = (second: Stamp) =>
+    settingHistory(b, timesAt(storyTime([chapter("d", [stamp("A3"), second])], b).get("d"), 4), "p", "B");
+  const past = history({ ...stamp("B7"), detail: "19:00" });
+  expect(past.total).toBe(1);
+  expect(past.groups[0].events[0].start).toBe("7");
+  expect(history({ ...stamp("B7"), detail: "17:00" })).toMatchObject({ total: 0, conflicts: 1 });
+  const e = {
+    ...blank("B"),
+    title: "转身",
+    id: "ref",
+    participantIds: ["p"],
+    relations: [{ kind: "same" as const, target: "x" }],
+  };
+  const grouped = { ...board, events: [both, e] };
+  for (const phase of ["before", "during", "after"] as const) {
+    const ch = storyTime([chapter("d", [{ ...stamp("B7"), eventId: "ref", phase }])], grouped);
+    expect(settingHistory(grouped, timesAt(ch.get("d"), 3), "p", "B").total).toBe(phase === "after" ? 2 : 0);
+  }
+});
+
+it("does not turn visual tie-breaks or free text into past experiences", () => {
+  const past = (mode: "order" | "free", key: number) => {
+    const local: Board = {
+      ...board,
+      clocks: [{ id: "A", name: "A", mode }],
+      events: [
+        { ...blank("A"), id: "past", sequence: key, participantIds: ["p"] },
+        { ...blank("A"), id: "ref", sequence: 100 },
+      ],
+    };
+    const ch = storyTime([chapter("d", [{ ...stamp("A3"), mode, eventId: "ref", phase: "before" }])], local);
+    return pastEvents(local, timesAt(ch.get("d"), 3), "p").length;
+  };
+  expect(past("order", 50)).toBe(1);
+  expect(past("order", 100)).toBe(0);
+  expect(past("free", 50)).toBe(0);
+});

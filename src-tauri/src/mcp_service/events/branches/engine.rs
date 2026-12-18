@@ -37,7 +37,7 @@ pub(super) struct Run {
     pub choices: Choices,
     pub events: BTreeMap<String, Status>,
     order: Vec<String>,
-    unanswered: usize,
+    pub(super) unanswered: usize,
 }
 impl Run {
     pub fn includes(&self, id: &str) -> bool {
@@ -403,6 +403,46 @@ impl<'a> Graph<'a> {
             }
         }
     }
+    // Only ask about missing decisions on paths feeding the current passage.
+    pub(super) fn prerequisite(&self, run: &Run, node: &str, event: &str) -> Option<String> {
+        let mut needed: BTreeSet<&str> = self
+            .refs
+            .get(event)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        if !node.is_empty() {
+            needed.insert(node);
+        }
+        let mut first = None;
+        for &id in self.order.iter().rev() {
+            if !needed.contains(id) {
+                continue;
+            }
+            let n = self.nodes[id];
+            match run.status[id] {
+                Reached if n.kind == "choice" && !run.choices.contains_key(id) => {
+                    first = Some(id.to_owned())
+                }
+                Unknown => {
+                    needed.extend(
+                        self.incoming
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .map(|l| l.from.as_str()),
+                    );
+                    if let Some(rule) = &n.condition {
+                        rule.dependencies(self, &mut needed, 0, false).ok()?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        first
+    }
+
     pub fn run(&self, choices: Choices, author: bool) -> Run {
         let mut run = Run {
             choices,

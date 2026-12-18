@@ -168,9 +168,9 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("rename_directory","Rename directory. Requires project revision.",vec!["projectId","directoryId","title","expectedRevision","operationId"]),
         ("delete_directory","Delete directory. cascade=true required when nonempty. Requires project revision.",vec!["projectId","directoryId","expectedRevision","operationId"]),
         ("reorder_directories","Reorder all directories of one kind. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
-        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON.",vec!["projectId","title","kind","expectedRevision","operationId"]),
+        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON. Body passages as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
         ("update_document","Document revision. Replace supplied metadata only. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
-        ("edit_document","Apply sequential top-level block edits [{index,deleteCount,blocks}]. Blocks contain TipTap JSON, preserving untouched content. Requires document revision.",vec!["projectId","documentId","edits","expectedRevision","operationId"]),
+        ("edit_document","Document revision. Apply TipTap block edits then body passages atomically. Supply either or both. Use read_document semantic positions.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("move_document","Move document to same-kind directory, or null for root. Requires document revision.",vec!["projectId","documentId","directoryId","expectedRevision","operationId"]),
         ("delete_document","Delete document and clean reference index. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("reorder_documents","Reorder all documents in a kind/directory. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
@@ -194,7 +194,10 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         properties.insert("includeSettingTypes".into(),json!({"type":"boolean"}));
         properties.insert("setting".into(),json!({"type":"object","required":["base","summary"],"properties":{"base":{"type":"string","enum":crate::setting::BASES},"summary":{"type":"string"},"custom":{"type":"string"},"aliases":{"type":"array","items":{"type":"object","description":"{name,auto?:boolean}"}},"attributes":{"type":"array","items":{"type":"object","description":"{key,value}"}}},"additionalProperties":false}));
         properties.insert("content".into(),json!({"type":"object"}));
-        properties.insert("edits".into(),json!({"type":"array","items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
+        properties.insert("edits".into(),json!({"type":"array","minItems":1,"items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
+        if matches!(name,"create_document"|"edit_document"){
+            properties.insert("passages".into(),events::branches::passages::schema(name));
+        }
         if matches!(name,"read_document"|"read_documents") {
             let modes = if name=="read_documents" {json!(["text","semantic","outline"])} else {json!(["full","text","semantic","outline","setting"])};
             properties.insert("mode".into(),json!({"type":"string","enum":modes}));
@@ -224,6 +227,9 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             properties.insert("patch".into(),json!({"type":"object","description":"Partial arrays. groups[{id,name}], nodes[{id,groupId,kind:choice|event|merge|condition|ending,title,eventId?,options?:[{id,label}],condition?}], links[{from,to,optionId?}], routes[{id,name,choices}], overrides[{routeId,eventId,timelineId,start,at?,end?}]. Rules {kind:all|any|not,items}, {kind:choice,nodeId,optionId}, {kind:event,eventId}, {kind:manual,label,value:yes|no|unknown}, {kind:fact,factId,op:eq|gte|lte|exists,value?}, {kind:pending}."}));
         }
         if name=="get_branches"{
+            properties.insert("reading".into(),json!({"type":"object","additionalProperties":false,"required":["mode"],
+                "description":"Visible chapters in reading order or projected text by documentId (offset in characters). trial stops at next choice. Use choices to answer.",
+                "properties":{"mode":{"type":"string","enum":["preview","trial"]},"documentId":{"type":"string"},"startId":{"type":"string"}}}));
             for k in ["groupId","knownDigest"]{properties.insert(k.into(),json!({"type":"string"}));}
             for k in ["includeSecrets","includeLinks"]{properties.insert(k.into(),json!({"type":"boolean"}));}
             properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
@@ -243,7 +249,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             else {properties.insert("time".into(),time);}
         }
         let optional:&[&str]=match name {
-            "get_branches"=> &["groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens"],
+            "get_branches"=> &["groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens","reading"],
             "get_relations"=> &["time","eventId","phase","timelineId","compareEventId","settingId","viewerId","includeSecrets","includeHistory","offset","maxTokens","knownDigest","knownResultDigest"],
             "propose_relations"=> &["eventId"],
             "manage_timeline"=> &["name","timelineId","plotId","group","description","mode","color","periods"],
@@ -259,7 +265,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "read_document"=> &["eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode"],
             "get_changes"=> &["cursor","pageToken","limit"],
-            "create_document"=> &["directoryId","content","setting"],
+            "create_document"=> &["directoryId","content","setting","passages"],
+            "edit_document"=> &["edits","passages"],
             "update_document"=> &["title","icon","iconColor","setting"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
             "update_flag"=> &["phase","targetId"], "restore_operation"=> &["asCopy"], _=>&[]
@@ -733,13 +740,18 @@ fn mutate_database(
             unique_title(&tx, "", &t, k)?;
             let profile = a.get("setting").map(|v|crate::setting::Profile::from_mcp(v,None)).transpose()?;
             crate::setting::save(&tx,&did,k,&t,profile.as_ref(),true)?;
-            let content = a
+            let mut content = a
                 .get("content")
                 .cloned()
                 .unwrap_or(json!({"type":"doc","content":[{"type":"paragraph"}]}));
-            if content["attrs"]["routeId"].is_string(){return Err("INVALID_ARGUMENT: 请在正文编辑器中选择剧情路线".into())}
+            if content["attrs"]["routeId"].is_string() || events::branches::marked(&content) {
+                return Err("INVALID_ARGUMENT: use passages for routes and choices".into());
+            }
             if events::time::contains(&content)||content["attrs"].get("timeMode").is_some_and(|x|!x.is_null()){return Err("INVALID_ARGUMENT: use propose_time_anchors".into())}
             doc::validate(&content, &documents, &assets)?;
+            if let Some(ops) = a.get("passages") {
+                events::branches::passages::apply(&tx, &did, k, &mut content, ops, &mut result)?;
+            }
             let icon = match k {
                 "setting" => "notebook-pen",
                 "note" => "scroll-text",
@@ -794,10 +806,10 @@ fn mutate_database(
                     }
                 }
                 "edit_document" => {
-                    let edits = a["edits"]
-                        .as_array()
-                        .ok_or("INVALID_ARGUMENT: edits required")?;
-                    for edit in edits {
+                    if a.get("edits").is_none() && a.get("passages").is_none() {
+                        return Err("INVALID_ARGUMENT: supply edits or passages".into());
+                    }
+                    for edit in a["edits"].as_array().into_iter().flatten() {
                         let index =
                             edit["index"].as_u64().ok_or("INVALID_ARGUMENT: index")? as usize;
                         let count = edit["deleteCount"]
@@ -820,13 +832,16 @@ fn mutate_database(
                                 &assets,
                             )?;
                         }
-                        if blocks[index..index+count].iter().any(events::branches::marked){
-                            return Err("INVALID_ARGUMENT: 该段落含局部路线标记，请在正文编辑器中修改".into());
+                        if blocks[index..index+count].iter().chain(replacements).any(events::branches::marked){
+                            return Err("INVALID_ARGUMENT: protected story markup; use passages to edit scopes or cues".into());
                         }
                         if blocks[index..index+count].iter().any(events::time::contains)||replacements.iter().any(events::time::contains){
                             return Err("INVALID_ARGUMENT: protected time anchor; edit other blocks or ask the author".into())
                         }
                         blocks.splice(index..index + count, replacements.clone());
+                    }
+                    if let Some(ops) = a.get("passages") {
+                        events::branches::passages::apply(&tx, did, &d.kind, &mut content, ops, &mut result)?;
                     }
                 }
                 "insert_reference" | "insert_flag" => {
@@ -896,6 +911,11 @@ fn mutate_database(
             tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,content=?4,updated_at=CURRENT_TIMESTAMP WHERE id=?5",params![d.title,d.icon,d.icon_color,content.to_string(),d.id]).map_err(err)?;
             doc::sync_references(&tx, &d.id, &content.to_string())?;
         }
+    }
+    if let Some(ops) = a.get("passages") {
+        let did = result["documentId"].as_str().or_else(|| a["documentId"].as_str())
+            .ok_or("INVALID_ARGUMENT: passages require a document")?;
+        events::branches::passages::check_jumps(&tx, did, ops, &result)?;
     }
     // Record a durable commit marker in the same transaction as business data and sync triggers.
     tx.execute(

@@ -24,11 +24,15 @@ Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧�
 
 需要找回帮助时，下载 [帮助项目备份](https://github.com/husterhyx/Loreweave/releases/download/v1.10.1/Loreweave-help-1.10.1.loreweave)，在「应用设置 → 本地存储 → 导入项目备份」中选择它。手动导入每次都会新建项目，已有新版帮助时无需重复导入。
 
-## 1.11.0 开发版 · 试写不同选择的后果
+## 1.11.1 开发版 · 沿着一条路线读完故事
+
+在正文右侧展开「剧情路线」，插入一个选择，再把同一段里的两句话分别标给不同选项。点顶栏「路线试读」，可以直接读一条已保存的路线，也可以从头互动试读，在敲门声响起时决定是否收留旅客。回退重选后，这次看到的会是另一段回应。原稿始终保留两种写法。
+
+[路线阅读与互动试读](docs/writing-guide.md#路线阅读与互动试读)介绍了局部范围、指定跳转、检查人物状态和改稿后续读。同一问题只需回答一次，后文可以根据这次回答跳到不同位置。每个项目在本机自动保留一份试读进度。
 
 打开左侧「剧情结构」，从「是否收留旅客」开始，给两个选项安排不同的事件，再把它们接到同一场暴风雪。切换「路线预演」就能查看谁拿到了钥匙，哪些选择仍然有效，距离隐藏结局还差什么。预演在本机计算。共用场景的时间锚点会提示不同路线的时间差异，AI 审阅单篇正文时会自动沿用整篇路线。
 
-[剧情结构与路线预演](docs/writing-guide.md#剧情结构与路线预演)介绍了跨组条件、汇合、独立时间和正文局部路线。开发版增加 `get_branches`、`manage_branches`，共 44 个 MCP 工具。上方下载链接仍指向已发布的 1.10.1。
+[剧情结构与路线预演](docs/writing-guide.md#剧情结构与路线预演)介绍了跨组条件、汇合和独立时间。开发版共 44 个 MCP 工具。AI 可以用 `get_branches` 按路线读取正文和逐步试读。授予完整读写权限后，还可以[按原文短句设置局部路线、插入选择和定位点](docs/mcp.md#写入正文路线和选择)，无需回传整篇正文。上方下载链接仍指向已发布的 1.10.1。
 
 ## 写第一段有时间变化的故事
 
@@ -91,7 +95,9 @@ npm ci
 npm run tauri dev
 ```
 
-开发模式下的项目位于仓库根目录的 `local-projects/`。在仓库根目录运行以下检查和打包命令。
+开发模式下的项目位于仓库根目录的 `local-projects/`。`npm run tauri dev` 启动时跳过帮助导入，已有帮助仍可打开。正式版首次启动时会导入帮助，升级后仅在内容有变化时另建项目。
+
+在仓库根目录运行以下检查和打包命令。
 
 ```powershell
 npm test
@@ -101,7 +107,7 @@ cargo test --workspace --locked
 npm run tauri build -- --bundles nsis -- --locked
 ```
 
-内置帮助模板位于 `src-tauri/resources/help-project/`。修改指南后运行 `node scripts/update-bundled-help.mjs`，并核对[发布清单](docs/release-checklist.md)。
+内置帮助模板位于 `src-tauri/resources/help-project/`。修改指南或更新版本号后运行 `node scripts/update-bundled-help.mjs`，脚本会用 `package.json` 的版本号更新帮助项目名称。发布前请核对[发布清单](docs/release-checklist.md)。
 
 [架构说明](docs/architecture.md) · [开发路线图](docs/development-roadmap.md) · [第三方组件](docs/third-party-notices.md) · [MIT 许可](LICENSE)
 

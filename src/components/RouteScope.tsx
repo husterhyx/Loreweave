@@ -4,23 +4,51 @@ import { previewRoute, type Projection } from "../lib/branches";
 import { bodyTime, storyTime } from "../lib/storyTime";
 import type { ProjectDocument } from "../lib/project-api";
 import type { Board } from "../lib/timeline";
+import { applyScope, openPassage, scopeTitle, type Scope } from "./PassageTools";
+import { GitBranch, MapPin, SlidersHorizontal } from "lucide-react";
 
 export const StoryRoute = Mark.create({
   name: "storyRoute",
   inclusive: false,
   addAttributes() {
-    return { routeId: { default: null, rendered: false } };
+    return { routeId: { default: null, rendered: false }, storyScope: { default: null, rendered: false } };
   },
   addGlobalAttributes() {
-    return [{ types: ["doc"], attributes: { routeId: { default: null, rendered: false } } }];
+    return [
+      { types: ["doc"], attributes: { routeId: { default: null, rendered: false } } },
+      {
+        types: ["doc", "image", "horizontalRule"],
+        attributes: { storyScope: { default: null, rendered: false } },
+      },
+    ];
   },
   parseHTML() {
     return [
-      { tag: "span[data-story-route]", getAttrs: (e) => ({ routeId: e.getAttribute("data-story-route") }) },
+      {
+        tag: "span[data-story-route]",
+        getAttrs: (e) => {
+          try {
+            return {
+              routeId: e.getAttribute("data-story-route"),
+              storyScope: JSON.parse(e.getAttribute("data-story-scope") || "null"),
+            };
+          } catch {
+            return false;
+          }
+        },
+      },
     ];
   },
   renderHTML({ mark }) {
-    return ["span", { "data-story-route": mark.attrs.routeId, title: "局部剧情路线" }, 0];
+    return [
+      "span",
+      {
+        "data-story-route": mark.attrs.routeId ?? "",
+        "data-story-scope": mark.attrs.storyScope ? JSON.stringify(mark.attrs.storyScope) : null,
+        title: "局部剧情路线",
+      },
+      0,
+    ];
   },
 });
 export function atRoute(editor?: Editor, pos?: number) {
@@ -44,16 +72,25 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
     !editor ||
     editor.isDestroyed ||
     !routes ||
-    (!routes.length && !editor.state.doc.attrs.routeId && !editor.isActive("storyRoute"))
+    (!routes.length &&
+      !board?.branches?.nodes.length &&
+      !editor.state.doc.attrs.routeId &&
+      !editor.state.doc.attrs.storyScope &&
+      !editor.isActive("storyRoute"))
   )
     return null;
   const { doc, selection } = editor.state;
   const whole = doc.attrs.routeId ?? "",
     current = atRoute(editor);
-  const mark = editor.getAttributes("storyRoute").routeId;
+  const local = editor.getAttributes("storyRoute");
+  const mark = local.routeId;
+  const wholeScope: Scope | undefined = doc.attrs.storyScope;
+  const selectedScope: Scope | undefined = local.storyScope ?? doc.nodeAt(selection.from)?.attrs.storyScope;
   // The inherit option has no persisted route ID, including in imported projects.
   let inherit = "-";
   while (routes.some((r) => r.id === inherit)) inherit += "-";
+  let advanced = inherit + "-";
+  while (routes.some((r) => r.id === advanced)) advanced += "-";
   const options = routes.map((r) => (
     <option key={r.id} value={r.id}>
       {r.name}
@@ -63,16 +100,18 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
     id === "?" ? "待确定" : (routes.find((r) => r.id === id)?.name ?? (id ? "路线已移除" : "通用"));
   return (
     <details className="body-route">
-      <summary>剧情路线 · {label(current)}</summary>
+      <summary>
+        剧情路线 ·{" "}
+        {scopeTitle(selectedScope ?? (mark == null ? wholeScope : undefined), board) || label(current)}
+      </summary>
       <label>
         整篇正文
         <select
           aria-label="整篇剧情路线"
-          value={whole}
-          onChange={(e) =>
-            editor.view.dispatch(editor.state.tr.setDocAttribute("routeId", e.target.value || null))
-          }
+          value={wholeScope ? advanced : whole}
+          onChange={(e) => applyScope(editor, false, e.target.value)}
         >
+          {wholeScope && <option value={advanced}>{scopeTitle(wholeScope, board)}</option>}
           {whole && whole !== "?" && !routes.some((r) => r.id === whole) && (
             <option value={whole}>路线已移除</option>
           )}
@@ -86,13 +125,13 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
         <select
           aria-label="局部剧情路线"
           disabled={selection.empty}
-          value={mark ?? inherit}
+          value={selectedScope ? advanced : (mark ?? inherit)}
           onChange={(e) => {
             const id = e.target.value;
-            if (id === inherit) editor.chain().focus().unsetMark("storyRoute").run();
-            else editor.chain().focus().setMark("storyRoute", { routeId: id }).run();
+            applyScope(editor, true, id === inherit ? undefined : id);
           }}
         >
+          {selectedScope && <option value={advanced}>{scopeTitle(selectedScope, board)}</option>}
           {mark && mark !== "?" && !routes.some((r) => r.id === mark) && (
             <option value={mark}>路线已移除</option>
           )}
@@ -102,7 +141,21 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
           <option value="?">待确定</option>
         </select>
       </label>
-      <small>选中文字可单独指定路线。虚线下划线标出局部范围。</small>
+      <button className="passage-more" onClick={() => openPassage(editor, "scope")}>
+        <SlidersHorizontal size={14} />
+        多条路线、事件与条件
+      </button>
+      <small>选中文字或图片可单独设置。虚线标出局部范围。</small>
+      <div className="passage-insert">
+        <button onClick={() => openPassage(editor, "choice")}>
+          <GitBranch size={14} />
+          插入选择
+        </button>
+        <button onClick={() => openPassage(editor, "point")}>
+          <MapPin size={14} />
+          定位点
+        </button>
+      </div>
     </details>
   );
 }
@@ -203,7 +256,7 @@ export function useBodyRoutes(
       let request = pool.get(id);
       if (!request) {
         request = previewRoute(projectId, id)
-          .then(({ board }) => board.revision === revision ? { ...board, projectedRoute: id } : null)
+          .then(({ board }) => (board.revision === revision ? { ...board, projectedRoute: id } : null))
           .catch(() => null);
       }
       pool.delete(id);
@@ -222,7 +275,9 @@ export function useBodyRoutes(
     }
     // Bound the number of full boards retained while browsing a large project.
     while (pool.size > Math.max(6, load.length)) pool.delete(pool.keys().next().value!);
-    return () => { valid = false; };
+    return () => {
+      valid = false;
+    };
   }, [projectId, revision, plan, pool]);
 
   // A neighbor finishing its preview must not recompute or repaint the

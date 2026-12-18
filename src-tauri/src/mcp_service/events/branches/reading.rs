@@ -1,0 +1,819 @@
+//! One read-only traversal for the desktop reader and get_branches.
+//! Never write the projected tree (or its temporary choices) to the document store.
+use super::*;
+use engine::Status::{Blocked, Reached, Unknown};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Page {
+    id: String,
+    title: String,
+    content: String,
+    text: String,
+    prior: bool,
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Reading {
+    pages: Vec<Page>,
+    trail: Vec<Decision>,
+    prompt: Option<Value>,
+    warnings: Vec<String>,
+    problem: Option<Value>,
+    matches: Vec<String>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Decision {
+    node_id: String,
+    option_id: String,
+}
+
+fn string_at<'a>(a: &'a Value, key: &str) -> &'a str {
+    a[key].as_str().unwrap_or("")
+}
+fn scope(attrs: &Value) -> Value {
+    if attrs["storyScope"].is_object() {
+        return attrs["storyScope"].clone();
+    }
+    match string_at(attrs, "routeId") {
+        "" => Value::Null,
+        "?" => json!({"kind":"pending"}),
+        id => json!({"kind":"routes","ids":[id]}),
+    }
+}
+
+struct Reader<'a> {
+    b: &'a Board,
+    graph: Graph<'a>,
+    run: Run,
+    author: bool,
+    trial: bool,
+    fixed: Option<&'a str>,
+    answers: Choices,
+    seeding: bool,
+    // On desktop resume, consume only the still-valid prefix, in encounter order.
+    history: Option<Vec<Decision>>,
+    result: Reading,
+    doc_id: String,
+    prior: bool,
+    jump: Option<(String, String)>,
+    jump_from: String,
+}
+
+impl Reader<'_> {
+    fn stopped(&self) -> bool {
+        self.result.prompt.is_some() || self.result.problem.is_some()
+    }
+    fn warn(&mut self, reason: &str) {
+        let text = format!("{} · {}", self.doc_id, reason);
+        if self.result.warnings.len() < 32 && !self.result.warnings.contains(&text) {
+            self.result.warnings.push(text);
+        }
+    }
+    fn problem(&mut self, reason: &str) {
+        if self.trial {
+            self.result.problem = Some(json!({"documentId":self.doc_id,"message":reason}));
+        } else {
+            self.warn(reason)
+        }
+    }
+    fn ask(&mut self, id: &str) -> bool {
+        let Some(node) = self
+            .b
+            .branches
+            .nodes
+            .iter()
+            .find(|n| n.id == id && n.kind == "choice")
+        else {
+            self.problem("选择节点已移除");
+            return false;
+        };
+        if self.run.choices.contains_key(id) {
+            return true;
+        }
+        let stored = self
+            .history
+            .as_ref()
+            .and_then(|h| h.get(self.result.trail.len()));
+        let answer = if self.history.is_some() && !self.seeding {
+            stored
+                .filter(|d| d.node_id == id)
+                .map(|d| d.option_id.as_str())
+        } else {
+            self.answers.get(id).map(String::as_str)
+        };
+        if let Some(option) = answer.filter(|s| node.options.iter().any(|o| o.id == *s)) {
+            let choice = Decision {
+                node_id: id.to_owned(),
+                option_id: option.to_owned(),
+            };
+            self.run.choices.insert(id.to_owned(), option.to_owned());
+            self.result.trail.push(choice);
+            self.run = self
+                .graph
+                .run(std::mem::take(&mut self.run.choices), self.author);
+            true
+        } else {
+            self.result.prompt = Some(
+                json!({"documentId":self.doc_id,"nodeId":id,"title":node.title,"options":node.options}),
+            );
+            false
+        }
+    }
+    fn resolve(&mut self, node: &str, event: &str) -> bool {
+        while self.trial && !self.stopped() {
+            let Some(id) = self.graph.prerequisite(&self.run, node, event) else {
+                break;
+            };
+            if !self.ask(&id) {
+                return false;
+            }
+        }
+        !self.stopped()
+    }
+    fn on_routes(&mut self, ids: &[Value]) -> bool {
+        if !ids
+            .iter()
+            .any(|id| self.b.branches.routes.iter().any(|r| id == &r.id))
+        {
+            self.problem("这段正文关联的路线已移除");
+            return false;
+        }
+        if let Some(id) = self.fixed {
+            return ids.iter().any(|v| v == id);
+        }
+        // Match only choices encountered on this path. A cached, unreachable
+        // decision (e.g. investigate after refusing a guest) has no effect.
+        loop {
+            let mut missing = None;
+            for route in &self.b.branches.routes {
+                if !ids.iter().any(|v| v == &route.id) {
+                    continue;
+                }
+                if self.run.choices.iter().any(|(k, v)| {
+                    self.run.status.get(k) == Some(&Reached) && route.choices.get(k) != Some(v)
+                }) {
+                    continue;
+                }
+                let next = self.b.branches.nodes.iter().find(|n| {
+                    n.kind == "choice"
+                        && self.run.status.get(&n.id) == Some(&Reached)
+                        && !self.run.choices.contains_key(&n.id)
+                        && route.choices.contains_key(&n.id)
+                });
+                if let Some(n) = next {
+                    missing = Some(n.id.clone())
+                } else if self.run.unanswered == 0 {
+                    return true;
+                }
+            }
+            let Some(id) = missing else { return false };
+            if !self.trial || !self.ask(&id) {
+                return false;
+            }
+        }
+    }
+    fn visible(&mut self, s: &Value) -> bool {
+        if s.is_null() {
+            return true;
+        }
+        let id = string_at(s, "id");
+        match string_at(s, "kind") {
+            "common" => true,
+            "routes" => self.on_routes(s["ids"].as_array().map(Vec::as_slice).unwrap_or_default()),
+            "event" => {
+                if !self.b.events.iter().any(|e| e.id == id && e.active()) {
+                    self.problem("适用事件已失效");
+                    return false;
+                }
+                if self.run.events.get(id) == Some(&Unknown) && !self.resolve("", id) {
+                    return false;
+                }
+                match self.run.events.get(id) {
+                    Some(Reached) | None => true,
+                    Some(Blocked) => false,
+                    _ => {
+                        self.problem("事件适用条件待核对");
+                        false
+                    }
+                }
+            }
+            "node" => {
+                if !self.resolve(id, "") {
+                    return false;
+                }
+                match self.run.status.get(id) {
+                    Some(Reached) => s["optionId"]
+                        .as_str()
+                        .is_none_or(|o| self.run.choices.get(id).is_some_and(|v| v == o)),
+                    Some(Blocked) => false,
+                    _ => {
+                        self.problem("正文适用条件待核对");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+    fn cue(&mut self, attrs: &Value) -> Option<Value> {
+        if attrs["kind"] == "point" {
+            return None;
+        }
+        if !self.prior {
+            self.seeding = false;
+        }
+        let id = string_at(attrs, "nodeId");
+        if !self.resolve(id, "") {
+            return None;
+        }
+        match self.run.status.get(id) {
+            Some(Reached) => {}
+            Some(Blocked) => return None,
+            _ => {
+                self.problem("选择已失效或前置条件未确定");
+                return None;
+            }
+        }
+        let Some(n) = self
+            .b
+            .branches
+            .nodes
+            .iter()
+            .find(|n| n.id == id && n.kind == "choice")
+        else {
+            self.problem("选择节点已失效");
+            return None;
+        };
+        let Some(answer) = self.run.choices.get(id) else {
+            self.problem("该路线缺少选择");
+            return None;
+        };
+        let option = n.options.iter().find(|o| &o.id == answer)?;
+        // The answer belongs to the question, but each visible cue owns its jump.
+        if let Some(dest) = attrs["jumps"].get(answer.as_str()) {
+            let doc = string_at(dest, "documentId");
+            let point = string_at(dest, "pointId");
+            if doc.is_empty() || (doc == self.doc_id && point.is_empty()) {
+                self.problem("不能跳回当前篇开头，请指定后文定位点");
+                return None;
+            }
+            self.jump = Some((doc.to_owned(), point.to_owned()));
+            self.jump_from = self.doc_id.clone();
+        }
+        Some(
+            json!({"type":"text","text":format!("〔{} · {}〕",n.title,option.label),"marks":[{"type":"bold"}]}),
+        )
+    }
+    fn filter(&mut self, n: &Value, base: &Value) -> Option<Value> {
+        if self.stopped() {
+            return None;
+        }
+        let kind = string_at(n, "type");
+        let attrs = &n["attrs"];
+        let local = n["marks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["type"] == "storyRoute");
+        let s = if let Some(m) = local {
+            scope(&m["attrs"])
+        } else if kind == "doc" || attrs["storyScope"].is_object() {
+            scope(attrs)
+        } else {
+            base.clone()
+        };
+        if let Some(children) = n["content"].as_array() {
+            let mut out = vec![];
+            for child in children {
+                if self.stopped() {
+                    break;
+                }
+                if let Some(v) = self.filter(child, &s) {
+                    out.push(v)
+                }
+            }
+            if out.is_empty() {
+                return None;
+            }
+            let mut item = n.clone();
+            item["content"] = Value::Array(out);
+            if kind == "doc" {
+                if let Some(obj) = item["attrs"].as_object_mut() {
+                    obj.remove("routeId");
+                    obj.remove("storyScope");
+                }
+            }
+            return Some(item);
+        }
+        if matches!(kind, "paragraph" | "heading" | "doc") {
+            return None;
+        }
+        if let Some((doc, point)) = &self.jump {
+            if doc != &self.doc_id
+                || kind != "storyCue"
+                || attrs["kind"] != "point"
+                || attrs["id"] != *point
+            {
+                return None;
+            }
+            self.jump = None;
+            if !self.visible(&s) && !self.stopped() {
+                self.result.problem =
+                    Some(json!({"documentId":self.jump_from,"message":"跳转定位点在此路线不可见"}));
+            }
+            return None;
+        }
+        if !self.visible(&s) {
+            return None;
+        }
+        if kind == "storyCue" {
+            return self.cue(attrs);
+        }
+        let mut item = n.clone();
+        if let Some(ms) = item["marks"].as_array_mut() {
+            ms.retain(|m| m["type"] != "storyRoute")
+        }
+        Some(item)
+    }
+}
+
+// Saved routes can retain paused answers. Only compare active decisions.
+fn same_path(run: &Run, r: &Route) -> bool {
+    run.choices
+        .iter()
+        .all(|(id, v)| run.status.get(id) != Some(&Reached) || r.choices.get(id) == Some(v))
+        && r.choices
+            .iter()
+            .all(|(id, v)| run.status.get(id) != Some(&Reached) || run.choices.get(id) == Some(v))
+}
+pub(super) const CHAPTERS: &str =
+    "SELECT d.id,d.title,d.content FROM documents d LEFT JOIN directories f ON d.directory_id=f.id
+        WHERE d.kind='body' ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id";
+
+pub(super) fn project(
+    c: &Connection,
+    b: &Board,
+    a: &Value,
+    author: bool,
+) -> Result<(Run, Option<String>, Reading)> {
+    let config = &a["reading"];
+    let trial = match string_at(config, "mode") {
+        "preview" => false,
+        "trial" => true,
+        _ => return invalid("reading.mode"),
+    };
+    let start = config["startId"].as_str();
+    let graph = Graph::new(b, false)?;
+    let seed = b.simulate(a, author)?;
+    let (run, mut answers) = if trial {
+        (graph.run(Choices::new(), author), seed.choices)
+    } else {
+        (seed, Choices::new())
+    };
+    let seed_route = a["seed"]
+        .as_str()
+        .filter(|_| trial && start.is_some() && a["trail"] == json!([]));
+    if let Some(id) = seed_route {
+        answers.clone_from(&b.branches.route(id)?.choices);
+    }
+    let fixed = a["routeId"].as_str().filter(|id| {
+        !trial
+            && b.branches
+                .routes
+                .iter()
+                .any(|r| r.id == *id && same_path(&run, r))
+    });
+    let mut reader = Reader {
+        b,
+        graph,
+        run,
+        author,
+        trial,
+        fixed,
+        answers,
+        seeding: seed_route.is_some(),
+        history: a.get("trail").map(decode).transpose()?,
+        result: Reading::default(),
+        doc_id: String::new(),
+        prior: start.is_some(),
+        jump: None,
+        jump_from: String::new(),
+    };
+    let mut stmt = c.prepare(CHAPTERS).map_err(err)?;
+    let mut rows = stmt.query([]).map_err(err)?;
+    let mut found = start.is_none();
+    let mut ids = BTreeSet::new();
+    let mut target = None;
+    while let Some(row) = rows.next().map_err(err)? {
+        let id: String = row.get(0).map_err(err)?;
+        ids.insert(id.clone());
+        if start == Some(&id) {
+            found = true;
+            reader.prior = false
+        }
+        if reader.stopped() {
+            continue;
+        }
+        if let Some((doc, point)) = &reader.jump {
+            if doc != &id {
+                continue;
+            }
+            if point.is_empty() {
+                reader.jump = None;
+            }
+        }
+        let title: String = row.get(1).map_err(err)?;
+        let raw: String = row.get(2).map_err(err)?;
+        reader.doc_id = id.clone();
+        let doc = doc::parse(&raw);
+        // Earlier chapters supply inherited time, but jumping to a chapter
+        // cannot be used to read text behind an unanswered decision.
+        let filtered = reader.filter(&doc, &Value::Null);
+        if !reader.prior {
+            reader.seeding = false;
+        }
+        let reached = reader.jump_from != id && target.as_ref() == Some(&id);
+        if let Some(page) = filtered {
+            let mut text = String::new();
+            crate::mcp_service::reads::render(&page, 0, &mut text, &mut vec![], false);
+            if !text.trim().is_empty() {
+                reader.result.pages.push(Page {
+                    id: id.clone(),
+                    title,
+                    content: page.to_string(),
+                    text,
+                    prior: reader.prior,
+                });
+            } else if reached && !reader.stopped() {
+                reader.result.problem =
+                    Some(json!({"documentId":reader.jump_from,"message":"跳转目标没有可读内容"}));
+            }
+        } else if reached && !reader.stopped() {
+            reader.result.problem =
+                Some(json!({"documentId":reader.jump_from,"message":"跳转目标在此路线不可见"}));
+        }
+        target = reader.jump.as_ref().map(|(id, _)| id.clone());
+        if reader
+            .jump
+            .as_ref()
+            .is_some_and(|(dest, _)| ids.contains(dest))
+        {
+            reader.doc_id = reader.jump_from.clone();
+            reader.result.problem = Some(
+                json!({"documentId":reader.jump_from,"message":"跳转目标位于前文或定位点已失效，暂不支持循环"}),
+            );
+            reader.jump = None;
+            break;
+        }
+    }
+    if !found {
+        return invalid("reading.startId");
+    }
+    if config["documentId"]
+        .as_str()
+        .is_some_and(|id| !ids.contains(id))
+    {
+        return invalid("reading.documentId");
+    }
+    if reader.jump.is_some() && !reader.stopped() {
+        reader.doc_id = reader.jump_from.clone();
+        reader.result.problem =
+            Some(json!({"documentId":reader.jump_from,"message":"跳转目标已移除或定位点不存在"}));
+    }
+    let mut matched = reader.fixed.map(str::to_owned);
+    if matched.is_none() && reader.run.unanswered == 0 {
+        reader.result.matches = b
+            .branches
+            .routes
+            .iter()
+            .filter(|r| same_path(&reader.run, r))
+            .map(|r| r.id.clone())
+            .collect();
+        if reader.result.matches.len() == 1 {
+            matched = reader.result.matches.first().cloned()
+        } else if reader.result.matches.len() > 1 {
+            reader.warn("多条命名路线匹配，时间安排请在路线预览中核对");
+        }
+    }
+    Ok((reader.run, matched, reader.result))
+}
+
+// Read-only MCP surface: return no raw TipTap tree or hidden source indices.
+// A document page uses Unicode offsets; a catalogue page uses chapter offsets.
+pub(super) fn read(c: &Connection, b: &Board, a: &Value) -> Result<Value> {
+    if a.get("groupId").is_some() {
+        return invalid("reading does not take groupId");
+    }
+    let (_, route, result) = project(c, b, a, a["includeSecrets"] == true)?;
+    let limit = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let id = a["reading"]["documentId"].as_str();
+    let pages: Vec<_> = result.pages.iter().filter(|p| !p.prior).collect();
+    let digest = doc::hash(&json!([route, a["reading"], a["choices"], result]));
+    if a["knownDigest"] == digest {
+        return Ok(json!({"unchanged":true,"digest":digest}));
+    }
+    let mut out = json!({"routeId":route,"digest":digest,"total":pages.len(),"offset":offset,"estimatedTokens":9999});
+    if let Some(prompt) = result.prompt {
+        out["prompt"] = prompt;
+        if !fits(&out, limit / 2) {
+            out["prompt"] = json!({"nodeId":out["prompt"]["nodeId"],"optionsOmitted":true});
+        }
+    }
+    if let Some(problem) = result.problem {
+        out["problem"] = problem
+    }
+    if !result.warnings.is_empty() {
+        out["warningsCount"] = json!(result.warnings.len())
+    }
+    if let Some(id) = id {
+        out["documentId"] = json!(id);
+        if let Some(page) = pages.iter().find(|p| p.id == id) {
+            out["visible"] = json!(true);
+            let chars = page
+                .text
+                .chars()
+                .skip(offset)
+                .take(limit * 4 + 1)
+                .collect::<Vec<_>>();
+            if chars.is_empty() && offset > page.text.chars().count() {
+                return invalid("reading offset");
+            }
+            let mut hi = chars.len();
+            let mut lo = 0;
+            while lo < hi {
+                let mid = (hi + lo).div_ceil(2);
+                out["text"] = json!(chars[..mid].iter().collect::<String>());
+                if fits(&out, limit - 18) {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if lo == 0 && !chars.is_empty() {
+                return invalid("increase maxTokens");
+            }
+            out["text"] = json!(chars[..lo].iter().collect::<String>());
+            if lo < chars.len() || offset + lo < page.text.chars().count() {
+                out["nextOffset"] = json!(offset + lo)
+            }
+        } else {
+            out["visible"] = json!(false)
+        }
+    } else {
+        if offset > pages.len() {
+            return invalid("reading offset");
+        }
+        out["items"] = json!([]);
+        for p in pages.iter().skip(offset).take(100) {
+            out["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":p.id,"title":p.title}));
+            if !fits(&out, limit - 18) {
+                out["items"].as_array_mut().unwrap().pop();
+                break;
+            }
+        }
+        let n = out["items"].as_array().unwrap().len();
+        if offset + n < pages.len() {
+            if n == 0 {
+                return invalid("increase maxTokens");
+            }
+            out["nextOffset"] = json!(offset + n)
+        }
+    }
+    out["estimatedTokens"] = json!(tokens(&out.to_string()));
+    if !fits(&out, limit) {
+        return invalid("increase maxTokens");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Connection, Board) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE directories(id TEXT,sort_order INTEGER,created_at INTEGER);
+            CREATE TABLE documents(id TEXT,title TEXT,content TEXT,kind TEXT,directory_id TEXT,sort_order INTEGER);").unwrap();
+        let b = Board {
+            branches: decode(&json!({
+                "groups":[{"id":"inn","name":"旅店"}],
+                "nodes":[{"groupId":"inn","id":"door","kind":"choice","title":"是否收留",
+                    "options":[{"id":"yes","label":"收留"},{"id":"no","label":"婉拒"}]},
+                    {"groupId":"inn","id":"pass","kind":"condition","title":"收留了旅客",
+                     "condition":{"kind":"choice","nodeId":"door","optionId":"yes"}}],
+                "routes":[{"id":"warm","name":"灯火长明","choices":{"door":"yes"}},
+                    {"id":"cold","name":"雪夜归途","choices":{"door":"no"}}]
+            }))
+            .unwrap(),
+            ..Board::default()
+        };
+        (db, b)
+    }
+    fn chapter(db: &Connection, id: &str, route: &str, children: Value) {
+        let doc = json!({"type":"doc","attrs":{"routeId":route},"content":[{"type":"paragraph","content":children}]});
+        db.execute(
+            "INSERT INTO documents VALUES(?1,?1,?2,'body',NULL,0)",
+            [id, &doc.to_string()],
+        )
+        .unwrap();
+    }
+    fn cue(jumps: Value) -> Value {
+        json!({"type":"storyCue","attrs":{"kind":"choice","id":"ask","nodeId":"door","jumps":jumps}})
+    }
+    fn run(db: &Connection, b: &Board, args: Value) -> Reading {
+        project(db, b, &args, true).unwrap().2
+    }
+    #[test]
+    fn mixed_paragraph_rewind_and_local_overrides() {
+        let (db, b) = fixture();
+        chapter(
+            &db,
+            "a",
+            "",
+            json!([
+            {"type":"text","text":"两声敲门"},cue(json!({})),
+            {"type":"text","text":"递上姜汤","marks":[{"type":"storyRoute","attrs":{"storyScope":{"kind":"node","id":"pass"}}}]},
+            {"type":"text","text":"借灯下山","marks":[{"type":"storyRoute","attrs":{"routeId":"cold"}}]},
+            {"type":"timeAnchor","attrs":{"stamp":{"id":"coldOnly"}},"marks":[{"type":"storyRoute","attrs":{"routeId":"cold"}}]},
+            {"type":"text","text":"暴风雪来临"}]),
+        );
+        chapter(
+            &db,
+            "b",
+            "cold",
+            json!([
+                {"type":"text","text":"不应出现"},
+                {"type":"text","text":"共用对白","marks":[{"type":"storyRoute","attrs":{"routeId":""}}]},
+                {"type":"text","text":"两条路线","marks":[{"type":"storyRoute","attrs":{"storyScope":{"kind":"routes","ids":["warm","cold"]}}}]}
+            ]),
+        );
+        chapter(
+            &db,
+            "c",
+            "",
+            json!([{"type":"image","attrs":{"src":"snow","storyScope":{"kind":"routes","ids":["cold"]}}}]),
+        );
+        chapter(&db, "d", "?", json!([{"type":"text","text":"待确定"}]));
+        let trial = json!({"reading":{"mode":"trial"},"trail":[]});
+        let pending = run(&db, &b, trial.clone());
+        assert_eq!(pending.pages.len(), 1);
+        assert_eq!(pending.pages[0].text.trim(), "两声敲门");
+        assert_eq!(pending.prompt.unwrap()["nodeId"], "door");
+        for option in ["yes", "no", "gone"] {
+            let mut req = trial.clone();
+            req["trail"] = json!([{"nodeId":"door","optionId":option}]);
+            let viewed = run(&db, &b, req);
+            if option == "gone" {
+                assert!(viewed.prompt.is_some() && viewed.trail.is_empty());
+                continue;
+            }
+            let warm = option == "yes";
+            assert_eq!(viewed.pages.len(), if warm { 2 } else { 3 });
+            let page = &viewed.pages[0];
+            assert_eq!(page.text.contains("递上姜汤"), warm);
+            assert_eq!(page.text.contains("借灯下山"), !warm);
+            assert_eq!(page.content.contains("coldOnly"), !warm);
+            assert_eq!(page.text.matches("暴风雪来临").count(), 1);
+            assert!(viewed.pages[1].text.contains("共用对白两条路线"));
+            assert_eq!(viewed.pages[1].text.contains("不应出现"), !warm);
+        }
+        let again = run(&db, &b, trial);
+        assert_eq!(again.pages[0].text.trim(), "两声敲门");
+    }
+    #[test]
+    fn repeated_question_reuses_one_answer_but_follows_each_visible_jump() {
+        let (db, b) = fixture();
+        let repeat = |id: &str, destination: Value| {
+            let mut marker = cue(json!({"yes":destination}));
+            marker["attrs"]["id"] = json!(id);
+            marker
+        };
+        chapter(
+            &db,
+            "a",
+            "",
+            json!([
+                {"type":"text","text":"敲门"}, cue(json!({})),
+                {"type":"text","text":"门口"},
+                repeat("again",json!({"documentId":"a","pointId":"inside"})),
+                {"type":"text","text":"道别"},
+                {"type":"storyCue","attrs":{"kind":"point","id":"inside"}},
+                {"type":"text","text":"风雪"}
+            ]),
+        );
+        chapter(
+            &db,
+            "b",
+            "",
+            json!([repeat("later",json!({"documentId":"d"})),{"type":"text","text":"送行"}]),
+        );
+        chapter(&db, "c", "", json!([{"type":"text","text":"山路"}]));
+        chapter(&db, "d", "", json!([{"type":"text","text":"清晨"}]));
+
+        let trail = |option: &str| {
+            json!({"reading":{"mode":"trial"},
+            "trail":[{"nodeId":"door","optionId":option}]})
+        };
+        for args in [
+            trail("yes"),
+            json!({"reading":{"mode":"trial"},"choices":{"door":"yes"}}),
+            json!({"reading":{"mode":"preview"},"routeId":"warm"}),
+        ] {
+            let r = run(&db, &b, args.clone());
+            assert!(r.prompt.is_none() && r.problem.is_none(), "{args}");
+            if args["reading"]["mode"] == "trial" {
+                assert_eq!(r.trail.len(), 1);
+            }
+            assert!(!r.pages[0].text.contains("道别"), "{args}");
+            assert!(r.pages[0].text.contains("风雪"));
+            assert!(!r.pages[1].text.contains("送行"));
+            assert_eq!(r.pages.len(), 3);
+            assert_eq!(r.pages[2].id, "d");
+        }
+
+        let rewind = run(&db, &b, json!({"reading":{"mode":"trial"},"trail":[]}));
+        assert_eq!(rewind.prompt.unwrap()["nodeId"], "door");
+        assert_eq!(rewind.pages[0].text.trim(), "敲门");
+        let changed = run(&db, &b, trail("no"));
+        assert_eq!(changed.trail.len(), 1);
+        assert!(changed.pages[0].text.contains("道别"));
+        assert!(changed.pages[1].text.contains("送行"));
+        assert_eq!(changed.pages[2].id, "c");
+    }
+    #[test]
+    fn jumps_only_to_visible_forward_targets() {
+        for (target, ok) in [
+            (json!({"documentId":"a","pointId":"next"}), true),
+            (json!({"documentId":"a"}), false),
+            (json!({"documentId":"b"}), true),
+            (json!({"documentId":"missing"}), false),
+            (json!({"documentId":"b","pointId":"lost"}), false),
+            (json!({"documentId":"c"}), false),
+            (json!({"documentId":"b","pointId":"hidden"}), false),
+        ] {
+            let (db, b) = fixture();
+            chapter(
+                &db,
+                "a",
+                "",
+                json!([cue(json!({"yes":target})),{"type":"text","text":"跳过这里"},
+                {"type":"storyCue","attrs":{"kind":"point","id":"next"}},{"type":"text","text":"到达篇内"}]),
+            );
+            chapter(
+                &db,
+                "b",
+                "",
+                json!([{"type":"storyCue","attrs":{"kind":"point","id":"hidden"},"marks":[{"type":"storyRoute","attrs":{"routeId":"cold"}}]},cue(json!({})),{"type":"text","text":"到达次篇"}]),
+            );
+            chapter(&db, "c", "cold", json!([{"type":"text","text":"隐藏"}]));
+            let r = run(
+                &db,
+                &b,
+                json!({"reading":{"mode":"trial"},"choices":{"door":"yes"}}),
+            );
+            assert_eq!(r.problem.is_none(), ok, "{target} {:?}", r.problem);
+            assert_eq!(r.trail.len(), 1);
+            assert!(!r
+                .pages
+                .iter()
+                .any(|p| p.text.contains("跳过这里") || p.text.contains("隐藏")));
+            if ok {
+                assert!(r.pages.last().unwrap().text.contains("到达次篇"))
+            }
+        }
+    }
+    #[test]
+    fn start_with_route_and_paginate_unicode() {
+        let (db, b) = fixture();
+        chapter(&db, "a", "", json!([cue(json!({}))]));
+        let text = "🌨借灯下山".repeat(400);
+        chapter(&db, "b", "cold", json!([{"type":"text","text":text}]));
+        let req = json!({"reading":{"mode":"trial","startId":"b"},"trail":[],"seed":"cold"});
+        let r = run(&db, &b, req);
+        assert!(r.pages[0].prior && !r.pages[1].prior);
+        assert_eq!(r.trail[0].option_id, "no");
+        let mut req =
+            json!({"reading":{"mode":"preview","documentId":"b"},"routeId":"cold","maxTokens":500});
+        let mut full = String::new();
+        loop {
+            let resp = read(&db, &b, &req).unwrap();
+            assert!(fits(&resp, 500));
+            full.push_str(resp["text"].as_str().unwrap());
+            let Some(offset) = resp["nextOffset"].as_u64() else {
+                req["knownDigest"] = resp["digest"].clone();
+                break;
+            };
+            assert_eq!(offset as usize, full.chars().count());
+            req["offset"] = json!(offset);
+        }
+        assert_eq!(full.trim(), text);
+        assert_eq!(read(&db, &b, &req).unwrap()["unchanged"], true);
+        req["routeId"] = json!("warm");
+        assert_eq!(read(&db, &b, &req).unwrap()["visible"], false);
+    }
+}

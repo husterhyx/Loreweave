@@ -36,7 +36,18 @@ fn edition(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!("help-{:x}", hash.finalize()))
 }
 
-pub(super) fn install(root: &Path, source: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn install_on_startup(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Development restarts see intermediate edits to the bundled guide.
+    if cfg!(debug_assertions) {
+        return Ok(());
+    }
+    if let Some(source) = super::bundled_project_source("help-project") {
+        install(root, &source)?;
+    }
+    Ok(())
+}
+
+fn install(root: &Path, source: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let parent = root.parent().ok_or("Missing data directory")?;
     let record_path = parent.join(INITIALIZATION_RECORD_FILE);
     let mut record: InitializationRecord = serde_json::from_slice(&fs::read(&record_path)?)?;
@@ -95,6 +106,12 @@ pub(super) fn check_backup_round_trip(root: &Path) {
     export_project(id.clone(), path.to_string_lossy().into()).unwrap();
     let restored = import_project(path.to_string_lossy().into()).unwrap();
     assert_ne!(id, restored.id);
+    assert!(
+        restored
+            .name
+            .starts_with(&format!("帮助 {}｜", env!("CARGO_PKG_VERSION"))),
+        "Run node scripts/update-bundled-help.mjs to update the bundled help title"
+    );
     assert_eq!(
         restored.name,
         fs::read_to_string(source.join("project.json")).unwrap()
@@ -137,6 +154,29 @@ mod tests {
         copy_directory_recursively(&bundled_project_source("help-project").unwrap(), &source)
             .unwrap();
         (temp, root, source)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn development_startup_skips_help_and_preserves_existing_projects() {
+        let (temp, root, _) = fixture();
+        initialize_bundled_projects(&root).unwrap();
+        let record = temp.0.join(INITIALIZATION_RECORD_FILE);
+        let before = fs::read(&record).unwrap();
+        install_on_startup(&root).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert!(root.join("example-project/project.json").is_file());
+
+        let existing = root.join("help-project");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("project.json"), "我的帮助笔记").unwrap();
+        install_on_startup(&root).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_to_string(existing.join("project.json")).unwrap(),
+            "我的帮助笔记"
+        );
+        assert_eq!(fs::read(record).unwrap(), before);
     }
 
     #[test]

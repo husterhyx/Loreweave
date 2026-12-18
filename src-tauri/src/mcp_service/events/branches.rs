@@ -3,6 +3,8 @@
 use super::*;
 use memory::context::{fits, tokens};
 mod engine;
+pub(in crate::mcp_service) mod passages;
+mod reading;
 use engine::{Graph, Run};
 #[cfg(test)]
 pub(super) mod acceptance;
@@ -103,7 +105,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
     serde_json::from_value(v.clone()).map_err(|e| format!("INVALID_ARGUMENT: {e}"))
 }
 pub(in crate::mcp_service) fn marked(n: &Value) -> bool {
-    n["marks"]
+    n["type"] == "storyCue" || n["attrs"]["storyScope"].is_object() || n["marks"]
         .as_array()
         .is_some_and(|ms| ms.iter().any(|m| m["type"] == "storyRoute"))
         || n["content"]
@@ -332,6 +334,12 @@ impl Board {
                 .filter(|e| e.active() && scheduled.contains(e.id.as_str()))
                 .collect();
             for route in &self.branches.routes {
+                if run.choices.iter().any(|(id, option)| {
+                    run.status.get(id) == Some(&engine::Status::Reached)
+                        && route.choices.get(id) != Some(option)
+                }) {
+                    continue;
+                }
                 let path = graph.run(route.choices.clone(), author);
                 let mut view = Board {
                     events: relevant
@@ -503,22 +511,31 @@ pub(crate) fn preview_route(project_id: String, request: Value) -> Result<Value>
     let c = store::open_database(&project_id)?;
     let mut b = Board::load(&c)?;
     let revision = doc::hash(&json!(b));
-    let run = b.simulate(&request, true)?;
-    if request.get("routeId").is_none() && request.get("choices").is_none() {
+    let (run, route, reading) = if request.get("reading").is_some() {
+        let (run, route, pages) = reading::project(&c, &b, &request, true)?;
+        (run, route, Some(pages))
+    } else {
+        (b.simulate(&request, true)?, request["routeId"].as_str().map(str::to_owned), None)
+    };
+    if route.is_none() && (reading.is_some() || request.get("choices").is_none()) {
         b.anchor_times = b.shared_anchor_times(&run, true)?;
+        b.anchor_times.retain(|id, _| !matches!(run.events.get(id), Some(engine::Status::Blocked | engine::Status::Pending)));
     }
-    b.project(&run, request["routeId"].as_str())?;
+    b.project(&run, route.as_deref())?;
     let mut board = display(&c, &b, String::new())?;
     board["revision"] = json!(revision);
     board["projectedRoute"] = json!(b.route_id.as_deref().unwrap_or(""));
     board["excludedEvents"] = json!(b.route_events);
     board["uncertainEvents"] = json!(b.route_uncertain);
     board["anchorTimes"] = json!(b.anchor_times);
-    Ok(json!({"board":board,"run":run}))
+    Ok(json!({"board":board,"run":run,"reading":reading}))
 }
 
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
     let b = Board::load(c)?;
+    if a.get("reading").is_some() {
+        return reading::read(c, &b, a);
+    }
     let story = &b.branches;
     let group = a["groupId"].as_str();
     if group.is_some_and(|id| !story.groups.iter().any(|g| g.id == id)) {

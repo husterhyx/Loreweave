@@ -1,6 +1,9 @@
 // Node.js 22.13+; edits only the bundled template, never the user's projects.
 import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const projectFile = new URL('../src-tauri/resources/help-project/project.json', import.meta.url);
 const db = new DatabaseSync(fileURLToPath(new URL('../src-tauri/resources/help-project/loreweave.sqlite', import.meta.url)));
 const p = text => ({ type: 'paragraph', content: [{ type: 'text', text }] });
 const h = text => ({ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text }] });
@@ -142,9 +145,15 @@ try {
     p('用「连接已有节点」跨组串联剧情。编辑节点的适用范围，可按另一组的选择、已发生事件或人物状态指定条件，也可暂放在「待确定」。描述性条件由你判断。'),
     p('切到「路线预演」，在右侧切换选择，观察高亮路径和结局。上游选择改变时，暂时不可用的回答会保留。恢复前提后，可以继续沿原路线前进。点「另存路线」为组合命名。'),
     p('时间线与关系中心可以切换已保存的路线。预演时选中事件，展开「调整本路线时间」可单独调整，随时能恢复共享时间。通过「定位原文」回到正文，重新打开剧情结构可继续查看。'),
-    p('保存路线后，正文右栏出现「剧情路线」。整篇可指定路线，选中文字可单独设置局部范围。悬浮查看动态资料时，优先使用鼠标所在文字的路线。'),
+    p('建好分支节点后，正文右栏出现「剧情路线」。整篇可指定路线，选中文字可单独设置局部范围。悬浮查看动态资料时，优先使用鼠标所在文字的路线。'),
     p('共用场景可保留「通用」。各条适用路线时间一致时，正文锚点显示具体时间。看到「时间因路线而异」可指定路线核对。若当前路线不经过事件或关联事件已失效，仍可点击锚点重新关联。单篇正文审阅会自动沿用整篇路线。'),
     p('预演在本机完成。AI 用 get_branches 查询，完整读写权限才可用 manage_branches 编排结构。时间、关系与上下文查询可指定 routeId 或临时 choices。迁移分支资料请用完整项目备份。'),
+    h('十二、路线阅读与互动试读'),
+    p('把光标放在「两声敲门」后，展开正文右栏的「剧情路线」，插入「是否收留旅客」这个选择。选中「递上姜汤」，打开「多条路线、事件与条件 → 满足条件」，选「收留」。再给「借灯下山」选「婉拒」。共用的「暴风雪来临」保持通用。'),
+    p('点顶栏的「路线试读」，切换已保存的路线。目录和查找只包含可读内容。局部范围优先，即使整篇属于另一条路线，标为通用的一句仍会显示。选「全部正文」可查看原稿。'),
+    p('切到「互动试读」，从头或指定正文开始。遇到选择时停下，作答后自动接到后文。同一问题只回答一次，再次出现时会沿用回答，按当前标记的设置跳转。点选择标记，展开「指定跳转」，选择后续正文或提前插好的定位点。只能向后文跳转。'),
+    p('点「试读信息」查看选择、时间和人物状态。点正文可核对此处时间，重选会清除从该处起的决定。每个项目在本机自动保留一份进度。改稿后失效的回答会重新询问。只有点「另存为命名路线」并保存才会增加项目路线。'),
+    p('授予项目「完整读写」权限后，AI 可以按原文短句或段内位置设置路线、插入选择和定位点、指定跳转。新建和编辑正文都支持一次提交多处标记，无需发送整篇原稿。请在「路线试读」中重选一次，核对不同选项下可见的文字。'),
     url('完整 MCP 工具与配置说明', 'https://github.com/husterhyx/Loreweave/blob/main/docs/mcp.md'),
   ]);
   const guideId = 'df08a208-0d28-4e7c-84d0-13a9433be604';
@@ -192,6 +201,7 @@ try {
   if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok') throw new Error('Invalid bundled database');
   if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Broken foreign keys');
   db.exec('COMMIT');
-  console.log('Updated bundled help; SQLite integrity and foreign keys verified.');
 } catch (error) { db.exec('ROLLBACK'); throw error; }
 finally { db.close(); }
+writeFileSync(projectFile, `帮助 ${version}｜开始你的第一篇故事`);
+console.log(`Updated bundled help for ${version}; SQLite integrity and foreign keys verified.`);

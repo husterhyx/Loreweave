@@ -63,11 +63,8 @@ pub fn configure_resource_directory(app: &tauri::AppHandle) {
 pub fn configure_local_projects(app: &tauri::AppHandle) {
     if let Ok(root) = projects_root() {
         let _ = app.asset_protocol_scope().allow_directory(&root, true);
-        // Run once before the project list and sync start, never on each database access.
-        if let Some(source) = bundled_project_source("help-project") {
-            if let Err(error) = bundled_help::install(&root, &source) {
-                eprintln!("Could not import bundled help: {error}");
-            }
+        if let Err(error) = bundled_help::install_on_startup(&root) {
+            eprintln!("Could not import bundled help: {error}");
         }
     }
 }

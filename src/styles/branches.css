@@ -40,11 +40,3 @@
   padding: 6px 18px;
   background: var(--mc-card);
 }
-.sidebar .review-launch.br-launch {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  margin: 0 0 7px;
-}

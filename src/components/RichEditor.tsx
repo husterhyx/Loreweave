@@ -1,4 +1,5 @@
 import {StoryRoute} from "./RouteScope";
+import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
 import type {StoryModel} from "./StoryTime";
 import SettingCard, { SettingHistoryDialog } from "./SettingCard";
@@ -29,6 +30,9 @@ type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThrea
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { position?: number; card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
+export function readingExtensions() {
+  return [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, TimeAnchor, StoryRoute, StoryCue, StoryImage];
+}
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
 function contentValue(content: string) { try { return JSON.parse(content); } catch { return content; } }
@@ -150,7 +154,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     onChangeRef.current(JSON.stringify(normalized));
   }, []);
   const editor = useEditor({
-    extensions: [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Placeholder.configure({ placeholder: "开始书写你的故事…" }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, TimeAnchor, StoryRoute, StoryImage],
+    extensions: [...readingExtensions(), Placeholder.configure({ placeholder: "开始书写你的故事…" })],
     content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: {
       mousedown: (_view, event) => { imagePointerSelectionRef.current = event.target instanceof Element && Boolean(event.target.closest("[data-story-image]")); hideMenu(); return false; },
       keyup: () => { window.setTimeout(revealMenu, 0); return false; },
@@ -242,6 +246,9 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     const { from, to } = editor.state.selection;
     editor.commands.setContent(incoming, { emitUpdate: false });
     const routeId=incoming?.attrs?.routeId??null;
+    const scope=incoming?.attrs?.storyScope??null;
+    if(JSON.stringify(editor.state.doc.attrs.storyScope)!==JSON.stringify(scope))
+      editor.view.dispatch(editor.state.tr.setDocAttribute("storyScope",scope).setMeta("preventUpdate",true).setMeta("addToHistory",false));
     if(editor.state.doc.attrs.routeId!==routeId)
       editor.view.dispatch(editor.state.tr.setDocAttribute("routeId",routeId).setMeta("preventUpdate",true).setMeta("addToHistory",false));
     const timeMode=incoming?.attrs?.timeMode??null;
@@ -476,6 +483,12 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
         event.preventDefault();
     }}
     onClick={(event) => { setHoveredReference(null); if(preview)return;
+    const cue = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-story-cue]") : null;
+    if (cue && story) {
+      const pos = editor.view.posAtDOM(cue,0);
+      openPassage(editor, "change", pos);
+      return;
+    }
     if (event.altKey && story) {
       const reference = findReference(event.target);
       const setting = reference && referenceTargets.find((t) => t.id === reference.dataset.targetId);

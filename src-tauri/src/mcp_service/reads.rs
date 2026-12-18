@@ -255,6 +255,12 @@ pub(super) fn render(
     semantic: bool,
 ) {
     if semantic {
+        if v["type"] == "storyCue" {
+            refs.push(json!({"block":index,"offset":text.chars().count(),"storyCue":v["attrs"]}));
+        }
+        if v["attrs"]["storyScope"].is_object() {
+            refs.push(json!({"block":index,"offset":text.chars().count(),"storyScope":v["attrs"]["storyScope"]}));
+        }
         if v["type"] == "timeAnchor" {
             let s = &v["attrs"]["stamp"];
             let mut marker = json!({"block":index,"offset":text.chars().count(),"anchorId":s["id"],"timelineId":s["timelineId"]});
@@ -275,6 +281,20 @@ pub(super) fn render(
             .chain(std::iter::once(v))
         {
             let a = &mark["attrs"];
+            if mark["type"] == "storyRoute" {
+                let length = match v["type"].as_str() {
+                    Some("hardBreak") => 1,
+                    Some("flagToken") => v["attrs"]["title"].as_str().unwrap_or("Flag").chars().count(),
+                    _ => v["text"].as_str().unwrap_or_default().chars().count(),
+                };
+                let mut span = json!({"block":index,"offset":text.chars().count(),"length":length});
+                if a["storyScope"].is_object() {
+                    span["storyScope"] = a["storyScope"].clone();
+                } else {
+                    span["routeId"] = json!(a["routeId"].as_str().unwrap_or_default());
+                }
+                refs.push(span);
+            }
             if let Some(id) = a["targetId"].as_str() {
                 match mark["type"].as_str() {
                     Some("manualLink" | "documentReference") => {
@@ -318,6 +338,36 @@ pub(super) fn render(
     }
 }
 
+// Formatting and automatic links split a single passage into multiple
+// text nodes. Report one contiguous range while keeping every other ref.
+fn compact_passages(refs: Vec<Value>) -> Vec<Value> {
+    if !refs.iter().any(|r| r.get("length").is_some()) {
+        return refs;
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(refs.len());
+    let mut last: Option<usize> = None;
+    for r in refs {
+        if let Some(len) = r["length"].as_u64() {
+            if let Some(i) = last {
+                let prev = &mut out[i];
+                let n = prev["length"].as_u64().unwrap_or_default();
+                if len > 0 && prev["block"] == r["block"] && prev["routeId"] == r["routeId"]
+                    && prev["storyScope"] == r["storyScope"]
+                    && r["offset"].as_u64() == Some(prev["offset"].as_u64().unwrap_or_default() + n)
+                {
+                    prev["length"] = json!(n + len);
+                    continue;
+                }
+            }
+            last = (len > 0).then_some(out.len());
+        } else if r.get("offset").is_some() {
+            last = None;
+        }
+        out.push(r);
+    }
+    out
+}
+
 fn check_revision(d: &store::Document, args: &Value) -> Result<()> {
     if (bounds(args).0 > 0 || args.get("expectedRevision").is_some())
         && args["expectedRevision"] != d.revision
@@ -348,6 +398,9 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
         }
     }
     if mode == "semantic" {
+        if content["attrs"]["storyScope"].is_object() {
+            out["storyScope"] = content["attrs"]["storyScope"].clone()
+        }
         if let Some(id) = content["attrs"]["routeId"].as_str() {
             out["routeId"] = json!(id)
         }
@@ -356,7 +409,7 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
         }
     }
     if !refs.is_empty() {
-        out["refs"] = Value::Array(refs);
+        out["refs"] = Value::Array(compact_passages(refs));
     }
     out[if mode == "outline" {
         "headings"

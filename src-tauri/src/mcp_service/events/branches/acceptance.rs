@@ -3,6 +3,7 @@
 use crate::mcp_service::{events, execute, memory::context::fits};
 use crate::project_store as store;
 use serde_json::{json, Value};
+mod writes;
 
 fn node<'a>(result: &'a Value, id: &str) -> &'a Value {
     result["items"]
@@ -76,17 +77,23 @@ fn graph(events: &[Value], line: &Value) -> Value {
 }
 
 fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
-    // Local marks are written by the author in the editor. Read exactly at
-    // both boundaries after a non-BMP character, using MCP scalar offsets.
+    // Add markup around an existing anchor without replacing the paragraph.
     let mut body = store::create_document(id.into(), "雪夜".into(), "body".into(), None).unwrap();
-    body.content = json!({"type":"doc","attrs":{"routeId":"welcome","timeMode":"independent"},
+    body.content = json!({"type":"doc","attrs":{"timeMode":"independent"},
         "content":[{"type":"paragraph","content":[
             {"type":"timeAnchor","attrs":{"stamp":{"id":"snow","timelineId":clock,"eventId":storm,"phase":"after"}}},
-            {"type":"text","text":"🌨️"},
-            {"type":"text","text":"门已锁","marks":[{"type":"storyRoute","attrs":{"routeId":"refuse"}}]},
-            {"type":"text","text":"天将明"}
+            {"type":"text","text":"🌨️门已锁天将明"}
         ]}]}).to_string();
     store::save_document(id.into(), body.clone()).unwrap();
+    let rev=execute("read_document",&json!({"projectId":id,"documentId":body.id,"mode":"semantic"})).unwrap();
+    execute("edit_document",&json!({"projectId":id,"documentId":body.id,"operationId":events::uuid(),
+        "expectedRevision":rev["revision"],"passages":[{"scope":"welcome"},
+            {"blockIndex":0,"offset":2,"endOffset":5,"scope":"refuse"}]})).unwrap();
+    for (route, visible) in [("refuse", "门已锁"), ("welcome", "🌨️天将明")] {
+        let view = execute("get_branches", &json!({"projectId":id,"routeId":route,
+            "reading":{"mode":"preview","documentId":body.id},"maxTokens":500})).unwrap();
+        assert_eq!(view["text"].as_str().unwrap().trim(), visible);
+    }
     let mixed = json!({"projectId":id,"time":{"documentId":body.id,"offset":0,"endOffset":6}});
     assert!(execute("get_context", &mixed).unwrap_err().contains("跨越"));
     for (offset, route, key, at) in [
@@ -245,6 +252,17 @@ fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
         .as_str()
         .unwrap()
         .contains("20:00"));
+    let trial = events::branches::preview_route(id.into(),json!({"reading":{"mode":"trial"},"trail":[]})).unwrap();
+    assert_eq!(trial["board"]["anchorTimes"][key.as_str().unwrap()][line]["slot"]["start"],"1");
+    let mut scoped = mark(key,"visible");
+    scoped["attrs"] = json!({"storyScope":{"kind":"event","id":key}});
+    body.content = json!({"type":"doc","content":[scoped]}).to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    for (route,visible) in [("refuse",false),("welcome",true)] {
+        let view = execute("get_branches",&json!({"projectId":id,"routeId":route,
+            "reading":{"mode":"preview","documentId":body.id}})).unwrap();
+        assert_eq!(view["visible"],visible);
+    }
     store::delete_document(id.into(), body.id).unwrap();
 }
 
@@ -482,6 +500,7 @@ pub(crate) fn exercise(id: &str) {
     }
     assert_eq!(ids.len(), 9);
     access("write");
+    writes::exercise(id, subject, storm);
     check_passage(id, clock, storm, subject);
     check_shared_anchors(id, clock, &saved[0]["eventId"], storm);
     // Convergence preserves earlier facts until a shared event explicitly

@@ -41,13 +41,13 @@ export function ReviewCounts({
 }) {
   const count = model.board.threads.filter(needsReview).length;
   return (
-    <div className="review-launchers">
-      <button className="review-launch" onClick={onOpen} title="待处理包含所有需复核的批注">
+    <>
+      <button onClick={onOpen} title="待处理包含所有需复核的批注">
         <MessageSquareText size={15} />
         审阅中心 {count}
       </button>
       <button
-        className="review-launch review-check-launch"
+        className="review-check-launch"
         data-warning={model.enabled && model.issues.length > 0}
         onClick={onLocal}
         title="查看引用、Flag 和记忆来源的检查结果"
@@ -55,7 +55,7 @@ export function ReviewCounts({
         <ListChecks size={15} />
         {model.enabled ? localLabel(model) : "检查已关"}
       </button>
-    </div>
+    </>
   );
 }
 

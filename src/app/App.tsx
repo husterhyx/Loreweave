@@ -1,5 +1,6 @@
 import "../styles/branches.css";
 import {BodyRoute} from "../components/RouteScope";
+import { PassageTools } from "../components/PassageTools";
 import {GitBranch} from "lucide-react";
 import Relations, {SettingRelations} from "../components/Relations";
 import {Network as RelationIcon} from "lucide-react";
@@ -104,6 +105,7 @@ import {
 } from "../lib/project-api";
 
 const Branches = lazy(() => import("../components/Branches"));
+const ReadingRoom = lazy(() => import("../components/ReadingRoom"));
 const kinds: { value: DocumentKind; label: string }[] = [
   { value: "setting", label: "设定" },
   { value: "body", label: "正文" },
@@ -408,6 +410,18 @@ export default function App() {
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
   const [branchView,setBranchView]=useState<{projectId:string;active:boolean}>();
+  const [readingProject,readProject]=useState<string>();
+  const [resumeTrial,offerResume]=useState(false);
+  useEffect(()=>{readProject(undefined);offerResume(false)},[project?.id]);
+  async function openReader(){
+    if(!project)return;
+    try{
+      await flushPendingSave();
+      await settleLocalWrites();
+      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
+      readProject(project.id);
+    }catch(e){setStatus(String(e))}
+  }
   useEffect(()=>setBranchView(undefined),[project?.id]);
   async function openBranches(){
     if(!project)return;
@@ -2230,15 +2244,24 @@ export default function App() {
           <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => { if (!open) setProjectPickerQuery(""); return !open; }); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
           {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); void selectProject(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
-        <div className="create with-memory">
-          <button onClick={() => openDocumentDialog()}><Plus size={15} aria-hidden />新建文档</button>
-          <button className="memory-launcher" onClick={() => void openMemory({ tab: "all" })}><BookMarked size={14} aria-hidden />项目记忆</button>
+        <div className="sidebar-actions">
+          <button className="new-document" onClick={() => openDocumentDialog()}>
+            <Plus size={15} aria-hidden />新建文档
+          </button>
+          <button onClick={() => void openMemory({ tab: "all" })}>
+            <BookMarked size={15} aria-hidden />项目记忆
+          </button>
+          <button onClick={() => void openBranches()}>
+            <GitBranch size={15} aria-hidden />剧情结构
+          </button>
+          <button onClick={() => void openTimeline()}>
+            <GitCommitVertical size={15} aria-hidden />时间线
+          </button>
+          <button onClick={() => void openRelations()}>
+            <RelationIcon size={15} aria-hidden />关系中心{relationPending ? " " + relationPending : ""}
+          </button>
+          <ReviewCounts model={reviews} onOpen={() => void openReviews()} onLocal={() => void openReviews(undefined, undefined, true)} />
         </div>
-        <div className="review-launchers rw-launchers"><button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
-          <GitCommitVertical size={15} />时间线
-        </button><button className="review-launch" onClick={()=>void openRelations()}><RelationIcon size={15}/>关系中心{relationPending? " "+relationPending:""}</button></div>
-        <button className="review-launch br-launch" onClick={()=>void openBranches()}><GitBranch size={15}/>剧情结构</button>
-        <ReviewCounts model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)} />
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
           <input
@@ -2431,6 +2454,8 @@ export default function App() {
               >
                 ◉ 预览
               </button>
+              {active?.kind==="body"&&!!(story.board?.branches?.nodes.length||story.board?.branches?.routes.length)&&
+                <button className="rr-launch" onClick={()=>void openReader()} title="按剧情路线阅读或互动试读"><GitBranch size={14}/>{resumeTrial?"继续试读":"路线试读"}</button>}
             </span>
           </div>
         </header>
@@ -2833,6 +2858,18 @@ export default function App() {
         </Dialog>
       )}
       {story.dialog}
+      {active?.kind==="body"&&!preview&&<PassageTools editor={story.editor} board={story.board} activeId={active.id} docs={readingBodyDocuments} openBranches={()=>void openBranches()}/>}
+      {readingProject===project.id&&story.board&&active&&<Suspense fallback={null}>
+        <ReadingRoom key={project.id} projectId={project.id} activeId={active.id} board={story.board} docs={documents}
+          bodies={readingBodyDocuments} sources={sources} autoPage={previewAutoPaging} resumeTrial={resumeTrial}
+          styleClass={`spacing-${editorSpacing} text-scale-${editorTextScale} font-${editorFont}`}
+          close={()=>{readProject(undefined);offerResume(false)}}
+          full={()=>{readProject(undefined);offerResume(false);enterPreview()}}
+          edit={(id,trial)=>{readProject(undefined);offerResume(trial);navigateToDocument(id,{preview:false})}}
+          structure={()=>{readProject(undefined);void openBranches()}}
+          saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
+        />
+      </Suspense>}
       {branchView?.projectId===project.id&&story.board&&<Suspense fallback={null}><Branches key={project.id} projectId={project.id} board={story.board} docs={documents} active={branchView.active}
         ready={()=>!mcpBusyRef.current()} close={()=>setBranchView({...branchView,active:false})}
         saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}

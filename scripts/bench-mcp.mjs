@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { getEncoding } from "js-tiktoken";
 
 // Reuse the isolated integration fixture and the actual service serializers.
@@ -36,6 +37,29 @@ const rows = Object.entries(samples).map(([name, responses]) => {
 });
 console.log("内置示例 · o200k_base · tools 为工具定义数组，单独计量");
 console.table(rows);
+
+// The same three passage changes as in docs/mcp.md. Count argument JSON
+// only. Each separate write needs fresh revision and operation identifiers.
+const passages = [
+  { blockIndex: 0, choice: "guest" },
+  { quote: "请进。", scope: { kind: "node", id: "guest", optionId: "accept" } },
+  { quote: "请下山。", scope: { kind: "node", id: "guest", optionId: "decline" } },
+];
+function passageCost(ops, i = 0) {
+  const expectedRevision = createHash("sha256").update("revision" + i).digest("hex");
+  const args = {
+    projectId: "2bdb531f-912d-4fc3-af54-43cdb13b107c",
+    documentId: "b9dd8a70-0250-476a-8dc2-25c73f0319cf",
+    operationId: "b6f8069d-fbe5-4161-937a-a4e274b326d" + i,
+    expectedRevision,
+    passages: ops,
+  };
+  return encoding.encode(JSON.stringify(args), [], []).length;
+}
+const combined = passageCost(passages);
+const separate = passages.reduce((sum, op, i) => sum + passageCost([op], i), 0);
+console.log("同篇选择和两句分支 · 仅 edit_document 请求参数 · o200k_base", { combined, separate });
+
 const timing = lines.find(line => line.startsWith("MCP_TIMING="));
 if (!timing) throw new Error("未返回千篇文档性能样本");
 console.log("1,000 篇合成文档 · 预热后 20 次 · 微秒");

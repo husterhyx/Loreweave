@@ -20,18 +20,6 @@
   --mc-warning: #92431a;
   color-scheme: light;
 }
-.sidebar .create.with-memory { gap: 8px; margin: 0 0 13px; }
-.sidebar .create.with-memory button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  flex: 1; width: auto; min-width: 0; height: 36px; padding: 0 4px;
-  white-space: nowrap; font-size: 12px; font-weight: 600;
-}
-.sidebar .create.with-memory button:first-child:hover { background: #bba4f3; }
-.sidebar .create .memory-launcher { color: #dfd2fa; background: #342e41; border-color: #584d6b; }
-.sidebar .create .memory-launcher:hover { color: #f5efff; background: #433653; border-color: #967ac8; }
-html.light-theme .sidebar .create .memory-launcher { color: #594278; background: #f3eefb; border-color: #d7c9ed; }
-html.light-theme .sidebar .create .memory-launcher:hover { color: #462e67; background: #e9def9; border-color: #b69bdc; }
-.sidebar .create.with-memory button:focus-visible { outline: 2px solid #9974d6; outline-offset: 2px; }
 .memory-inspector-link { display: flex; justify-content: space-between; align-items: center; width: 100%; margin: 12px 0; padding: 9px 12px; border: 1px solid #a489d440; background: #a489d411; color: inherit; font-size: 12px; border-radius: 8px; }
 .memory-inspector-link:hover { background: #a489d433; }
 .memory-center { width: min(860px,95vw); height: min(650px,90vh); margin: auto; padding: 0; background: var(--mc-bg); color: var(--mc-ink); border: 1px solid var(--mc-line); border-radius: 15px; box-shadow: 0 20px 80px #07041250; font-size: 13px; }

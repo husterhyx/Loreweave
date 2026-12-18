@@ -108,7 +108,7 @@ export function parseTime(content: string) {
         if (n.type === "text") return pos + (n.text?.length ?? 0);
         if (n.type === "timeAnchor" && typeof n.attrs?.stamp?.timelineId === "string" && n.attrs.stamp.id)
           marks.push({ pos, stamp: n.attrs.stamp });
-        if (["image", "timeAnchor", "flagToken", "hardBreak", "horizontalRule"].includes(n.type ?? ""))
+        if (["image", "timeAnchor", "storyCue", "flagToken", "hardBreak", "horizontalRule"].includes(n.type ?? ""))
           return pos + 1;
         return (n.content ?? []).reduce((p, c) => visit(c, p), pos + 1) + 1;
       }

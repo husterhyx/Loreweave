@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.11.0 开发版内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.11.1 开发版内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -97,7 +97,7 @@ tool_timeout_sec = 120
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.11.0 共 44 个。若客户端仍显示 42 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_branches`，再用只读工具 `get_branches` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.11.1 共 44 个。若客户端仍显示 42 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_branches`，再用只读工具 `get_branches` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -354,6 +354,63 @@ tool_timeout_sec = 120
 - `get_review_context(documentId)` 默认沿用正文的整篇路线。显式传入 `routeId` 或 `choices` 可以改查其他路线。响应中的 `route` 说明实际使用的路线。单篇审阅不会根据局部标记猜测整篇路线。通用正文和项目级查询仍可查看全部分支。整篇标为待确定时，请先指定审阅路线。
 - 默认公开查询隐藏受保护的判断依据，并将相关判断标为信息不足。作者核对秘密时才显式传 `includeSecrets: true`。标题、原文、选项和作者写下的说明可能直接含有剧透。
 - `get_changes` 中的 `type: "branches"` 表示结构、命名路线或时间特例有变化。重新读取关心的路线，按需复核受影响的资料。
+
+### 按路线读正文
+
+给 `get_branches` 增加 `reading` 即可使用与桌面试读相同的筛选。先查目录，再按需读取某一篇。以下示例中的项目、路线、选择和文档 ID 需替换为实际值。
+
+```json
+{"projectId":"p","routeId":"warm","reading":{"mode":"preview"},"maxTokens":500}
+```
+
+```json
+{"projectId":"p","choices":{"guest":"accept"},"reading":{"mode":"trial","documentId":"chapter-03"},"maxTokens":500}
+```
+
+- `preview` 查看已定路线。显式覆盖选择后，阅读范围按实际生效的决定重新匹配。若只想按保存的路线核对正文，请只传 `routeId`。
+- `trial` 遇到第一个待回答问题即暂停。按 `prompt.nodeId` 和选项 ID 更新顶层 `choices`，带上此前仍需要的决定再次调用。改选时去掉后续答案。若 `optionsOmitted` 为真，请调高预算。指定 `reading.startId` 可以从某篇开始，前置选择仍会参与判断。此查询不读写桌面试读进度。
+- 目录返回 `items` 和可读篇数 `total`。传 `reading.documentId` 时只返回该篇的可见文字，`visible: false` 表示该篇在当前阅读范围内没有可读内容，也可能尚未到达。遇到 `problem` 请先核对目标和条件。不能与 `groupId` 组合。
+- 分页用顶层 `offset` 接续 `nextOffset`。目录按篇，正文按 Unicode 字符。翻页时省略 `knownDigest`。普通 `read_document` 仍读取原稿，`semantic` 模式可查看范围和选择标记。试读文字的位置不能用于修改原文。
+
+### 写入正文路线和选择
+
+仅限「完整读写」和正文。先用 `get_branches` 取得已有路线、节点和选项 ID。缺少问题时，用 `manage_branches` 定义问题及选项，再把问题插入正文。两种写法复用同一个 `passages` 数组，每次 1 至 100 项。
+
+- 新建时给 `create_document` 传项目版本、普通 TipTap `content` 和 `passages`，一次建好正文与分支。
+- 修改时用 `read_document(mode="semantic")` 读需要的原稿块和文档版本，给 `edit_document` 传 `passages` 即可。也可以一并传 `edits`，先依次编辑普通块，再按编辑后的坐标应用 `passages`。普通块替换仍保护已有路线、选择和时间锚点。
+
+例如，在第一段末尾询问是否留宿。收留后显示「请进。」，拒绝后显示「请下山。」，随后恢复共用正文。
+
+```json
+{
+  "projectId": "p", "documentId": "chapter-03",
+  "expectedRevision": "原稿版本", "operationId": "新的操作ID",
+  "passages": [
+    {"blockIndex":0,"choice":"guest"},
+    {"quote":"请进。","scope":{"kind":"node","id":"guest","optionId":"accept"}},
+    {"quote":"请下山。","scope":{"kind":"node","id":"guest","optionId":"decline"}}
+  ]
+}
+```
+
+| 在一项中传入 | 效果 |
+| --- | --- |
+| `{"scope":"warm"}` | 设置整篇命名路线，保留已有的局部覆盖 |
+| `{"blockIndex":1,"scope":{"kind":"routes","ids":["warm","cold"]}}` | 第二块仅在这两条路线上出现，包括块内的标记 |
+| `{"blockIndex":2,"offset":0,"endOffset":3,"scope":{"kind":"event","id":"事件ID"}}` | 第三块前 3 个字符跟随已确认事件 |
+| `{"quote":"她推开门。","scope":{"kind":"node","id":"条件ID"}}` | 条件成立时显示短句。跟随选择时再传 `optionId` |
+| `{"quote":"窗外下着雪。","scope":""}` | 指定通用。改用 `"?"` 表示待确定，`null` 清除局部标记、恢复继承。整篇传 `null` 恢复通用 |
+| `{"blockIndex":2,"offset":0,"point":"门边","cueId":"door"}` | 在第三块开头放置定位点，ID 在本篇内唯一 |
+| `{"blockIndex":0,"choice":"guest","jumps":{"decline":{"pointId":"door"}}}` | 拒绝时跳至同篇后文的定位点，其他选项自动推进 |
+| `{"cueId":"ask","jumps":{"decline":{"documentId":"chapter-04C"}}}` | 替换已有选择的跳转表。跳到后续正文篇首，附加 `pointId` 可跳至篇内。空对象恢复自动推进 |
+| `{"cueId":"door","point":"门槛"}` | 定位点改名。用 `choice` 可改绑选择，用 `scope` 可调整标记的适用范围 |
+| `{"cueId":"ask","remove":true}` | 移除正文中的标记，保留剧情结构。移除定位点前须解除指向它的跳转 |
+
+多处标记可以引用同一个问题。试读时按问题 ID 复用回答，每次读到可见标记时都执行该处的 `jumps`。该处没有为当前选项指定跳转时，按正文顺序继续。修改某一处时请用该处的 `cueId`。
+
+坐标从 0 开始，`endOffset` 不包含在内。按语义原稿的 Unicode 字符计数，一个块内可跨格式和链接。短句必须在单块内完整且唯一，遇到重文可加 `blockIndex` 缩小范围，或改用起止位置。文字选区保留零宽标记的原有范围。插入位置支持顶层段落、标题和提示框，默认块末。选择和定位点本身不占字符。
+
+插入时可自定 `cueId`，也可省略并从响应 `cueIds` 按操作下标取回自动生成的 ID。后续编辑直接用 `cueId`，不传位置。可在同一批引用后面才插入的定位点。跳转只允许指向后文，实际可见性用 `get_branches` 的 `reading` 核对。任一项失败都会回滚本次请求，`passages[i]` 给出错误项。成功后可复用 `document.revision` 继续写入，无需再读一遍原文。
 
 ### 写入结构
 

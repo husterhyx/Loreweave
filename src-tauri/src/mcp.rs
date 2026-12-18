@@ -490,15 +490,56 @@ pub fn exercise_http(project_id: &str) {
         let retry:Value=send(create).send().await.unwrap().json().await.unwrap();assert_eq!(created["result"],retry["result"]);
         let did=created["result"]["content"][0]["text"].as_str().unwrap();
         let created_doc:Value=serde_json::from_str(did).unwrap();
-        runtime().lock().settings.projects.insert(project_id.into(),"read".into());
         let call=|name:&str,arguments:Value| send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        for name in ["create_document", "edit_document"] {
+            let tool = advertised.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["properties"]["passages"]["type"], "array");
+        }
+        let setup: Value = call("manage_branches", json!({
+            "projectId":project_id, "operationId":uuid::Uuid::new_v4().to_string(),
+            "expectedRevision":created_doc["projectRevision"],
+            "patch":{"groups":[{"id":"http","name":"敲门"}],"nodes":[
+                {"id":"guest","groupId":"http","kind":"choice","title":"留宿",
+                 "options":[{"id":"yes","label":"收留"},{"id":"no","label":"婉拒"}]}
+            ]}
+        })).send().await.unwrap().json().await.unwrap();
+        assert_ne!(setup["result"]["isError"],true,"{setup}");
+        let updated: Value = call("edit_document",json!({
+            "projectId":project_id, "operationId":uuid::Uuid::new_v4().to_string(),
+            "documentId":created_doc["documentId"], "expectedRevision":created_doc["document"]["revision"],
+            "edits":[{"index":0,"deleteCount":1,"blocks":[
+                {"type":"paragraph","content":[{"type":"text","text":"叩门。请进。请回。道别。天亮。"}]}
+            ]}],
+            "passages":[
+                {"blockIndex":0,"offset":3,"choice":"guest"},
+                {"quote":"请进。","scope":{"kind":"node","id":"guest","optionId":"yes"}},
+                {"quote":"请回。","scope":{"kind":"node","id":"guest","optionId":"no"}},
+                {"blockIndex":0,"offset":9,"choice":"guest","jumps":{"yes":{"pointId":"daybreak"}}},
+                {"blockIndex":0,"offset":12,"point":"清晨","cueId":"daybreak"}
+            ]
+        })).send().await.unwrap().json().await.unwrap();
+        assert_ne!(updated["result"]["isError"],true,"{updated}");
+        let updated_doc:Value=serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        runtime().lock().settings.projects.insert(project_id.into(),"read".into());
+        for (answer,visible,hidden) in [("yes","请进","请回"),("no","请回","请进")] {
+            let page: Value=call("get_branches",json!({"projectId":project_id,
+                "choices":{"guest":answer},"maxTokens":500,
+                "reading":{"mode":"trial","documentId":created_doc["documentId"]}
+            })).send().await.unwrap().json().await.unwrap();
+            let data:Value=serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            let text=data["text"].as_str().unwrap();
+            assert!(text.contains(visible) && !text.contains(hidden),"{page}");
+            assert_eq!(text.contains("道别。"), answer == "no", "{page}");
+            assert!(text.contains("天亮。"), "{page}");
+            assert!(data["prompt"].is_null() && data["problem"].is_null(), "{page}");
+        }
         for name in ["get_context","list_memories","get_review_context","list_reviews","list_events","get_timeline"] {
             let res:Value=call(name,json!({"projectId":project_id})).send().await.unwrap().json().await.unwrap();
             assert!(res["result"]["content"][0]["text"].is_string() && res["result"]["isError"]!=true,"{res}");
         }
         let denied:Value=call("propose_memory",json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),"items":[{"kind":"decision","text":"只读测试"}]})).send().await.unwrap().json().await.unwrap();
         assert_eq!(denied["result"]["isError"],true);
-        let proposal=json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),"items":[{"documentId":created_doc["documentId"],"sourceRevision":created_doc["document"]["revision"],"text":"需复查"}]});
+        let proposal=json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),"items":[{"documentId":created_doc["documentId"],"sourceRevision":updated_doc["document"]["revision"],"text":"需复查"}]});
         let denied:Value=call("submit_review",proposal.clone()).send().await.unwrap().json().await.unwrap();
         assert_eq!(denied["result"]["isError"],true);
         runtime().lock().settings.projects.insert(project_id.into(),"suggest".into());

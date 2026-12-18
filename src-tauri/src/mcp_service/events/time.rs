@@ -21,14 +21,25 @@ struct Chapter {
 pub(in crate::mcp_service) struct Index {
     clocks: BTreeSet<String>,
     chapters: BTreeMap<String, Chapter>,
+    pub(in crate::mcp_service) review_routes: BTreeMap<String, String>,
     invalid: BTreeSet<String>,
     closed: BTreeSet<String>,
 }
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
-fn event_label(e: &Event, clock: &Clock, phase: &str) -> String {
-    let slot = e.slot(&clock.id).unwrap_or_default();
+// Only a time reference, never evidence that this event or its effects
+// have actually been reached on an undecided route.
+pub(super) type AnchorTimes = BTreeMap<String, BTreeMap<String, AnchorTime>>;
+#[derive(Clone, Serialize)]
+pub(super) struct AnchorTime {
+    pub title: String,
+    pub slot: planning::Slot,
+    pub varies: bool,
+    pub conflict: bool,
+}
+
+fn event_label(title: &str, slot: &planning::Slot, clock: &Clock, phase: &str) -> String {
     let date = |s: &str| {
         if clock.mode == "day" {
             format!("第 {s} 天")
@@ -53,7 +64,7 @@ fn event_label(e: &Event, clock: &Clock, phase: &str) -> String {
     format!(
         "{}{} · {}",
         label,
-        e.title,
+        title,
         match phase {
             "before" => "发生前",
             "after" => "发生后",
@@ -72,6 +83,34 @@ fn valid(mode: &str, value: &str) -> bool {
             _ => true,
         }
 }
+fn event_time<'a>(
+    b: &'a Board,
+    times: &planning::SimultaneousTimes,
+    eid: &str,
+    line: &str,
+) -> std::result::Result<(&'a str, planning::Slot, bool), &'static str> {
+    if let Some(t) = b.anchor_times.get(eid).and_then(|lines| lines.get(line)) {
+        if t.varies {
+            return Err("时间因路线而异");
+        }
+        return Ok((&t.title, t.slot.clone(), t.conflict));
+    }
+    if b.route_uncertain.contains(eid) {
+        return Err("此事件的适用路线待确定");
+    }
+    if b.route_events.contains(eid) {
+        return Err("当前路线不经过此事件");
+    }
+    let event = b.get(eid).filter(|e| e.active()).ok_or("关联事件已失效")?;
+    let view = times.view(event);
+    let slot = view.slot(line).ok_or("事件在此时间线没有安排")?;
+    Ok((
+        &event.title,
+        slot,
+        times.conflict(event) || view.time_conflict(b),
+    ))
+}
+
 fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) -> Value {
     let line = field(s, "timelineId");
     let clock = b.clocks.iter().find(|t| t.id == line);
@@ -81,18 +120,26 @@ fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) 
     if let Some(eid) = s["eventId"].as_str() {
         v["eventId"] = json!(eid);
         v["phase"] = s["phase"].clone();
-        if let (Some(clock), Some(e)) = (clock, b.get(eid).filter(|e| e.active() && e.on(line))) {
-            let e = times.view(e);
-            label = event_label(&e, clock, field(s, "phase"));
-            // Position affects inherited time even if the event label stays the same.
-            // Include it in local fingerprints, never in compact time reads.
-            if let Some(order) = e.slot(line).and_then(|s| s.sequence.or(s.rank)) {
-                v["_placement"] = json!(order);
+        let moment = clock.ok_or("原时间线不可用").and_then(|clock| {
+            let (title, slot, conflict) = event_time(b, times, eid, line)?;
+            label = event_label(title, &slot, clock, field(s, "phase"));
+            Ok((slot, conflict))
+        });
+        let (slot, conflict) = match moment {
+            Ok(t) => t,
+            Err(reason) => {
+                v["uncertain"] = json!(true);
+                v["reason"] = json!(reason);
+                v["label"] = json!(reason);
+                return v;
             }
-            if times.conflict(&e) || e.time_conflict(b) {
-                v["uncertain"] = json!(true)
-            }
-        } else {
+        };
+        // Position affects inherited time even if the event label stays the same.
+        // Include it in local fingerprints, never in compact time reads.
+        if let Some(order) = slot.sequence.or(slot.rank) {
+            v["_placement"] = json!(order);
+        }
+        if conflict {
             v["uncertain"] = json!(true)
         }
     } else {
@@ -196,7 +243,7 @@ impl Index {
         let mut state = State::new();
         let mut paired = BTreeSet::new();
         // Don't deserialize entire manuscripts just to compute inheritance.
-        let mut stmt=c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"') THEN d.content END FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body' ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
+        let mut stmt=c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"') OR instr(d.content,'\"routeId\"') THEN d.content END FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body' ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
         while let Some(row) = rows.next().map_err(err)? {
             let id: String = row.get(0).map_err(err)?;
@@ -206,12 +253,22 @@ impl Index {
             } else {
                 raw.as_deref().map(doc::parse).unwrap_or_default()
             };
+            // A chapter dedicated to another route must not change the inherited
+            // clock in later shared chapters. Its local overrides still see its own anchors.
+            let scoped = field(&doc["attrs"], "routeId");
+            if b.route_id.is_none() && !scoped.is_empty() && b.has_route(scoped) {
+                index.review_routes.insert(id.clone(), scoped.into());
+            }
+            let separate = b
+                .route_id
+                .as_ref()
+                .is_some_and(|id| !scoped.is_empty() && scoped != id);
             let mode = match field(&doc["attrs"], "timeMode") {
                 "independent" => "independent",
                 "reset" => "reset",
                 _ => "continuous",
             };
-            let outside = if mode != "continuous" {
+            let outside = if separate || mode != "continuous" {
                 std::mem::take(&mut state)
             } else {
                 State::new()
@@ -265,7 +322,7 @@ impl Index {
                     chapter.changes.push(((block, pos), s, state.clone()));
                 }
             }
-            if mode == "independent" {
+            if separate || mode == "independent" {
                 state = outside
             }
             index.chapters.insert(id, chapter);
@@ -459,6 +516,56 @@ fn position(doc: &Value, a: &Value, end: bool) -> Result<Pos> {
     }
     Ok((i, pos))
 }
+// A local mark replaces the chapter route. Positions count rendered Unicode
+// characters, matching the time API, including semantic reference text.
+pub(super) fn route_at(doc: &Value, pos: &Value) -> Result<Option<String>> {
+    fn collect_ranges<'a>(
+        n: &'a Value,
+        offset: &mut usize,
+        out: &mut Vec<(usize, usize, Option<&'a str>)>,
+    ) {
+        if let Some(children) = n["content"].as_array() {
+            for (i, ch) in children.iter().enumerate() {
+                if i > 0 && reads::separated(ch) {
+                    *offset += 1
+                }
+                collect_ranges(ch, offset, out)
+            }
+        } else {
+            let start = *offset;
+            *offset += rendered(n).chars().count();
+            if *offset > start {
+                let local = n["marks"]
+                    .as_array()
+                    .and_then(|ms| ms.iter().find(|m| m["type"] == "storyRoute"))
+                    .and_then(|m| m["attrs"]["routeId"].as_str());
+                out.push((start, *offset, local))
+            }
+        }
+    }
+    let start = position(doc, pos, false)?;
+    let end = range_end(doc, pos, start)?;
+    let default = doc["attrs"]["routeId"].as_str().unwrap_or_default();
+    let mut routes = BTreeSet::new();
+    for i in start.0..=end.0 {
+        let mut spans = vec![];
+        collect_ranges(&doc["content"][i], &mut 0, &mut spans);
+        for (from, to, local) in spans {
+            if (i, to) > start && ((i, from) < end || (start == end && (i, from) <= start)) {
+                routes.insert(local.unwrap_or(default));
+            }
+        }
+    }
+    if routes.len() > 1 {
+        return Err("INVALID_ARGUMENT: 选区跨越多条剧情路线，请分段读取".into());
+    }
+    Ok(routes
+        .first()
+        .copied()
+        .or(Some(default))
+        .filter(|id| !id.is_empty())
+        .map(String::from))
+}
 fn range_end(doc: &Value, a: &Value, start: Pos) -> Result<Pos> {
     if a.get("endOffset").is_none() && a.get("endBlockIndex").is_none() {
         return Ok(start);
@@ -490,8 +597,14 @@ pub(in crate::mcp_service) fn query(
     doc: &Value,
     args: &Value,
 ) -> Result<Value> {
-    let b = Board::load(c)?;
-    Index::load(c, &b)?.query(id, doc, args)
+    let mut a = args.clone();
+    a["documentId"] = json!(id);
+    let (b, route) = Board::for_query(c, &json!({"time":a}), true)?;
+    let mut out = Index::load(c, &b)?.query(id, doc, args)?;
+    if let Some(v) = route {
+        out["route"] = v
+    }
+    Ok(out)
 }
 pub(in crate::mcp_service) fn contains(n: &Value) -> bool {
     n["type"] == "timeAnchor"
@@ -586,7 +699,12 @@ fn stamp(b: &Board, a: &Value) -> Result<Value> {
         s["eventId"] = json!(id);
         s["phase"] = json!(phase);
         let times = planning::SimultaneousTimes::new(b);
-        s["value"] = json!(event_label(&times.view(e), clock, phase));
+        s["value"] = json!(event_label(
+            &e.title,
+            &times.view(e).slot(&clock.id).unwrap_or_default(),
+            clock,
+            phase
+        ));
     } else {
         let value = string(a, "value")?.trim();
         if !valid(&clock.mode, value) {

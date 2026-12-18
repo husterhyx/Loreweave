@@ -1,3 +1,4 @@
+import { RouteSelector, useRouteView } from "./RouteScope";
 import { useState, useLayoutEffect, useRef, useMemo, useEffect } from "react";
 import {
   Network,
@@ -168,8 +169,9 @@ export function SettingRelations({
   );
 }
 export default function Relations({ initial, docs, request: r, projectId, close, saved, onEvent }: Props) {
-  const [b, setBoard] = useState(initial),
-    w = worldOf(b);
+  const [canonical,setBoard]=useState(initial);
+  const route=useRouteView(projectId,canonical,r.routeId);
+  const b=route.result?.board??canonical, w=worldOf(b);
   const stamp = r.stamp,
     origin = initial.events.find((e) => e.id === (stamp?.eventId || r.event));
   const initialLine = r.line || stamp?.timelineId || origin?.timelineId || b.clocks[0].id;
@@ -379,6 +381,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   );
   const pending = pendingChanges(b);
   function panelFor(k?: Panel) {
+    if(k&&route.id){fail("请选择「全部路线」再编辑共享资料。");return}
     eventDrafts.current.clear();
     seed.current = undefined;
     requestSwitch(undefined);
@@ -448,6 +451,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   }
   async function save(action: Record<string, unknown>, keep = false) {
     if (busy) return;
+    if(route.id){fail("路线预演为只读，请切回全部路线后编辑");return}
     wait(true);
     fail("");
     try {
@@ -613,18 +617,19 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         <Network size={19} />
         <strong>关系中心</strong>
         <span>{notice}</span>
+        <RouteSelector board={canonical} id={route.id} set={id=>{route.set(id);setCompare(false);pick("")}} disabled={!!panel||busy}/>
         <button title="刷新" disabled={busy || !!panel} onClick={reload}>
           <RefreshCw size={15} />
         </button>
-        <button disabled={!!panel} onClick={() => panelFor("types")}>
+        <button disabled={!!panel || !!route.id} onClick={() => panelFor("types")}>
           <SlidersHorizontal size={14} />
           管理
         </button>
-        <button disabled={!!panel} className="rw-outline" onClick={() => openInitial()}>
+        <button disabled={!!panel || !!route.id} className="rw-outline" onClick={() => openInitial()}>
           <Plus size={14} />
           初始资料
         </button>
-        <button disabled={!!panel} className="memory-primary" onClick={() => transition(current?.id || "")}>
+        <button disabled={!!panel || !!route.id} className="memory-primary" onClick={() => transition(current?.id || "")}>
           <Plus size={14} />
           记录变化
         </button>
@@ -632,13 +637,15 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           <X size={18} />
         </button>
       </header>
+      {route.id&&<div className="br-info">{route.error||(route.result?moment&&!current?"此路线未经过所选事件，当前显示初始资料。":"正在查看路线状态 · 修改资料请切回全部路线":"正在计算路线…")}</div>}
+      {!route.id&&canonical.branches?.nodes.some(n=>n.kind==="event")&&<div className="br-info">汇合后的状态可能因路线而异。选择路线可单独核对。</div>}
       {(error || stale) && (
         <div className="rw-alert" role="alert">
           {error || "资料已有更新，请刷新核对。"}
           {stale && panel && " 当前草稿已保留。请先备好修改，再取消并刷新。"}
         </div>
       )}
-      <div className="rw-layout">
+      <div className="rw-layout" inert={route.waiting} style={route.waiting ? {visibility:"hidden"} : undefined}>
         <div className="rw-body">
           <div className="rw-tabs">
             {tabs.map(([id, n, Icon]) => (

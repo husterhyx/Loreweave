@@ -237,7 +237,7 @@ fn validate_filters(c: &Connection, b: &Board, a: &Value) -> Result<()> {
 }
 
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
-    let b = Board::load(c)?;
+    let (b, route) = Board::for_query(c, a, false)?;
     validate_filters(c, &b, a)?;
     let candidate = a["status"] == "candidate";
     let timeline = name == "get_timeline";
@@ -275,6 +275,9 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     let budget = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let mut out = json!({"items":[],"total":rows.len(),"status":if candidate{"candidate"}else{"confirmed"},"omittedDetails":0,"estimatedTokens":9999,"digest":"0".repeat(64)});
+    if let Some(v) = route {
+        out["route"] = v;
+    }
     let mut omitted = 0;
     let requested = a["includeSchedules"] == true;
     let mut cache = Cache::default();
@@ -548,13 +551,14 @@ impl Board {
             .into_iter()
             .flatten()
             .flat_map(|row| row["times"].as_array().into_iter().flatten())
+            .filter(|v| v.get("reason").is_none())
             .filter_map(|v| v["eventId"].as_str())
             .collect();
         let times = planning::SimultaneousTimes::new(self);
         let mut picked = vec![];
         let mut cache = Cache::default();
         for e in self.events.iter().filter(|e| e.active()) {
-            let resolved = times.view(e);
+            let mut resolved = times.view(e);
             let direct = Some(e.id.as_str()) == id;
             let score = if direct {
                 100
@@ -572,6 +576,16 @@ impl Board {
                 10
             };
             let local = line.filter(|k| e.on(k));
+            let shared = self
+                .anchor_times
+                .get(&e.id)
+                .and_then(|lines| lines.get(local.unwrap_or(&e.timeline_id)));
+            if shared.is_some_and(|t| t.varies) {
+                continue;
+            }
+            if let Some(t) = shared {
+                resolved.to_mut().update_slot(t.slot.clone());
+            }
             let mut v = resolved.summary_on(local);
             if let Some(from) = times.from(e, local.unwrap_or(&e.timeline_id)) {
                 v["inheritedFrom"] = json!(from)

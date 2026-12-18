@@ -1,0 +1,521 @@
+//! Runs inside the isolated MCP integration test. Write through the public
+//! tool dispatcher, then rewind the operations before testing other features.
+use crate::mcp_service::{events, execute, memory::context::fits};
+use crate::project_store as store;
+use serde_json::{json, Value};
+
+fn node<'a>(result: &'a Value, id: &str) -> &'a Value {
+    result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == id)
+        .unwrap_or_else(|| panic!("missing node {id} in {result}"))
+}
+
+fn graph(events: &[Value], line: &Value) -> Value {
+    let key = &events[0]["eventId"];
+    let clue = &events[1]["eventId"];
+    let storm = &events[2]["eventId"];
+    let choices = json!({"guest":"yes","investigate":"search","land":"protect","staff":"stay"});
+    let mut refused = choices.clone();
+    refused["guest"] = json!("no");
+    // Keep the dependent answer in both routes. It must have no effect if
+    // the guest was never admitted.
+    let nodes = json!([
+        {"id":"guest","groupId":"inn","kind":"choice","title":"神秘旅客",
+         "options":[{"id":"yes","label":"收留"},{"id":"no","label":"拒绝"}]},
+        {"id":"key","groupId":"inn","kind":"event","title":"收到钥匙","eventId":key},
+        {"id":"investigate","groupId":"inn","kind":"choice","title":"调查身份",
+         "options":[{"id":"search","label":"调查"},{"id":"skip","label":"作罢"}]},
+        {"id":"clue","groupId":"inn","kind":"event","title":"发现线索","eventId":clue},
+        {"id":"join","groupId":"inn","kind":"merge","title":"天色渐暗"},
+        {"id":"storm","groupId":"inn","kind":"event","title":"暴风雪来临","eventId":storm},
+        {"id":"unlock","groupId":"inn","kind":"condition","title":"能打开地窖",
+         "condition":{"kind":"fact","factId":"has-key","op":"eq","value":"是"}},
+        {"id":"known","groupId":"inn","kind":"ending","title":"身世揭晓",
+         "condition":{"kind":"event","eventId":clue}},
+        {"id":"land","groupId":"village","kind":"choice","title":"村庄发展",
+         "options":[{"id":"protect","label":"保护自然"},{"id":"develop","label":"商业开发"}]},
+        {"id":"staff","groupId":"team","kind":"choice","title":"店员去留",
+         "options":[{"id":"stay","label":"留下"},{"id":"leave","label":"离开"}]},
+        {"id":"lights","groupId":"inn","kind":"ending","title":"灯火长明",
+         "condition":{"kind":"all","items":[
+           {"kind":"choice","nodeId":"guest","optionId":"yes"},
+           {"kind":"choice","nodeId":"land","optionId":"protect"},
+           {"kind":"not","items":[{"kind":"choice","nodeId":"staff","optionId":"leave"}]}
+         ]}},
+        {"id":"draft","groupId":"team","kind":"ending","title":"来年","condition":{"kind":"pending"}},
+        {"id":"secret","groupId":"team","kind":"ending","title":"隐约的身影",
+         "condition":{"kind":"fact","factId":"hidden-clue","op":"eq","value":"知情"}},
+        {"id":"unknown","groupId":"team","kind":"condition","title":"雪停",
+         "condition":{"kind":"manual","label":"风雪已停","value":"unknown"}}
+    ]);
+    json!({
+        "groups":[{"id":"inn","name":"旅店"},{"id":"village","name":"村庄"},{"id":"team","name":"店员"}],
+        "nodes":nodes,
+        "links":[
+            {"from":"guest","to":"key","optionId":"yes"},
+            {"from":"key","to":"investigate"},
+            {"from":"investigate","to":"clue","optionId":"search"},
+            {"from":"investigate","to":"join","optionId":"skip"},
+            {"from":"clue","to":"join"},
+            {"from":"guest","to":"join","optionId":"no"},
+            {"from":"join","to":"storm"},
+            {"from":"storm","to":"unlock"},
+            {"from":"storm","to":"known"},
+            {"from":"storm","to":"secret"},
+            {"from":"storm","to":"lights"}
+        ],
+        "routes":[
+            {"id":"welcome","name":"留宿","choices":choices},
+            {"id":"refuse","name":"谢绝","choices":refused}
+        ],
+        "overrides":[{"routeId":"refuse","eventId":storm,"timelineId":line,"start":"5","at":"21:30"}]
+    })
+}
+
+fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
+    // Local marks are written by the author in the editor. Read exactly at
+    // both boundaries after a non-BMP character, using MCP scalar offsets.
+    let mut body = store::create_document(id.into(), "雪夜".into(), "body".into(), None).unwrap();
+    body.content = json!({"type":"doc","attrs":{"routeId":"welcome","timeMode":"independent"},
+        "content":[{"type":"paragraph","content":[
+            {"type":"timeAnchor","attrs":{"stamp":{"id":"snow","timelineId":clock,"eventId":storm,"phase":"after"}}},
+            {"type":"text","text":"🌨️"},
+            {"type":"text","text":"门已锁","marks":[{"type":"storyRoute","attrs":{"routeId":"refuse"}}]},
+            {"type":"text","text":"天将明"}
+        ]}]}).to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let mixed = json!({"projectId":id,"time":{"documentId":body.id,"offset":0,"endOffset":6}});
+    assert!(execute("get_context", &mixed).unwrap_err().contains("跨越"));
+    for (offset, route, key, at) in [
+        (0, "welcome", "是", "20:00"),
+        (2, "refuse", "否", "21:30"),
+        (5, "welcome", "是", "20:00"),
+    ] {
+        let time = json!({"documentId":body.id,"offset":offset,"timelineId":clock});
+        let state = execute(
+            "get_relations",
+            &json!({"projectId":id,"settingId":subject,"time":time}),
+        )
+        .unwrap();
+        assert_eq!(state["items"][0]["value"], key);
+        let ctx = execute(
+            "get_context",
+            &json!({"projectId":id,"time":time,
+            "includeRelations":true,"settingId":subject}),
+        )
+        .unwrap();
+        assert_eq!(ctx["relations"], state["items"]);
+        assert_eq!(ctx["events"][0]["at"], at);
+        let doc = execute(
+            "read_document",
+            &json!({"projectId":id,"documentId":body.id,
+            "time":{"offset":offset},"mode":"semantic"}),
+        )
+        .unwrap();
+        assert_eq!(doc["time"]["route"]["routeId"], route);
+        assert!(doc["time"]["segments"][0]["times"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains(at));
+    }
+    assert!(execute(
+        "get_context",
+        &json!({"projectId":id,"routeId":"welcome",
+        "time":{"documentId":body.id,"offset":2}})
+    )
+    .is_err());
+    let review = |route: &str| {
+        execute(
+            "get_review_context",
+            &json!({"projectId":id,
+        "documentId":body.id,"routeId":route,"maxTokens":6000}),
+        )
+        .unwrap()
+    };
+    let a = review("welcome");
+    let b = review("refuse");
+    assert_eq!(a["events"][0]["at"], "20:00");
+    assert_eq!(b["events"][0]["at"], "21:30");
+    assert_ne!(a["digest"], b["digest"]);
+    let args = json!({"projectId":id,"documentId":body.id,"maxTokens":6000});
+    let automatic = execute("get_review_context", &args).unwrap();
+    assert_eq!(automatic, a);
+    let mut custom = args.clone();
+    custom["choices"] = json!({"guest":"no"});
+    assert_eq!(
+        execute("get_review_context", &custom).unwrap()["route"]["routeId"],
+        Value::Null
+    );
+    let mut cached = args.clone();
+    cached["knownDigest"] = a["digest"].clone();
+    assert_eq!(
+        execute("get_review_context", &cached).unwrap()["unchanged"],
+        true
+    );
+    let completion = execute("submit_review", &json!({"projectId":id, "operationId":events::uuid(),
+        "items":[{"documentId":body.id,"sourceRevision":a["documents"][0]["revision"],"completed":true}]})).unwrap();
+    assert_eq!(
+        execute("get_review_context", &args).unwrap()["documents"][0]["state"],
+        "current"
+    );
+    assert_eq!(review("refuse")["documents"][0]["state"], "recheck");
+    let queue = execute(
+        "get_review_context",
+        &json!({"projectId":id, "changedOnly":true,"maxTokens":6000}),
+    )
+    .unwrap();
+    assert!(queue["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["documentId"] != body.id));
+    execute(
+        "restore_operation",
+        &json!({"projectId":id,"operationId":events::uuid(),
+        "restoreId":completion["operationId"]}),
+    )
+    .unwrap();
+    store::delete_document(id.into(), body.id).unwrap();
+}
+
+fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
+    let mut body =
+        store::create_document(id.into(), "共用场景".into(), "body".into(), None).unwrap();
+    let mark = |event: &Value, name: &str| {
+        json!({"type":"paragraph","content":[
+        {"type":"timeAnchor","attrs":{"stamp":{"id":name,"timelineId":clock,"eventId":event,
+            "value":"旧时间","phase":"during"}}},{"type":"text","text":"下雪了"}]})
+    };
+    body.content = json!({"type":"doc","attrs":{"timeMode":"independent"},"content":[
+        mark(key, "key"), mark(storm, "storm"), mark(&json!("missing"), "gone")
+    ]})
+    .to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let query = |tool: &str, block: i32, route: Option<&str>| {
+        let mut args =
+            json!({"projectId":id, "time":{"documentId":body.id,"blockIndex":block,"offset":0}});
+        if let Some(route) = route {
+            args["routeId"] = json!(route);
+        }
+        execute(tool, &args).unwrap()
+    };
+    let point = |block, route| {
+        query("get_context", block, route)["time"]["segments"][0]["times"][0].clone()
+    };
+    assert_eq!(point(0, None)["label"], "第 1 天 · 收到钥匙 · 进行中");
+    assert_eq!(query("get_relations", 0, None)["timeResolved"], true);
+    // An override on the only applicable route wins. When both paths
+    // agree on a new time, the unused base schedule must not break consensus.
+    let mut sample = events::Board::load(&store::open_database(id).unwrap()).unwrap();
+    let mut extra = sample.branches.overrides[0].clone();
+    extra.route_id = "welcome".into();
+    sample.branches.overrides.push(extra.clone());
+    extra.event_id = key.as_str().unwrap().to_owned();
+    extra.start = "2".into();
+    sample.branches.overrides.push(extra);
+    let run = sample.simulate(&json!({}), false).unwrap();
+    let shared = sample.shared_anchor_times(&run, false).unwrap();
+    let line = clock.as_str().unwrap();
+    let snow = &shared[storm.as_str().unwrap()][line];
+    assert!(!snow.varies);
+    assert_eq!(snow.slot.at, "21:30");
+    let gift = &shared[key.as_str().unwrap()][line];
+    assert!(!gift.varies);
+    assert_eq!(gift.slot.start, "2");
+    for (block, route, reason) in [
+        (0, Some("refuse"), "当前路线不经过此事件"),
+        (1, None, "时间因路线而异"),
+        (2, None, "关联事件已失效"),
+    ] {
+        let p = point(block, route);
+        assert_eq!(p["label"], reason);
+        assert_eq!(p["uncertain"], true);
+        let state = query("get_relations", block, route);
+        assert_eq!(state["timeResolved"], false);
+        assert_eq!(state["items"], json!([]));
+    }
+    assert!(point(1, Some("refuse"))["label"]
+        .as_str()
+        .unwrap()
+        .contains("21:30"));
+    assert!(point(1, Some("welcome"))["label"]
+        .as_str()
+        .unwrap()
+        .contains("20:00"));
+    store::delete_document(id.into(), body.id).unwrap();
+}
+
+pub(crate) fn exercise(id: &str) {
+    let access = |permission: &str| {
+        crate::mcp::runtime()
+            .lock()
+            .settings
+            .projects
+            .insert(id.into(), permission.into());
+    };
+    let read = |tool: &str, mut args: Value| {
+        args["projectId"] = json!(id);
+        execute(tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
+    };
+    let revision = || read("get_project", json!({}))["revision"].clone();
+    let request = |patch: Value| json!({"projectId":id,"operationId":events::uuid(),"expectedRevision":revision(),"patch":patch});
+    let initial = revision();
+    let toggle = |enabled: bool| {
+        let b = events::project_timeline(id.into()).unwrap();
+        events::save_timeline(
+            id.into(),
+            b["revision"].as_str().unwrap().into(),
+            if enabled {
+                json!({"type":"world","direct":true,"secret":{"id":"guest-identity","title":"旅客身份","content":"故乡的来客"}})
+            } else {
+                json!({"type":"world","direct":false,"removeSecret":"guest-identity"})
+            },
+        )
+        .unwrap();
+    };
+    // exercise() has already enabled direct event writes, but changes to
+    // dynamic attributes need a separate author opt-in.
+    toggle(true);
+    let line = read(
+        "manage_timeline",
+        json!({"operationId":events::uuid(),
+        "expectedRevision":revision(),"action":"createTimeline","name":"旅店营业天数","mode":"day"}),
+    );
+    let clock = &line["timelineId"];
+    let owner = read(
+        "create_document",
+        json!({"operationId":events::uuid(),
+        "expectedRevision":revision(),"kind":"setting","title":"旅店店主",
+        "setting":{"base":"character","summary":"负责保管地窖钥匙。"}}),
+    );
+    let subject = &owner["documentId"];
+    let mut fact = json!({"id":"has-key","kind":"attribute","subject":subject,
+        "name":"持有钥匙","format":"boolean","value":"否"});
+    let original = read(
+        "propose_relations",
+        json!({"operationId":events::uuid(),
+        "expectedRevision":revision(),"items":[fact]}),
+    );
+    assert_eq!(original["relations"]["status"], "confirmed");
+    fact["value"] = json!("是");
+    let events = read(
+        "propose_events",
+        json!({"operationId":events::uuid(),"items":[
+            {"title":"收到钥匙","timelineId":clock,"start":"1","changes":[fact]},
+            {"title":"发现线索","timelineId":clock,"start":"2","changes":[{"id":"hidden-clue",
+                "kind":"knowledge","target":"guest-identity","subject":subject,"value":"知情"}]},
+            {"title":"暴风雪来临","schedules":[{"timelineId":clock,"start":"3","at":"20:00"}]}
+        ]}),
+    );
+    let saved = events["items"].as_array().unwrap();
+    assert!(saved.iter().all(|e| e["status"] == "confirmed"));
+    let storm = &saved[2]["eventId"];
+    let create = request(graph(saved, clock));
+    for role in ["read", "suggest"] {
+        access(role);
+        assert!(read("get_branches", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(execute("manage_branches", &create)
+            .unwrap_err()
+            .starts_with("PERMISSION_DENIED"));
+    }
+    access("write");
+    let cursor = read("get_changes", json!({}))["cursor"].clone();
+    let built = execute("manage_branches", &create).unwrap();
+    assert_eq!(built, execute("manage_branches", &create).unwrap());
+    assert_eq!(built["projectRevision"], revision());
+    let changed = read("get_changes", json!({"cursor":cursor}));
+    assert!(changed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "branches"));
+    let mut stale = create.clone();
+    stale["operationId"] = json!(events::uuid());
+    assert!(execute("manage_branches", &stale)
+        .unwrap_err()
+        .starts_with("VERSION_CONFLICT"));
+    // The valid rename must roll back with the invalid cycle.
+    for bad in [
+        json!({"groups":[{"id":"inn","name":"错误改名"}],"links":[{"from":"storm","to":"guest"}]}),
+        json!({"nodes":[{"id":"ghost","groupId":"inn","title":"不存在","kind":"event","eventId":"missing"}]}),
+        json!({"routes":[{"id":"bad","name":"错误路线","choices":{"guest":"missing"}}]}),
+        json!({"overrides":[{"routeId":"refuse","eventId":storm,"timelineId":clock,"start":"明天"}]}),
+    ] {
+        assert!(
+            execute("manage_branches", &request(bad.clone())).is_err(),
+            "{bad}"
+        );
+        assert_eq!(revision(), built["projectRevision"]);
+    }
+
+    access("read");
+    let preview = |route: &str| read("get_branches", json!({"routeId":route,"maxTokens":6000}));
+    let welcome = preview("welcome");
+    let refuse = preview("refuse");
+    assert!(!welcome.to_string().contains("hidden-clue"));
+    assert_eq!(node(&welcome, "secret")["status"], "unknown");
+    let author = read(
+        "get_branches",
+        json!({"routeId":"welcome","includeSecrets":true,"maxTokens":6000}),
+    );
+    assert_eq!(node(&author, "secret")["status"], "reached");
+    assert!(welcome["digest"].is_string());
+    assert_ne!(welcome["digest"], refuse["digest"]);
+    assert_eq!(
+        read(
+            "get_branches",
+            json!({"routeId":"welcome","knownDigest":welcome["digest"],
+        "maxTokens":6000})
+        )["unchanged"],
+        true
+    );
+    for n in ["investigate", "key", "clue", "unlock", "known", "lights"] {
+        assert_eq!(node(&welcome, n)["status"], "reached", "{n}");
+        assert_eq!(node(&refuse, n)["status"], "blocked", "{n}");
+    }
+    for route in [&welcome, &refuse] {
+        assert_eq!(node(route, "storm")["status"], "reached");
+        assert_eq!(node(route, "draft")["status"], "pending");
+        assert_eq!(node(route, "unknown")["status"], "unknown");
+    }
+    let leave = read(
+        "get_branches",
+        json!({"routeId":"welcome","choices":{"staff":"leave"},"maxTokens":6000}),
+    );
+    assert_eq!(node(&leave, "lights")["status"], "blocked");
+    assert_eq!(node(&leave, "known")["status"], "reached");
+    let restored = read(
+        "get_branches",
+        json!({"routeId":"refuse","choices":{"guest":"yes"},"maxTokens":6000}),
+    );
+    assert_eq!(node(&restored, "known")["status"], "reached");
+    let no_clue = read(
+        "get_branches",
+        json!({"choices":{"guest":"yes","investigate":"skip"},"maxTokens":6000}),
+    );
+    assert_eq!(node(&no_clue, "known")["status"], "blocked");
+    assert_eq!(node(&no_clue, "unlock")["status"], "reached");
+    assert_eq!(node(&no_clue, "lights")["status"], "unknown");
+    assert_eq!(preview("welcome"), welcome);
+    for tool in [
+        "get_branches",
+        "get_timeline",
+        "list_events",
+        "get_relations",
+        "get_context",
+        "get_review_context",
+    ] {
+        assert!(
+            execute(tool, &json!({"projectId":id,"routeId":"missing"})).is_err(),
+            "{tool}"
+        );
+    }
+
+    for (route, count, day, time, key) in [
+        ("welcome", 3, "3", "20:00", "是"),
+        ("refuse", 1, "5", "21:30", "否"),
+    ] {
+        for tool in ["get_timeline", "list_events"] {
+            let data = read(
+                tool,
+                json!({"timelineId":clock,"routeId":route,"includeSchedules":true}),
+            );
+            assert_eq!(data["total"], count);
+            let event = &data["items"][count - 1];
+            assert_eq!(event["eventId"], *storm);
+            assert_eq!(event["revision"], saved[2]["revision"]);
+            assert_eq!(event["start"], day);
+            assert_eq!(event["schedules"][0]["at"], time);
+        }
+        let state = read(
+            "get_relations",
+            json!({"eventId":storm,"settingId":subject,"routeId":route}),
+        );
+        assert_eq!(state["items"][0]["value"], key);
+        let context = read(
+            "get_context",
+            json!({"eventId":storm,"settingId":subject,"routeId":route,
+            "includeRelations":true,"query":"钥匙"}),
+        );
+        assert_eq!(context["relations"], state["items"]);
+        assert_eq!(context["events"][0]["eventId"], *storm);
+        assert_eq!(context["events"][0]["at"], time);
+        if route == "refuse" {
+            assert!(!context["events"].to_string().contains("收到钥匙"));
+        }
+    }
+    let undecided = read(
+        "get_relations",
+        json!({"eventId":storm,"settingId":subject}),
+    );
+    assert_eq!(undecided["route"]["routeRequired"], true);
+    assert_eq!(undecided["items"], json!([]));
+    let canonical = read("get_timeline", json!({"eventId":storm}));
+    assert_eq!(canonical["items"][0]["start"], "3");
+    assert_eq!(canonical["items"][0]["at"], "20:00");
+    assert_eq!(revision(), built["projectRevision"]);
+
+    let mut ids = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    loop {
+        let page = read(
+            "get_branches",
+            json!({"routeId":"welcome","groupId":"inn",
+            "offset":offset,"maxTokens":500}),
+        );
+        assert!(fits(&page, 500));
+        for n in page["items"].as_array().unwrap() {
+            assert_eq!(n["groupId"], "inn");
+            assert!(ids.insert(n["id"].as_str().unwrap().to_owned()));
+        }
+        let Some(next) = page["nextOffset"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(ids.len(), 9);
+    access("write");
+    check_passage(id, clock, storm, subject);
+    check_shared_anchors(id, clock, &saved[0]["eventId"], storm);
+    // Convergence preserves earlier facts until a shared event explicitly
+    // supersedes one of them. The conditional clue still depends on the guest.
+    fact["value"] = json!("否");
+    let shared = read(
+        "propose_relations",
+        json!({"operationId":events::uuid(),"eventId":storm,
+        "expectedRevision":revision(),"items":[fact]}),
+    );
+    assert_eq!(shared["relations"]["status"], "confirmed");
+    for route in ["welcome", "refuse"] {
+        let state = read(
+            "get_relations",
+            json!({"eventId":storm,"settingId":subject,"routeId":route}),
+        );
+        assert_eq!(state["items"][0]["value"], "否");
+        assert_eq!(node(&preview(route), "unlock")["status"], "blocked");
+    }
+    assert_eq!(node(&preview("welcome"), "known")["status"], "reached");
+    let backup = store::create_auto_backup(id.into(), 3).unwrap();
+    let copy = store::import_project(backup).unwrap();
+    let b = events::project_timeline(id.into()).unwrap();
+    assert_eq!(
+        events::project_timeline(copy.id).unwrap()["branches"],
+        b["branches"]
+    );
+
+    for op in [&shared, &built, &events, &original, &owner, &line] {
+        read(
+            "restore_operation",
+            json!({"operationId":events::uuid(),"restoreId":op["operationId"]}),
+        );
+    }
+    toggle(false);
+    assert_eq!(revision(), initial);
+}

@@ -348,6 +348,9 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
         }
     }
     if mode == "semantic" {
+        if let Some(id) = content["attrs"]["routeId"].as_str() {
+            out["routeId"] = json!(id)
+        }
         if let Some(m) = content["attrs"]["timeMode"].as_str() {
             out["timeMode"] = json!(m)
         }
@@ -407,6 +410,9 @@ fn single(c: &Connection, args: &Value) -> Result<Value> {
         if let Some(t) = time {
             result["time"] = t
         }
+        if let Some(id) = content["attrs"]["routeId"].as_str() {
+            result["routeId"] = json!(id)
+        }
         if let Some(m) = content["attrs"]["timeMode"].as_str() {
             result["timeMode"] = json!(m)
         }
@@ -446,7 +452,13 @@ fn batch_item(
     }
     let scope = match request.get("time").zip(time) {
         Some((a, (idx, schema))) => {
-            match super::validate_arguments(schema, a).and_then(|_| idx.query(id, &content, a)) {
+            match super::validate_arguments(schema, a).and_then(|_| {
+                if content["attrs"]["routeId"].is_string() || d.content.contains("\"storyRoute\"") {
+                    super::events::time::query(c, id, &content, a)
+                } else {
+                    idx.query(id, &content, a)
+                }
+            }) {
                 Ok(value) => Some(value),
                 Err(e) => {
                     let Some(message) = e.strip_prefix("INVALID_ARGUMENT: ") else {

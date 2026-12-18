@@ -116,7 +116,7 @@ pub fn is_write(name: &str) -> bool {
             | "read_document"
             | "read_documents"
             | "get_changes"
-            | "get_relations" | "list_events" | "get_timeline" | "get_context" | "list_memories" | "list_reviews" | "get_review_context"
+            | "get_branches" | "get_relations" | "list_events" | "get_timeline" | "get_context" | "list_memories" | "list_reviews" | "get_review_context"
             | "search_documents"
             | "get_references"
             | "list_recovery"
@@ -138,8 +138,10 @@ pub fn tools() -> &'static [rmcp::model::Tool] {
 fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
-        ("get_review_context","Review queue by check (default consistency). Optional documentId/excerpt or changedOnly. Read omitted evidence on demand. Never marks complete.",vec!["projectId"]),
+        ("get_review_context","Review queue by check (default consistency). documentId inherits the chapter route unless routeId/choices supplied. Optional excerpt or changedOnly. Never marks complete.",vec!["projectId"]),
         ("list_events","Filter confirmed active events. documentId includes sources and time anchors. eventId adds detail.",vec!["projectId"]),
+        ("get_branches","Preview DAG. routeId loads saved choices, choices overrides by nodeId. Only reached nodes take effect. knownDigest covers whole result.",vec!["projectId"]),
+        ("manage_branches","Full write. Project revision. Upsert groups, nodes, links, routes, overrides atomically. Stable local IDs. No deletion.",vec!["projectId","operationId","expectedRevision","patch"]),
         ("get_relations","Initial facts or snapshot at time or eventId, never both. settingId filters both ends. viewerId for known secrets. compareEventId compares to after that event. Check timeResolved. knownResultDigest checks all pages, knownDigest only this page.",vec!["projectId"]),
         ("propose_relations","Project revision. Upsert initial facts or changes on eventId. Reuse fact id to inherit protection, format and options. subject/target are setting IDs, knowledge targets a secret ID. Default after.",vec!["projectId","operationId","expectedRevision","items"]),
         ("get_timeline","Ordered events. documentId includes sources and time anchors. changesOnly + knownDigest may return rows to replace by eventId.",vec!["projectId"]),
@@ -214,6 +216,18 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         reviews::schema(name,&mut properties);
         events::schema(name,&mut properties);
         events::world::schema(name,&mut properties);
+        if matches!(name,"get_branches"|"get_context"|"get_relations"|"list_events"|"get_timeline"|"get_review_context") {
+            properties.insert("routeId".into(),json!({"type":"string"}));
+            properties.insert("choices".into(),json!({"type":"object","additionalProperties":{"type":"string"},"description":"choice node ID to option ID"}));
+        }
+        if name=="manage_branches"{
+            properties.insert("patch".into(),json!({"type":"object","description":"Partial arrays. groups[{id,name}], nodes[{id,groupId,kind:choice|event|merge|condition|ending,title,eventId?,options?:[{id,label}],condition?}], links[{from,to,optionId?}], routes[{id,name,choices}], overrides[{routeId,eventId,timelineId,start,at?,end?}]. Rules {kind:all|any|not,items}, {kind:choice,nodeId,optionId}, {kind:event,eventId}, {kind:manual,label,value:yes|no|unknown}, {kind:fact,factId,op:eq|gte|lte|exists,value?}, {kind:pending}."}));
+        }
+        if name=="get_branches"{
+            for k in ["groupId","knownDigest"]{properties.insert(k.into(),json!({"type":"string"}));}
+            for k in ["includeSecrets","includeLinks"]{properties.insert(k.into(),json!({"type":"boolean"}));}
+            properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
+        }
         let mut time=time_query_schema();
         if name=="propose_time_anchors"{
             time["required"]=json!(["timelineId","blockIndex"]);
@@ -229,6 +243,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             else {properties.insert("time".into(),time);}
         }
         let optional:&[&str]=match name {
+            "get_branches"=> &["groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens"],
             "get_relations"=> &["time","eventId","phase","timelineId","compareEventId","settingId","viewerId","includeSecrets","includeHistory","offset","maxTokens","knownDigest","knownResultDigest"],
             "propose_relations"=> &["eventId"],
             "manage_timeline"=> &["name","timelineId","plotId","group","description","mode","color","periods"],
@@ -249,7 +264,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
             "update_flag"=> &["phase","targetId"], "restore_operation"=> &["asCopy"], _=>&[]
         };
-        properties.retain(|key,_|required.contains(&key.as_str())||optional.contains(&key.as_str()));
+        properties.retain(|key,_|matches!(key.as_str(),"routeId"|"choices")||required.contains(&key.as_str())||optional.contains(&key.as_str()));
         serde_json::from_value(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!is_write(name),"destructiveHint":name.starts_with("delete_"),"idempotentHint":true,"openWorldHint":false}})).unwrap()
     }).collect()
 }
@@ -406,6 +421,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         }
         return match name {
             "get_context" | "list_memories" => memory::read(id,args,name),
+            "get_branches" => events::branches::read(&store::open_database(id)?,args),
             "get_relations" => events::world::read(&store::open_database(id)?,args),
             "list_events" | "get_timeline" => events::read(&store::open_database(id)?,args,name),
             "list_reviews" | "get_review_context" => reviews::read(&store::open_database(id)?,args,name),
@@ -584,7 +600,7 @@ fn mutate_database(
     _hash: &str,
     _before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if matches!(name,"propose_relations"|"manage_timeline"|"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
+    let (documents, assets) = if matches!(name,"manage_branches"|"propose_relations"|"manage_timeline"|"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
@@ -621,6 +637,7 @@ fn mutate_database(
             let full=crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p|p=="write");
             result["relations"]=events::world::propose(&tx,a,full)?;
         }
+        "manage_branches" => events::branches::manage(&tx,a,&mut result)?,
         "manage_timeline" => events::manage(&tx,a,&mut result)?,
         "propose_events" => {
             let direct = crate::mcp::runtime().lock().settings.projects.get(id).is_some_and(|p| p == "write");
@@ -720,6 +737,7 @@ fn mutate_database(
                 .get("content")
                 .cloned()
                 .unwrap_or(json!({"type":"doc","content":[{"type":"paragraph"}]}));
+            if content["attrs"]["routeId"].is_string(){return Err("INVALID_ARGUMENT: 请在正文编辑器中选择剧情路线".into())}
             if events::time::contains(&content)||content["attrs"].get("timeMode").is_some_and(|x|!x.is_null()){return Err("INVALID_ARGUMENT: use propose_time_anchors".into())}
             doc::validate(&content, &documents, &assets)?;
             let icon = match k {
@@ -801,6 +819,9 @@ fn mutate_database(
                                 &documents,
                                 &assets,
                             )?;
+                        }
+                        if blocks[index..index+count].iter().any(events::branches::marked){
+                            return Err("INVALID_ARGUMENT: 该段落含局部路线标记，请在正文编辑器中修改".into());
                         }
                         if blocks[index..index+count].iter().any(events::time::contains)||replacements.iter().any(events::time::contains){
                             return Err("INVALID_ARGUMENT: protected time anchor; edit other blocks or ask the author".into())

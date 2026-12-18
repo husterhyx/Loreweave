@@ -81,7 +81,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         query.push_str(&s.title.to_lowercase());
         docs.push(json!({"documentId":id,"title":s.title,"revision":s.revision}));
     }
-    let board = events::Board::load(c)?;
+    let (board, route) = events::Board::for_query(c, args, true)?;
     if let Some(id) = args["eventId"].as_str() {
         linked.extend(board.setting_links(id).cloned());
     }
@@ -136,7 +136,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     let mut conflict_keys = BTreeMap::<String, Vec<&str>>::new();
     let mut polarity = BTreeMap::<String, (Option<&str>, Option<&str>)>::new();
     for m in lib.entries.iter().filter(|m| m.status == "confirmed") {
-        if m.kind == "event" && board.linked(&m.id).is_some() {
+        if board.excluded_memory(&m.id) || (m.kind == "event" && board.linked(&m.id).is_some()) {
             continue;
         }
         let direct = m
@@ -223,6 +223,9 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     let limit = args["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let mut out = json!({"projectType":lib.profile.project_type, "omitted":0,"stale":stale,
         "conflictCount":conflicts.len(),"estimatedTokens":9999,"digest":"0".repeat(64)});
+    if let Some(v) = route {
+        out["route"] = v;
+    }
     if let Some(a) = position {
         let id = super::super::string(a, "documentId")?;
         let d = super::super::reads::lookup(c, id)?.ok_or("NOT_FOUND: document")?;
@@ -233,7 +236,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         }
     }
     let events = board.context(c, &focus, &linked, &keywords, args, &out["time"])?;
-    let relations = if args["includeRelations"] == true {
+    let relations = if args["includeRelations"] == true && out["route"]["routeRequired"] != true {
         events::world::rows(c, &board, args, &out["time"])?
     } else {
         vec![]

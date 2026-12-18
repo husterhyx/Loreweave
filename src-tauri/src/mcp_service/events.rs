@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) mod branches;
 mod planning;
 pub(super) mod world;
 use planning::{Plot, Slot};
@@ -76,6 +77,8 @@ pub(super) struct Event {
     relations: Vec<Relation>,
     sources: Vec<Anchor>,
     memory_ids: Vec<String>,
+    #[serde(skip)]
+    canonical_revision: Option<String>,
     scope: BTreeMap<String, Value>,
     version: u64,
 }
@@ -104,6 +107,18 @@ struct View {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Board {
+    #[serde(default, skip_serializing_if = "branches::Story::empty")]
+    branches: branches::Story,
+    #[serde(skip)]
+    route_id: Option<String>,
+    #[serde(skip)]
+    route_events: BTreeSet<String>,
+    #[serde(skip)]
+    route_uncertain: BTreeSet<String>,
+    #[serde(skip)]
+    anchor_times: time::AnchorTimes,
+    #[serde(skip)]
+    excluded_memories: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "world::World::empty")]
     world: world::World,
     clocks: Vec<Clock>,
@@ -130,6 +145,12 @@ impl Default for Board {
     fn default() -> Self {
         Self {
             world: Default::default(),
+            branches: Default::default(),
+            route_id: None,
+            route_events: BTreeSet::new(),
+            route_uncertain: BTreeSet::new(),
+            anchor_times: Default::default(),
+            excluded_memories: BTreeSet::new(),
             clocks: vec![Clock {
                 id: "main".into(),
                 name: "故事时间".into(),
@@ -205,7 +226,9 @@ impl DocumentRole {
 
 impl Event {
     fn revision(&self) -> String {
-        doc::hash(&json!(self))
+        self.canonical_revision
+            .clone()
+            .unwrap_or_else(|| doc::hash(&json!(self)))
     }
     fn docs(&self) -> impl Iterator<Item = &String> {
         self.document_ids
@@ -334,6 +357,10 @@ impl Board {
         Ok(b)
     }
     fn save(&self, c: &Connection) -> Result<()> {
+        if self.route_id.is_some() || !self.route_events.is_empty() {
+            return Err("不能保存路线预演数据".into());
+        }
+        self.branches.validate_times(self)?;
         c.execute(
             "INSERT OR REPLACE INTO project_timeline VALUES(1,?1)",
             [serde_json::to_string(self).map_err(err)?],
@@ -818,6 +845,7 @@ fn link_memory(
 fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
     let mut selected = String::new();
     match string(a, "type")? {
+        "branches" => return branches::edit(c, b, a),
         "world" => return world::edit(c, b, a),
         "save" => {
             let (mut e, mut base) = prepare(c, b, &a["event"], true)?;
@@ -865,6 +893,9 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                 .iter()
                 .position(|e| e.id == id)
                 .ok_or("NOT_FOUND: event")?;
+            if b.branches.references(id) {
+                return Err("该事件仍用于剧情结构，请先解除节点或条件关联".into());
+            }
             b.detach_same(id)?;
             b.events.remove(pos);
             for e in &mut b.events {

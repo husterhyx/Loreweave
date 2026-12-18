@@ -91,6 +91,17 @@ export const cleanFilter = {
 };
 export type Filters = typeof cleanFilter;
 export type Board = {
+  branches?: import("./branches").Story;
+  projectedRoute?: string;
+  excludedEvents?: string[];
+  uncertainEvents?: string[];
+  // Time-only projection for explicitly anchored events in shared scenes.
+  anchorTimes?: Record<string, Record<string, {
+    title: string;
+    slot: Schedule;
+    varies: boolean;
+    conflict: boolean;
+  }>>;
   world?: import("./relations").World;
   orderWarning?: string;
   plots?: Plot[];

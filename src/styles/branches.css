@@ -1,0 +1,50 @@
+.body-route {
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 10px 0;
+  color: inherit;
+}
+.body-route summary {
+  cursor: pointer;
+  padding: 7px;
+  background: #a489d411;
+  border-radius: 6px;
+}
+.body-route label {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+}
+.body-route select {
+  padding: 6px;
+  border: 1px solid #a489d444;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  width: 100%;
+}
+.body-route select option {
+  background: Canvas;
+  color: CanvasText;
+}
+.body-route small {
+  opacity: 0.8;
+}
+.ProseMirror[contenteditable="true"] [data-story-route] {
+  border-bottom: 1px dashed #9674cd;
+  background: #9461d109;
+}
+.br-info {
+  font-size: 12px;
+  color: var(--mc-accent);
+  padding: 6px 18px;
+  background: var(--mc-card);
+}
+.sidebar .review-launch.br-launch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0 0 7px;
+}

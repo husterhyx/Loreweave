@@ -367,6 +367,7 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
         .unwrap()
         .iter()
         .any(|x| x["id"] == m["id"]));
+    super::branches::acceptance::exercise(id);
 }
 
 pub(crate) fn benchmark(id: &str, count: usize) {

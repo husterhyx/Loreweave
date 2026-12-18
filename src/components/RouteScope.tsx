@@ -1,0 +1,252 @@
+import { Mark, type Editor } from "@tiptap/core";
+import { useEffect, useMemo, useState } from "react";
+import { previewRoute, type Projection } from "../lib/branches";
+import { bodyTime, storyTime } from "../lib/storyTime";
+import type { ProjectDocument } from "../lib/project-api";
+import type { Board } from "../lib/timeline";
+
+export const StoryRoute = Mark.create({
+  name: "storyRoute",
+  inclusive: false,
+  addAttributes() {
+    return { routeId: { default: null, rendered: false } };
+  },
+  addGlobalAttributes() {
+    return [{ types: ["doc"], attributes: { routeId: { default: null, rendered: false } } }];
+  },
+  parseHTML() {
+    return [
+      { tag: "span[data-story-route]", getAttrs: (e) => ({ routeId: e.getAttribute("data-story-route") }) },
+    ];
+  },
+  renderHTML({ mark }) {
+    return ["span", { "data-story-route": mark.attrs.routeId, title: "局部剧情路线" }, 0];
+  },
+});
+export function atRoute(editor?: Editor, pos?: number) {
+  if (!editor || editor.isDestroyed) return "";
+  const { doc, selection } = editor.state;
+  const node = doc.nodeAt(Math.max(0, Math.min(pos ?? selection.from, doc.content.size)));
+  return node?.marks.find((m) => m.type.name === "storyRoute")?.attrs.routeId ?? doc.attrs.routeId ?? "";
+}
+export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board }) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!editor) return;
+    const refresh = () => tick((n) => n + 1);
+    editor.on("transaction", refresh);
+    return () => {
+      editor.off("transaction", refresh);
+    };
+  }, [editor]);
+  const routes = board?.branches?.routes;
+  if (
+    !editor ||
+    editor.isDestroyed ||
+    !routes ||
+    (!routes.length && !editor.state.doc.attrs.routeId && !editor.isActive("storyRoute"))
+  )
+    return null;
+  const { doc, selection } = editor.state;
+  const whole = doc.attrs.routeId ?? "",
+    current = atRoute(editor);
+  const mark = editor.getAttributes("storyRoute").routeId;
+  // The inherit option has no persisted route ID, including in imported projects.
+  let inherit = "-";
+  while (routes.some((r) => r.id === inherit)) inherit += "-";
+  const options = routes.map((r) => (
+    <option key={r.id} value={r.id}>
+      {r.name}
+    </option>
+  ));
+  const label = (id: string) =>
+    id === "?" ? "待确定" : (routes.find((r) => r.id === id)?.name ?? (id ? "路线已移除" : "通用"));
+  return (
+    <details className="body-route">
+      <summary>剧情路线 · {label(current)}</summary>
+      <label>
+        整篇正文
+        <select
+          aria-label="整篇剧情路线"
+          value={whole}
+          onChange={(e) =>
+            editor.view.dispatch(editor.state.tr.setDocAttribute("routeId", e.target.value || null))
+          }
+        >
+          {whole && whole !== "?" && !routes.some((r) => r.id === whole) && (
+            <option value={whole}>路线已移除</option>
+          )}
+          <option value="">通用</option>
+          {options}
+          <option value="?">待确定</option>
+        </select>
+      </label>
+      <label>
+        选中文字
+        <select
+          aria-label="局部剧情路线"
+          disabled={selection.empty}
+          value={mark ?? inherit}
+          onChange={(e) => {
+            const id = e.target.value;
+            if (id === inherit) editor.chain().focus().unsetMark("storyRoute").run();
+            else editor.chain().focus().setMark("storyRoute", { routeId: id }).run();
+          }}
+        >
+          {mark && mark !== "?" && !routes.some((r) => r.id === mark) && (
+            <option value={mark}>路线已移除</option>
+          )}
+          <option value={inherit}>沿用整篇</option>
+          <option value="">通用</option>
+          {options}
+          <option value="?">待确定</option>
+        </select>
+      </label>
+      <small>选中文字可单独指定路线。虚线下划线标出局部范围。</small>
+    </details>
+  );
+}
+export function RouteSelector({
+  board,
+  id,
+  set,
+  disabled,
+}: {
+  board?: Board;
+  id: string;
+  set: (id: string) => void;
+  disabled: boolean;
+}) {
+  if (!board?.branches?.routes.length) return null;
+  return (
+    <select
+      aria-label="按剧情路线查看"
+      style={{ width: "min(160px,18vw)" }}
+      disabled={disabled}
+      value={id}
+      onChange={(e) => set(e.target.value)}
+    >
+      <option value="">全部路线</option>
+      {board.branches.routes.map((r) => (
+        <option key={r.id} value={r.id}>
+          {r.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+export function useRouteView(projectId: string, board: Board | undefined, initial = "") {
+  const [id, set] = useState(initial);
+  const [view, show] = useState<{ id: string; result: Projection }>();
+  const [error, fail] = useState("");
+  const routeId = board?.branches?.routes.some((r) => r.id === id) ? id : "";
+  useEffect(() => {
+    fail("");
+    if (!routeId || !board) return;
+    let valid = true;
+    previewRoute(projectId, routeId)
+      .then((result) => {
+        if (valid) {
+          if (result.board.revision !== board.revision) fail("资料已变化，请刷新后重新选择路线。");
+          else show({ id: routeId, result });
+        }
+      })
+      .catch((e) => {
+        if (valid) fail(String(e));
+      });
+    return () => {
+      valid = false;
+    };
+  }, [routeId, board, projectId]);
+  const result =
+    routeId && view?.id === routeId && view.result.board.revision === board?.revision
+      ? view.result
+      : undefined;
+  return { id: routeId, set, result, error, waiting: !!routeId && !result };
+}
+
+// The current chapter needs the full preview for hover and cursor queries.
+// Warm only the neighboring chapter bindings, without scanning their stories again.
+export function useBodyRoutes(
+  projectId: string | undefined,
+  board: Board | undefined,
+  docs: ProjectDocument[],
+  activeId?: string | null,
+) {
+  const revision = board?.revision;
+  const plan = useMemo(() => {
+    const i = docs.findIndex((d) => d.id === activeId);
+    const branch = board?.branches;
+    if (i < 0 || !branch || (!branch.nodes.length && !branch.overrides.length && !branch.routes.length))
+      return "";
+    const { routeId, localRoutes } = bodyTime(docs[i]);
+    const active = new Set([routeId, ...localRoutes]);
+    active.delete("?");
+    const load = new Set(active);
+    for (const neighbor of [docs[i - 1], docs[i + 1]]) {
+      if (neighbor) load.add(bodyTime(neighbor).routeId);
+    }
+    load.delete("?");
+    return JSON.stringify({ active: [...active], load: [...load] });
+  }, [board, docs, activeId]);
+
+  // Requests can finish out of order on fast switches. Share in-flight work
+  // and never reuse a result from another project or timeline revision.
+  const pool = useMemo(() => new Map<string, Promise<Board | null>>(), [projectId, revision]);
+  const [cache, update] = useState({ pool, boards: new Map<string, Board | null>() });
+  const boards = cache.pool === pool ? cache.boards : undefined;
+  useEffect(() => {
+    if (!projectId || !plan || !revision) return;
+    const { load }: { load: string[] } = JSON.parse(plan);
+    let valid = true;
+    for (const id of load) {
+      let request = pool.get(id);
+      if (!request) {
+        request = previewRoute(projectId, id)
+          .then(({ board }) => board.revision === revision ? { ...board, projectedRoute: id } : null)
+          .catch(() => null);
+      }
+      pool.delete(id);
+      pool.set(id, request);
+      request.then((result) => {
+        if (!valid) return;
+        if (!result) pool.delete(id);
+        update((previous) => {
+          if (previous.pool === pool && previous.boards.get(id) === result) return previous;
+          const next = new Map(previous.pool === pool ? previous.boards : []);
+          for (const key of next.keys()) if (!pool.has(key) && !load.includes(key)) next.delete(key);
+          next.set(id, result);
+          return { pool, boards: next };
+        });
+      });
+    }
+    // Bound the number of full boards retained while browsing a large project.
+    while (pool.size > Math.max(6, load.length)) pool.delete(pool.keys().next().value!);
+    return () => { valid = false; };
+  }, [projectId, revision, plan, pool]);
+
+  // A neighbor finishing its preview must not recompute or repaint the
+  // current chapter. Reuse the time index only while the manuscript is unchanged.
+  const indexed = useMemo(() => {
+    const byBoard = new WeakMap<Board, ReturnType<typeof storyTime>>();
+    return (view: Board) => {
+      let chapters = byBoard.get(view);
+      if (!chapters) {
+        chapters = storyTime(docs, view);
+        byBoard.set(view, chapters);
+      }
+      return chapters;
+    };
+  }, [docs]);
+  const routes = useMemo(() => {
+    const routes = new Map<string, { board: Board; chapters: ReturnType<typeof storyTime> }>();
+    if (!plan || !boards) return routes;
+    const { active }: { active: string[] } = JSON.parse(plan);
+    for (const id of active) {
+      const projected = boards.get(id);
+      if (projected) routes.set(id, { board: projected, chapters: indexed(projected) });
+    }
+    return routes;
+  }, [boards, indexed, plan]);
+  return { routes, loading: (id: string) => !!plan && id !== "?" && !boards?.has(id) };
+}

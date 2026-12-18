@@ -257,6 +257,7 @@ export function cardState(b: Board, times: Times, id: string, docs: ProjectDocum
   };
 }
 export type Request = {
+  routeId?: string;
   line?: string;
   focus?: string;
   stamp?: Stamp;

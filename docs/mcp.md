@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.10.1 内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.11.0 开发版内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -97,7 +97,7 @@ tool_timeout_sec = 120
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.10.1 共 42 个。若客户端仍显示 41 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `propose_relations`，再用只读工具 `get_relations` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.11.0 共 44 个。若客户端仍显示 42 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_branches`，再用只读工具 `get_branches` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -343,6 +343,54 @@ tool_timeout_sec = 120
 
 默认在「时间线 → 待确认」审核，修改建议保留旧正式事件。可在详情面板底部直接确认或拒绝，查看长摘录时操作按钮保持可见。直接写入要求完整读写及「时间线 → 管理」单独开启。项目记忆的自动接受选项不影响该权限。保存或复制提取请求不调用模型。事件、候选和视图保存在本地，纳入项目备份，暂不扩展云同步。
 
+## 剧情分支与路线预演
+
+`get_branches` 用只读权限查询当前项目。首次只传 `projectId` 即可。返回 `groups`、`routes` 与节点 `items`。用 `groupId` 缩小范围，`includeLinks: false` 省略后续连线。默认预算 2000，`maxTokens` 可设 500 至 6000，按 `nextOffset` 续读。目录放不下时返回 `omittedCatalog`，需要目录可增大预算。`knownDigest` 用于下一轮核对整份查询，翻页时省略。
+
+- `routeId` 读取命名路线，`choices` 临时指定选择节点 ID 和选项 ID 的对应表。两者同时传入时，在命名路线的基础上覆盖部分选择，沿用该路线的专属时间。
+- `reached` 表示此节点生效，`blocked` 表示不可达，`unknown` 表示判断依据不足，`pending` 表示作者尚未决定适用范围。被暂停的选择仍可带 `selected`，前提恢复时自动生效。未选择时，请参考 `route.unanswered` 与各节点的 `reason`。
+- `get_timeline`、`list_events`、`get_context`、`get_relations` 和 `get_review_context` 接受相同的 `routeId` 和 `choices`。指定路线仅查询正式事件。未指定时，时间线与事件库仍可浏览全部事件。遇到 `route.routeRequired` 表示状态因路线而异，请补充选择后重查。遇到 `route.incomplete` 时，请勿把未确定的内容当作确定结论。
+- 对正文指定 `time` 时优先采用局部范围，其次为整篇路线。选区跨路线、路线待确定或手动传入的路线与正文冲突时，请按提示分段或修正参数。单篇和批量读取在 `time.route` 中报告识别到的路线。全文读取仍返回原稿。
+- `get_review_context(documentId)` 默认沿用正文的整篇路线。显式传入 `routeId` 或 `choices` 可以改查其他路线。响应中的 `route` 说明实际使用的路线。单篇审阅不会根据局部标记猜测整篇路线。通用正文和项目级查询仍可查看全部分支。整篇标为待确定时，请先指定审阅路线。
+- 默认公开查询隐藏受保护的判断依据，并将相关判断标为信息不足。作者核对秘密时才显式传 `includeSecrets: true`。标题、原文、选项和作者写下的说明可能直接含有剧透。
+- `get_changes` 中的 `type: "branches"` 表示结构、命名路线或时间特例有变化。重新读取关心的路线，按需复核受影响的资料。
+
+### 写入结构
+
+`manage_branches` 仅供完整读写授权使用。先取 `get_project` 最新版本，提供唯一的 `operationId`。按 ID 新增或整体替换指定记录，未提交的其他记录保留。连线按起点、选项和终点去重。一次请求中的写入共同校验，失败一起回滚。删除由作者在桌面端操作。
+
+```json
+{
+  "projectId": "项目ID",
+  "operationId": "新的操作ID",
+  "expectedRevision": "项目版本",
+  "patch": {
+    "groups": [{"id":"inn","name":"神秘旅客"}],
+    "nodes": [
+      {"id":"guest","groupId":"inn","kind":"choice","title":"是否留宿","options":[{"id":"yes","label":"收留"},{"id":"no","label":"拒绝"}]},
+      {"id":"key","groupId":"inn","kind":"event","eventId":"已确认的收到钥匙事件ID"},
+      {"id":"join","groupId":"inn","kind":"merge","title":"风雪将至"},
+      {"id":"outcome","groupId":"inn","kind":"ending","title":"灯火长明","condition":{"kind":"choice","nodeId":"guest","optionId":"yes"}}
+    ],
+    "links": [{"from":"guest","optionId":"yes","to":"key"},{"from":"guest","optionId":"no","to":"join"},{"from":"key","to":"join"},{"from":"join","to":"outcome"}],
+    "routes": [{"id":"welcome","name":"留宿","choices":{"guest":"yes"}}]
+  }
+}
+```
+
+`condition` 节点必须填写条件，其他节点省略即沿连线生效。跨组引用必须指向同一项目已有或本批新建的记录。禁止直接或通过条件形成循环。
+
+| 条件 | 写法 |
+| --- | --- |
+| 某选项生效 | `{"kind":"choice","nodeId":"guest","optionId":"yes"}` |
+| 事件可达 | `{"kind":"event","eventId":"已确认事件ID"}` |
+| 前置路径上的动态记录 | `{"kind":"fact","factId":"记录ID","op":"eq","value":"是"}`。可用 `exists`、`eq`、`gte`、`lte`。存在性判断可省略值，程度和数字用字符串传值 |
+| 作者判断 | `{"kind":"manual","label":"大雪已停","value":"unknown"}`，也可用 `yes` 或 `no` |
+| 组合 | `{"kind":"all","items":[...]}` 表示并且，`any` 表示或者，`not` 只接收一个子项 |
+| 待定归属 | `{"kind":"pending"}` 只用于最外层 |
+
+独立时间写在 `patch.overrides` 数组，每条提供 `routeId`、`eventId`、`timelineId`、`start`，按需附加 `at` 与 `end`。事件须已在该时间线上。路线视图返回的事件版本仍指向共享记录。
+
 ## 动态关系与设定变化
 
 ### 按时点查询
@@ -417,6 +465,7 @@ tool_timeout_sec = 120
 
 - 省略终点查单点。终点不计入选区，省略终点块时沿用起点块。可传 `time.timelineId` 限制为一条线。
 - `time.segments` 按切换位置分段，`from` 和 `to` 均为 `[块序号, 字符偏移]`。每段 `times` 仅列已指定的线，保留 `sourceDocumentId` 和 `anchorId`。缺失另一条线并不说明时间相同。遇到 `uncertain` 或 `checkAnchors` 请核对原文。
+- 通用正文中的事件锚点会比较适用路线在该时间线上的安排。一致时返回时刻和阶段，但不据此推定角色状态。若时间因路线而异、路线不经过该事件或事件失效，节点保留 `anchorId`、`eventId`，返回 `uncertain: true` 和 `reason`，阻断旧时间的继承。此时 `get_relations` 返回 `timeResolved: false`。可用 `routeId` 复查具体路线。
 - 章节模式为 `continuous`、`reset` 或 `independent`。同一条线先支持一层临时范围。每次切换只保留之前的一个时间，其他线的状态独立。临时范围结束后，恢复的时间可继续跨章继承。在后文用该线当前的 `anchorId` 作为 `endOf` 再次结束，这条线就回到未指定。已失效的起点或重复结束会报错。
 - `list_events` 和 `get_timeline` 用 `documentId` 筛选正式事件时，同时匹配原有资料关联和文中明确指向该事件的时间节点。可叠加 `eventId`。同一事件只返回一条，结束标记和仅从上文继承的时间不计入。
 - 命中的节点数 `timeAnchorsCount` 与事件的原文来源数 `sourcesCount` 分开。`get_timeline` 按预算返回 `timeAnchors` 位置，传 `documentId` 时只列本文节点，仅传 `eventId` 时列出各篇节点。普通摘录仍在 `sources`。若 `omittedDetails` 非零，可缩小范围或增大预算重试。
@@ -449,12 +498,14 @@ tool_timeout_sec = 120
 - 文档：`list_documents`、`read_document`、`read_documents`、`create_document`、`update_document`、`edit_document`、`move_document`、`delete_document`、`reorder_documents`。
 - 检索：`search_documents`、`get_references`、`get_changes`。
 - 引用及 Flag：`insert_reference`、`remove_reference`、`insert_flag`、`update_flag`、`remove_flag`。
+- 剧情结构使用 `get_branches`、`manage_branches`。
+- 关系使用 `get_relations`、`propose_relations`。
 - 时间线使用 `manage_timeline`、`list_events`、`get_timeline`、`propose_events`、`propose_time_anchors`。
 - 审阅使用 `get_review_context`、`list_reviews`、`submit_review`。
 - 记忆与上下文使用 `get_context`、`list_memories`、`propose_memory`。
 - 恢复：`list_recovery`、`restore_operation`。
 
-除关系、事件、记忆和审阅列表外，列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
+除剧情结构、关系、事件、记忆和审阅列表外，列表默认每页 50 项，最多 200 项，使用 `offset` / `limit` 和返回的 `nextOffset` 翻页。默认单篇读取返回 `items`（TipTap 顶层块）、`text` 和 `revision`；后续页携带同一 `expectedRevision`。普通列表不包含完整正文。
 
 写操作使用唯一 UUID `operationId`。重试同一次请求时必须保留同一 ID 和参数。`get_project` 的版本用于项目、目录、创建文档和排序；文档读取返回的版本用于已有文档编辑、移动、删除及标记修改。
 

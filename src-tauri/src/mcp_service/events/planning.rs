@@ -37,7 +37,7 @@ impl Slot {
             && self.sequence.is_none()
             && self.position.is_empty()
     }
-    fn validate(&self, c: &Clock) -> Result<()> {
+    pub(super) fn validate(&self, c: &Clock) -> Result<()> {
         if [&self.start, &self.end, &self.duration]
             .iter()
             .any(|s| s.chars().count() > 120)

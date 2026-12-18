@@ -1,5 +1,6 @@
+import {atRoute, useBodyRoutes} from "./RouteScope";
 import { cardState } from "../lib/relations";
-import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback } from "react";
+import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
 import { Clock3, Eye, EyeOff, Plus, ArrowUpRight, X } from "lucide-react";
 import type { Editor } from "@tiptap/core";
 import type { ProjectDocument } from "../lib/project-api";
@@ -17,6 +18,8 @@ import {
   type Clock,
 } from "../lib/timeline";
 import {
+  anchorMoment,
+  bodyTime,
   continuity,
   phases,
   settingHistory,
@@ -28,6 +31,7 @@ import {
   type Stamp,
   type Point,
   type Times,
+  type RouteStatus,
 } from "../lib/storyTime";
 import { canInsertTime, insertTime, endStamp, trackTimeIds } from "./TimeAnchor";
 import SearchSelect from "./SearchSelect";
@@ -77,7 +81,6 @@ export function useStoryTime({
   const [primary, pick] = useState("");
   const [draft, edit] = useState<Draft>();
   const [focus, jump] = useState<Point>();
-  const [selection, setSelection] = useState(0);
   const seq = useRef(0);
   const refresh = useCallback(() => {
     if (!projectId) return;
@@ -104,7 +107,28 @@ export function useStoryTime({
       window.removeEventListener("loreweave-timeline-changed", changed);
     };
   }, [refresh]);
-  const chapters = useMemo(() => storyTime(docs, board), [docs, board]);
+  const baseChapters = useMemo(() => storyTime(docs, board), [docs, board]);
+  const { routes, loading } = useBodyRoutes(projectId, board, docs, activeId);
+  const active = docs.find((doc) => doc.id === activeId);
+  // Read both values from the same editor snapshot, never the previous
+  // document's last cursor while the new editor is being attached.
+  const subscribe = useCallback((notify: () => void) => {
+    if (!editor || editor.isDestroyed) return () => {};
+    editor.on("transaction", notify);
+    return () => { editor.off("transaction", notify); };
+  }, [editor]);
+  const routeId = useSyncExternalStore(subscribe, () => {
+    if (editor && !editor.isDestroyed) return atRoute(editor);
+    return active ? bodyTime(active).routeId : "";
+  });
+  const projected = routes.get(routeId);
+  const unresolved = !!board && !projected && (!!routeId || !!board.branches?.nodes.length || !!board.branches?.overrides.length);
+  const routeStatus: RouteStatus = !unresolved ? "ready" : loading(routeId) ? "loading" : "unresolved";
+  const chapters = useMemo(() => {
+    if (projected) return projected.chapters;
+    if (routeStatus === "ready" || !board) return baseChapters;
+    return storyTime(docs, { ...board, projectedRoute: routeId }, routeStatus);
+  }, [projected, routeStatus, routeId, docs, board, baseChapters]);
   const chapter = activeId ? chapters.get(activeId) : undefined;
   const used = useMemo(() => [...chapters.values()].some((c) => c.points.length), [chapters]);
   const impact = useRef(new Map<string, string>());
@@ -112,7 +136,7 @@ export function useStoryTime({
     if (!board) return;
     const next = new Map<string, string>();
     const changed: string[] = [];
-    for (const [id, c] of chapters) {
+    for (const [id, c] of baseChapters) {
       const key = JSON.stringify(
         [...c.initial].map(([line, v]) => [
           line,
@@ -132,26 +156,21 @@ export function useStoryTime({
           (docs.find((d) => d.id === changed[0])?.title ?? "正文") +
           (changed.length > 1 ? " 等 " + changed.length + " 篇" : ""),
       );
-  }, [chapters, board]);
+  }, [baseChapters, board]);
   useEffect(() => {
     edit(undefined);
   }, [activeId, projectId]);
-  useEffect(() => {
-    if (!editor || editor.isDestroyed || !chapter) return;
-    const change = () => {
-      const pos = editor.state.selection.from;
-      setSelection(timeIndex(chapter, pos));
-    };
-    change();
-    editor.on("selectionUpdate", change);
-    return () => {
-      editor.off("selectionUpdate", change);
-    };
-  }, [editor, chapter]);
-  const current = chapter?.states[selection - 1] ?? chapter?.initial ?? new Map<string, never>();
+  const position = useSyncExternalStore(subscribe, () => {
+    if (!chapter || !editor || editor.isDestroyed) return chapter?.points.length ?? 0;
+    const pos = editor.state.selection.from;
+    // The start of a paragraph can sit immediately before its inline marker.
+    const atMarker = editor.state.doc.nodeAt(pos)?.type.name === "timeAnchor";
+    return timeIndex(chapter, atMarker ? pos + 1 : pos);
+  });
+  const current = chapter?.states[position - 1] ?? chapter?.initial ?? new Map<string, never>();
   const main = current.get(primary) ?? current.values().next().value;
   const color = (line: string) => board?.clocks.find((c) => c.id === line)?.color ?? "violet";
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!editor || editor.isDestroyed || !chapter) return;
     editor.view.dom.dataset.timeBody = "true";
     editor.view.dom.dataset.timeProject = projectId;
@@ -161,10 +180,11 @@ export function useStoryTime({
     );
     const paint = () => {
       for (const p of chapter.points) {
+        if (p.pos >= editor.state.doc.content.size) continue;
         const node = editor.view.nodeDOM(p.pos) as HTMLElement | null;
         if (node?.dataset?.timeId !== p.stamp.id) continue;
         node.dataset.typeColor = color(p.stamp.timelineId);
-        const text = (p.warning ? "待核对 · " : "") + p.name + " · " + p.label;
+        const text = (p.warning && p.warning !== p.label ? "待核对 · " : "") + p.name + " · " + p.label;
         if (node.textContent !== text) node.textContent = text;
         node.title = p.warning ?? "点击编辑时间节点";
       }
@@ -210,6 +230,18 @@ export function useStoryTime({
       to: point || end ? (point?.pos ?? from) : to,
     });
   }
+  function openAnchor(id: string) {
+    if (!editor || editor.isDestroyed || !activeId) return;
+    // Locate the editable node in the actual document even if a route is
+    // unresolved or a just-inserted marker hasn't reached the chapter cache.
+    let point = chapter?.points.find((p) => p.stamp.id === id);
+    if (!point || point.pos >= editor.state.doc.content.size || editor.state.doc.nodeAt(point.pos)?.attrs.stamp?.id !== id) {
+      const live = { id: activeId, title: "", content: JSON.stringify(editor.getJSON()) };
+      point = storyTime([live], projected?.board ?? board, routeStatus)
+        .get(activeId)?.points.find((p) => p.stamp.id === id);
+    }
+    if (point) open(point);
+  }
   const ready = () =>
     !!editor && !editor.isDestroyed && draft?.docId === activeId && editor.state.doc.eq(draft!.doc);
   function apply(stamps: Stamp[]) {
@@ -249,21 +281,27 @@ export function useStoryTime({
     let last: { times: Times; id: string; history: ReturnType<typeof settingHistory> } | undefined;
     return (pos: number, id: string) => {
       if (!board || !chapter || (!used && !board.world?.initial.length)) return undefined;
-      const times = timesAt(chapter, pos);
-      if (last?.times !== times || last.id !== id)
-        last = {
-          times,
-          id,
-          history: {
-            ...settingHistory(board, times, id, primary),
-            state: cardState(board, times, id, settings || []),
-          },
-        };
-      return last.history;
+      const routeKey = atRoute(editor, pos);
+      const route = routes.get(routeKey);
+      if (!route && (routeKey || board.branches?.nodes.length || board.branches?.overrides.length)) return undefined;
+      const visible = route?.board ?? board;
+      const times = timesAt(route?.chapters.get(activeId ?? "") ?? chapter, pos);
+      if (last?.times === times && last.id === id) return last.history;
+
+      // A shared scene can have a definite time even when its facts depend
+      // on the route. Keep each clock's own label or warning from the anchor.
+      const history = settingHistory(visible, times, id, primary);
+      const needsRoute = !routeKey && visible.uncertainEvents?.length;
+      if (!needsRoute && ![...times.values()].some(({ point }) => point.warning)) {
+        history.state = cardState(visible, times, id, settings || []);
+      }
+      last = { times, id, history };
+      return history;
     };
-  }, [board, chapter, used, primary, settings]);
+  }, [board, chapter, used, primary, settings, editor, routes, activeId]);
   return {
     attach,
+    routeId,
     chapters,
     chapter,
     editor,
@@ -282,6 +320,7 @@ export function useStoryTime({
     board,
     color,
     open,
+    openAnchor,
     locate,
     hover,
     openRelations,
@@ -290,6 +329,8 @@ export function useStoryTime({
       draft && board && activeId === draft.docId ? (
         <TimeDialog
           board={board}
+          visible={projected?.board ?? board}
+          routeStatus={routeStatus}
           draft={draft}
           current={timesAt(chapter, draft.from)}
           points={chapter?.points ?? []}
@@ -314,7 +355,7 @@ export function TimeChip({ model: m }: { model: StoryModel }) {
     >
       <Clock3 size={14} />
       {p && <em>{p.name} · </em>}
-      <strong>{p ? (p.warning ? "待核对 · " : "") + p.label : "未指定时间"}</strong>
+      <strong>{p ? (p.warning && p.warning !== p.label ? "待核对 · " : "") + p.label : "未指定时间"}</strong>
       {m.current.size > 1 && <b>+{m.current.size - 1}</b>}
     </button>
   );
@@ -386,14 +427,14 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
                   ))}
               </div>
               <b>
-                {p.warning ? "待核对 · " : ""}
+                {p.warning && p.warning !== p.label ? "待核对 · " : ""}
                 {p.label}
               </b>
               <button className="story-source" onClick={() => m.locate(p)}>
                 {ch.points.includes(p) ? "定位开始节点" : "继承自「" + p.title + "」"}{" "}
                 <ArrowUpRight size={12} />
               </button>
-              {m.openRelations && (
+              {m.openRelations && !p.warning && (
                 <button className="story-source" onClick={() => m.openRelations?.(p)}>
                   {p.stamp.eventId ? "本事件的设定变化" : "在此时添加变化"} ↗
                 </button>
@@ -450,6 +491,8 @@ const defaults = (line: string, s?: Stamp): Input => ({
 });
 function TimeDialog({
   board,
+  visible,
+  routeStatus,
   draft,
   current,
   points,
@@ -459,6 +502,8 @@ function TimeDialog({
   close,
 }: {
   board: Board;
+  visible: Board;
+  routeStatus: RouteStatus;
   draft: Draft;
   current: Times;
   points: Point[];
@@ -468,6 +513,12 @@ function TimeDialog({
   close: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const displayed = useMemo(() => new Map(visible.events.map((e) => [e.id, e])), [visible]);
+  function eventDate(id: string, clock: Clock) {
+    if (routeStatus === "loading") return "";
+    const moment = anchorMoment(visible, id, clock.id, displayed.get(id), routeStatus === "unresolved");
+    return typeof moment === "string" ? moment : dateLabel(moment, clock);
+  }
   const { point, end, from, to } = draft,
     old = point?.stamp;
   const ending = end || old?.endOf;
@@ -666,7 +717,7 @@ function TimeDialog({
                                 change={(eventId) => change({ eventId })}
                                 options={lineEvents(board, i.line)
                                   .filter((e) => e.progress !== "discarded")
-                                  .map((e) => ({ id: e.id, label: e.title, detail: dateLabel(e, c) }))}
+                                  .map((e) => ({ id: e.id, label: e.title, detail: eventDate(e.id, c) }))}
                               />
                             </label>
                           ) : c.mode === "order" && i.source === "new" ? (
@@ -725,7 +776,7 @@ function TimeDialog({
                                           )
                                         }
                                       />
-                                      同时更新「{clock.name}」· {dateLabel(s, clock)}
+                                      同时更新「{clock.name}」· {eventDate(i.eventId, clock)}
                                     </label>
                                   );
                                 });

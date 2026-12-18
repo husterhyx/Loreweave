@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import RichEditor from "../src/components/RichEditor";
 import { SettingHistoryDialog } from "../src/components/SettingCard";
 import { useStoryTime } from "../src/components/StoryTime";
 import { blank, timelineApi, type Board } from "../src/lib/timeline";
+import * as branches from "../src/lib/branches";
+import { emptyWorld } from "../src/lib/relations";
 import type { ProjectDocument } from "../src/lib/project-api";
 
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
@@ -105,6 +107,101 @@ it("switches story order within each timeline while preserving the search and or
   expect(groups[0].events[0].start).toBe("6");
   fireEvent.click(screen.getByRole("button", { name: "倒序" }));
   expect(titles().map((group) => group[0])).toEqual(["旅店出海6", "故乡出海6"]);
+});
+
+it.each(["chapter", "selection"])("shows the shared %s's anchor time on a stationary hover", async (scope) => {
+  mockDialogs();
+  const local = scope === "selection";
+  const slot = { timelineId: "a", start: "1", end: "", duration: "", at: "16:20" };
+  const pine = { title: "西岔路保留松林", slot, varies: false, conflict: false };
+  const board: Board = {
+    selected: "", revision: "r", views: [], pending: [], direct: false,
+    clocks: [{ id: "a", name: "故事时间", mode: "day" }],
+    branches: {
+      ...branches.emptyStory,
+      routes: [{ id: "east", name: "东路", choices: {} }],
+      nodes: [{ id: "n", groupId: "g", kind: "event", title: pine.title, eventId: "pine" }],
+    },
+    events: [
+      { ...blank("a"), ...slot, id: "pine", title: pine.title, placeId: "inn" },
+      { ...blank("a"), ...slot, id: "storm", title: "暴风雪", placeId: "inn" },
+    ],
+    world: {
+      ...emptyWorld,
+      initial: [{ id: "door", kind: "attribute", subject: "inn", name: "店门", value: "已上锁" }],
+    },
+  };
+  const load = vi.spyOn(timelineApi, "load").mockResolvedValue(board);
+  let resolve!: (result: branches.Projection) => void;
+  const pending = new Promise<branches.Projection>((done) => { resolve = done; });
+  const run = { choices: {}, status: {}, events: {}, order: [], unanswered: 1, reasons: {} };
+  const preview = vi.spyOn(branches, "previewRoute").mockImplementation(async (_, route) =>
+    route ? { board: { ...board, events: board.events.map((e) => ({ ...e, at: "19:30" })) }, run } : pending,
+  );
+  const props = editorProps();
+  props.referenceTargets = [{
+    id: "inn", title: "石桥旅店", preview: "旅店",
+    card: { name: "石桥旅店", type: "地点", color: "teal", aliases: "", summary: "旅店", attributes: [] },
+  }];
+  props.content = JSON.stringify({
+    type: "doc",
+    attrs: { routeId: local ? "east" : null },
+    content: ["during", "after", "during"].map((phase, i) => ({
+      type: "paragraph",
+      content: [
+        { type: "timeAnchor", attrs: { stamp: {
+          id: "s" + i, timelineId: "a", name: "故事时间", mode: "day", value: "旧时间",
+          eventId: i === 2 ? "storm" : "pine", phase,
+        } } },
+        { type: "text", text: "石桥旅店", marks: [
+          { type: "documentReference", attrs: { targetId: "inn" } },
+          ...(local ? [{ type: "storyRoute", attrs: { routeId: "" } }] : []),
+        ] },
+      ],
+    })),
+  });
+  const docs = [{ id: props.documentId, kind: "body", title: "01A　留下松林", content: props.content }] as ProjectDocument[];
+  const status = vi.fn();
+  function Fixture() {
+    const story = useStoryTime({
+      projectId: "p", activeId: props.documentId, docs, status,
+      backup: vi.fn(), navigate: vi.fn(), prepare: async () => {},
+    });
+    return <RichEditor {...props} story={story} />;
+  }
+  try {
+    render(<Fixture />);
+    const [first, second, third] = await screen.findAllByText("石桥旅店");
+    await waitFor(() => expect(preview).toHaveBeenCalledWith("p", ""));
+    const tooltip = () => screen.getByRole("tooltip").textContent;
+    fireEvent.mouseMove(first);
+    expect(tooltip()).not.toContain("旧时间");
+    expect(tooltip()).not.toContain("19:30");
+    await act(async () => resolve({
+      board: {
+        ...board, events: [], excludedEvents: ["pine", "storm"], uncertainEvents: ["pine", "storm"],
+        anchorTimes: { pine: { a: pine }, storm: { a: { ...pine, title: "暴风雪", varies: true } } },
+      },
+      run,
+    }));
+    const time = "故事时间 · 第 1 天 · 16:20 · 西岔路保留松林 · ";
+    expect(tooltip()).toContain(time + "进行中");
+    expect(tooltip()).not.toContain("请指定剧情路线");
+    expect(tooltip()).not.toContain("已上锁");
+    fireEvent.mouseMove(second);
+    expect(tooltip()).toContain(time + "发生后");
+    expect(tooltip()).not.toContain("此前经历 · 共");
+    fireEvent.mouseMove(third);
+    expect(tooltip()).toContain("故事时间 · 时间因路线而异");
+    expect(tooltip()).not.toContain("16:20");
+    fireEvent.click(first, { altKey: true });
+    expect(screen.getByRole("dialog").textContent).toContain(time + "进行中");
+    expect(preview).toHaveBeenCalledTimes(local ? 2 : 1);
+    expect(props.onChange).not.toHaveBeenCalled();
+  } finally {
+    preview.mockRestore();
+    load.mockRestore();
+  }
 });
 
 it("previews three prior events and opens the clicked occurrence's complete history only on Alt-click", async () => {

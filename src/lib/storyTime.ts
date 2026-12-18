@@ -6,6 +6,7 @@ import {
   type Board,
   type Clock,
   type StoryEvent,
+  type Schedule,
 } from "./timeline";
 import type { JSONContent } from "@tiptap/core";
 
@@ -57,9 +58,23 @@ export function validValue(mode: Clock["mode"], value: string) {
     );
   return true;
 }
-export function eventTime(e: StoryEvent, c: Clock, phase: keyof typeof phases) {
+export function eventTime(e: Schedule & { title: string }, c: Clock, phase: keyof typeof phases) {
   const date = dateLabel(e, c);
   return (date === "待安排" || date === "已安排" ? "" : date + " · ") + e.title + " · " + phases[phase];
+}
+// The editor can always select from the full library. Only the current
+// route (or the agreed time of a shared scene) supplies the displayed date.
+export function anchorMoment(
+  board: Board, eventId: string, line: string, original?: StoryEvent, unresolvedRoute = false,
+) {
+  const shared = board.anchorTimes?.[eventId]?.[line];
+  if (unresolvedRoute) return "剧情路线待确定";
+  if (shared?.varies) return "时间因路线而异";
+  if (shared) return { ...shared.slot, title: shared.title, timeConflict: shared.conflict };
+  if (board.uncertainEvents?.includes(eventId)) return "此事件的适用路线待确定";
+  if (board.excludedEvents?.includes(eventId)) return "当前路线不经过此事件";
+  if (!original || original.progress === "discarded") return "关联事件已失效";
+  return onLine(original, line) ?? "事件在此时间线没有安排";
 }
 export function stampLabel(s: Stamp) {
   return s.endOf
@@ -75,13 +90,21 @@ export function stampLabel(s: Stamp) {
 export function parseTime(content: string) {
   const marks: { stamp: Stamp; pos: number }[] = [];
   let mode: Mode = "continuous";
-  if (content.includes('"timeAnchor"') || content.includes('"timeMode"')) {
+  let routeId = "";
+  const localRoutes = new Set<string>();
+  if (content.includes('"timeAnchor"') || content.includes('"timeMode"') || content.includes('"routeId"')) {
     try {
       const root = JSON.parse(content) as JSONContent;
+      routeId=root.attrs?.routeId??"";
       if (root.attrs?.timeMode === "reset" || root.attrs?.timeMode === "independent")
         mode = root.attrs.timeMode;
       // ProseMirror positions use UTF-16 code units and two boundaries per container.
       function visit(n: JSONContent, pos: number): number {
+        for (const mark of n.marks ?? []) {
+          // An empty ID explicitly selects the shared route inside a scoped chapter.
+          if (mark.type === "storyRoute" && typeof mark.attrs?.routeId === "string")
+            localRoutes.add(mark.attrs.routeId);
+        }
         if (n.type === "text") return pos + (n.text?.length ?? 0);
         if (n.type === "timeAnchor" && typeof n.attrs?.stamp?.timelineId === "string" && n.attrs.stamp.id)
           marks.push({ pos, stamp: n.attrs.stamp });
@@ -94,28 +117,31 @@ export function parseTime(content: string) {
       /* Plain legacy text has no markers. */
     }
   }
-  return { mode, marks };
+  return { mode, marks, routeId, localRoutes };
 }
 const cache = new WeakMap<Body, ReturnType<typeof parseTime>>();
-export function storyTime(docs: Body[], board?: Board) {
+export function bodyTime(doc: Body) {
+  const parsed = cache.get(doc) ?? parseTime(doc.content);
+  cache.set(doc, parsed);
+  return parsed;
+}
+export type RouteStatus = "ready" | "loading" | "unresolved";
+export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus = "ready") {
   const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
   const events = new Map(board?.events.map((e) => [e.id, e]));
   const chapters = new Map<string, Chapter>();
   const paired: Point[] = [];
   let state: Times = new Map();
   for (const doc of docs) {
-    const parsed = cache.get(doc) ?? parseTime(doc.content);
-    cache.set(doc, parsed);
+    const parsed = bodyTime(doc);
     const { mode, marks } = parsed;
+    const separate=board?.projectedRoute&&parsed.routeId&&board.projectedRoute!==parsed.routeId;
     const outside = state;
-    if (mode !== "continuous") state = new Map();
+    if (separate||mode !== "continuous") state = new Map();
     const chapter: Chapter = { initial: state, points: [], states: [], mode };
     chapters.set(doc.id, chapter);
     for (const { pos, stamp: s } of marks) {
-      const line = s.timelineId,
-        clock = clocks.get(line),
-        original = s.eventId ? events.get(s.eventId) : undefined,
-        event = original ? onLine(original, line) : undefined;
+      const line = s.timelineId, clock = clocks.get(line);
       const p: Point = {
         stamp: s,
         pos,
@@ -138,17 +164,24 @@ export function storyTime(docs: Body[], board?: Board) {
           else state.delete(line);
         }
       } else {
-        if (!clock) p.warning = "原时间线不可用";
-        else if (s.eventId) {
-          if (!event || event.progress === "discarded" || event.timelineId !== line)
-            p.warning = "原事件已删除、废弃或移至其他时间线";
+        // Keep every marker in the chapter, including ones whose event is
+        // absent from the current projection. Each one replaces the old time.
+        if (board && !clock) p.warning = "原时间线不可用";
+        else if (board && s.eventId && routeStatus === "loading") {
+          // Never present a stored date or a route error while a cold preview loads.
+          const title = events.get(s.eventId)?.title;
+          p.label = title ? title + " · " + phases[s.phase ?? "during"] : "正在读取时间";
+        } else if (board && clock && s.eventId) {
+          const moment = anchorMoment(board, s.eventId, clock.id, events.get(s.eventId), routeStatus === "unresolved");
+          if (typeof moment === "string") p.warning = moment;
           else {
-            p.label = eventTime(event, clock, s.phase ?? "during");
-            if (event.timeConflict) p.warning = "关联事件存在时间冲突";
+            p.label = eventTime(moment, clock, s.phase ?? "during");
+            if (moment.timeConflict) p.warning = "关联事件存在时间冲突";
           }
-        } else if (clock.mode !== s.mode || !validValue(s.mode, s.value))
+        } else if (clock && (clock.mode !== s.mode || !validValue(s.mode, s.value)))
           p.warning = "时间表达已改变，请核对";
-        if (s.detail) p.label += " · " + s.detail;
+        if (p.warning && s.eventId) p.label = p.warning;
+        else if (s.detail && (!s.eventId || routeStatus !== "loading")) p.label += " · " + s.detail;
         if (s.paired) paired.push(p);
         // A switch remembers exactly one value, not an implicit stack of all earlier starts.
         state.set(line, { point: p, previous: last?.point });
@@ -156,7 +189,7 @@ export function storyTime(docs: Body[], board?: Board) {
       chapter.points.push(p);
       chapter.states.push(state);
     }
-    if (mode === "independent") state = outside;
+    if (separate||mode === "independent") state = outside;
   }
   for (const p of paired) if (!p.closedBy) p.warning = p.warning ?? "缺少配对结束节点，请检查范围";
   return chapters;
@@ -204,7 +237,7 @@ function evidence(board: Board, times: Times, settingId: string, primary = "") {
       )
         continue;
       let prior: boolean | undefined;
-      if (board.orderWarning || point.warning || ref?.timeConflict || e.timeConflict) {
+      if (board.orderWarning || point.warning || (a.eventId && !ref) || ref?.timeConflict || e.timeConflict) {
         uncertain.add(e.id);
         continue;
       }
@@ -254,7 +287,7 @@ export function settingHistory(board: Board, times: Times, settingId: string, pr
     .map(([id, { point }]) => ({
       id,
       clock: board.clocks.find((c) => c.id === id),
-      when: point.name + " · " + (point.warning ? "待核对" : point.label),
+      when: point.name + " · " + (point.warning ?? point.label),
       events: [] as StoryEvent[],
     }));
   const byLine = new Map(groups.map((g) => [g.id, g]));

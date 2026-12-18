@@ -1,3 +1,6 @@
+import "../styles/branches.css";
+import {BodyRoute} from "../components/RouteScope";
+import {GitBranch} from "lucide-react";
 import Relations, {SettingRelations} from "../components/Relations";
 import {Network as RelationIcon} from "lucide-react";
 import {relationCount, type Request as RelationRequest} from "../lib/relations";
@@ -20,7 +23,7 @@ import { listen } from "@tauri-apps/api/event";
 import CloudSettings from "../components/CloudSettings";
 import { cloudApi } from "../lib/cloud-api";
 import { settleLocalWrites, localWriteGeneration, hasLocalWrites } from "../lib/project-api";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -100,6 +103,7 @@ import {
   type ImportedImage,
 } from "../lib/project-api";
 
+const Branches = lazy(() => import("../components/Branches"));
 const kinds: { value: DocumentKind; label: string }[] = [
   { value: "setting", label: "设定" },
   { value: "body", label: "正文" },
@@ -403,6 +407,17 @@ export default function App() {
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
+  const [branchView,setBranchView]=useState<{projectId:string;active:boolean}>();
+  useEffect(()=>setBranchView(undefined),[project?.id]);
+  async function openBranches(){
+    if(!project)return;
+    try{
+      await flushPendingSave();await settleLocalWrites();
+      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
+      story.refresh();
+      setBranchView({projectId:project.id,active:true});
+    }catch(e){setStatus(String(e))}
+  }
   const [relationRequest,showRelations]=useState<{projectId:string;request:RelationRequest;board:Board}>()
   useEffect(()=>{showRelations(undefined)},[project?.id])
   const [timelineSession, setTimelineSession] = useState<TimelineSession | null>(null);
@@ -1287,7 +1302,7 @@ export default function App() {
         const latest=(await projectApi.listDocuments(project.id)).find(d=>d.id===active.id)
         if(latest?.revision)source={id:active.id,revision:latest.revision,excerpt}
       }
-      showRelations({projectId:project.id,board,request:{...request,source}})
+      showRelations({projectId:project.id,board,request:{routeId:active?.kind==="body"&&!request.edit?story.routeId:undefined,...request,source}})
     }catch(e){setStatus(String(e))}
   }
   async function openTimeline(request?: TimelineRequest) {
@@ -2222,6 +2237,7 @@ export default function App() {
         <div className="review-launchers rw-launchers"><button className="review-launch timeline-launch" onClick={() => void openTimeline()}>
           <GitCommitVertical size={15} />时间线
         </button><button className="review-launch" onClick={()=>void openRelations()}><RelationIcon size={15}/>关系中心{relationPending? " "+relationPending:""}</button></div>
+        <button className="review-launch br-launch" onClick={()=>void openBranches()}><GitBranch size={15}/>剧情结构</button>
         <ReviewCounts model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)} />
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -2577,7 +2593,7 @@ export default function App() {
             <>
               {!preview && (
                 <>
-                  {active.kind === "body" && <TimePanel model={story} />}
+                  {active.kind === "body" && <><BodyRoute editor={story.editor} board={story.board}/><TimePanel model={story} /></>}
                   <button className="memory-inspector-link" onClick={() => void openTimeline({ documentId: active.id })}>
                     {active.kind === "setting" ? "相关事件与人物经历" : "本文事件"} <span>›</span>
                   </button>
@@ -2817,6 +2833,11 @@ export default function App() {
         </Dialog>
       )}
       {story.dialog}
+      {branchView?.projectId===project.id&&story.board&&<Suspense fallback={null}><Branches key={project.id} projectId={project.id} board={story.board} docs={documents} active={branchView.active}
+        ready={()=>!mcpBusyRef.current()} close={()=>setBranchView({...branchView,active:false})}
+        saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
+        openEvent={eventId=>{setBranchView({...branchView,active:false});void openTimeline({eventId})}}
+        locate={(id,q)=>{setBranchView({...branchView,active:false});navigateToDocument(id,{preview:false});if(q)setSearchFocusRequest({id:++searchFocusSequenceRef.current,query:q,exact:true})}}/></Suspense>}
       {relationRequest?.projectId===project.id&&<Relations projectId={project.id} docs={documents} initial={relationRequest.board} request={relationRequest.request}
         close={()=>showRelations(undefined)} saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
         onEvent={id=>{showRelations(undefined);void openTimeline(id.startsWith("pending:")?{proposalId:id.slice(8)}:{eventId:id})}}/>}

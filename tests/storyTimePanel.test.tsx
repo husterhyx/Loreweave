@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { cleanup, fireEvent, render, screen, within, waitFor, act } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { TimeAnchor } from "../src/components/TimeAnchor";
+import { StoryRoute } from "../src/components/RouteScope";
 import { TimeChip, TimePanel, useStoryTime } from "../src/components/StoryTime";
 import { timelineApi, blank, type Board } from "../src/lib/timeline";
+import * as branches from "../src/lib/branches";
 import type { ProjectDocument } from "../src/lib/project-api";
 import { parseTime, storyTime, timesAt, type Stamp } from "../src/lib/storyTime";
 const board: Board = {
@@ -49,6 +51,7 @@ function Fixture({ previous }: { previous?: ProjectDocument }) {
   return (
     <>
       <TimeChip model={m} />
+      <button onClick={() => m.openAnchor("shared")}>打开行内锚点</button>
       <TimePanel model={m} />
       {m.dialog}
     </>
@@ -77,6 +80,127 @@ async function start() {
 }
 const value = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } });
 const parsed = () => parseTime(JSON.stringify(editor.getJSON()));
+it("switches between shared and named chapters without flashing warnings or stale times", async () => {
+  const body = (id: string, routeId: string | null) => ({
+    id, title: id, kind: "body",
+    content: JSON.stringify({ type: "doc", attrs: { routeId }, content: [
+      { type: "paragraph", content: [
+        { type: "timeAnchor", attrs: { stamp: { id, timelineId: "a", name: "旅店",
+          mode: "day", eventId: "event", phase: "after", value: "旧时间" } } },
+        { type: "text", text: "开门" },
+      ] },
+    ] }),
+  }) as ProjectDocument;
+  const docs = [body("01A", null), body("01B", "market"), body("02", null), body("03", "remote"), body("04", "?")];
+  const routes = ["market", "remote"].map((id) => ({ id, name: id, choices: {} }));
+  vi.mocked(timelineApi.load).mockResolvedValue({ ...board, branches: { ...branches.emptyStory, routes } });
+  const projection = (at: string): branches.Projection => ({
+    board: { ...board, events: [{ ...board.events[0], at }] },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  let release!: (p: branches.Projection) => void;
+  const slow = new Promise<branches.Projection>((resolve) => { release = resolve; });
+  const preview = vi.spyOn(branches, "previewRoute").mockImplementation(async (_, route) =>
+    route === "remote" ? slow : projection(route ? "16:20" : "09:00"),
+  );
+  const frames: string[] = [];
+  function Switch({ activeId }: { activeId: string }) {
+    const m = useStoryTime({
+      projectId: "p", activeId, docs, status, navigate: vi.fn(), backup: vi.fn(), prepare: async () => {},
+    });
+    useLayoutEffect(() => {
+      const instance = new Editor({ extensions: [StarterKit, TimeAnchor, StoryRoute],
+        content: JSON.parse(docs.find((doc) => doc.id === activeId)!.content) });
+      m.attach(instance);
+      return () => { m.attach(null); instance.destroy(); };
+    }, [m.attach, activeId]);
+    useLayoutEffect(() => {
+      const inline = m.editor?.view.dom.querySelector("[data-time-id]")?.textContent;
+      frames.push([document.querySelector(".story-chip")?.textContent,
+        document.querySelector(".story-line b")?.textContent, inline].filter(Boolean).join(" / "));
+    });
+    return <><TimeChip model={m} /><TimePanel model={m} /></>;
+  }
+  const { rerender, container } = render(<Switch activeId="01A" />);
+  const chip = () => container.querySelector(".story-chip")?.textContent;
+  await waitFor(() => expect(chip()).toContain("09:00"));
+  expect(preview.mock.calls.map(([, id]) => id)).toEqual(["", "market"]);
+  for (const [id, at] of [["01B", "16:20"], ["01A", "09:00"], ["01B", "16:20"]]) {
+    frames.length = 0;
+    rerender(<Switch activeId={id} />);
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames) {
+      for (const label of frame.split(" / ")) expect(label).toContain(at);
+    }
+  }
+  expect(preview).toHaveBeenCalledTimes(2);
+  rerender(<Switch activeId="03" />);
+  expect(container.textContent).not.toMatch(/待核对|待确定|旧时间|16:20|09:00/);
+  rerender(<Switch activeId="01A" />);
+  await act(async () => release(projection("23:55")));
+  expect(chip()).toContain("09:00");
+  rerender(<Switch activeId="04" />);
+  expect(chip()).toContain("剧情路线待确定");
+
+  rerender(<Switch activeId="01B" />);
+  const revised = { ...board, revision: "v2", branches: { ...branches.emptyStory, routes } };
+  vi.mocked(timelineApi.load).mockResolvedValue(revised);
+  preview.mockImplementation(async () => {
+    const view = projection("18:45");
+    view.board.revision = revised.revision;
+    return view;
+  });
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent("loreweave-timeline-changed", { detail: "p" }));
+  });
+  expect(chip()).toContain("18:45");
+  expect(chip()).not.toContain("16:20");
+});
+
+it.each(["时间因路线而异", "当前路线不经过此事件", "关联事件已失效"])(
+  "shows %s at the caret and allows the original marker to be repaired",
+  async (reason) => {
+    const varies = reason === "时间因路线而异";
+    const missing = reason === "关联事件已失效";
+    const former = { ...blank("a"), id: "former", title: "往事", start: "1", at: "16:20" };
+    const canonical: Board = {
+      ...board,
+      events: missing ? board.events : [...board.events, former],
+      branches: { ...branches.emptyStory, routes: [{ id: "r", name: "留宿", choices: {} }] },
+    };
+    vi.mocked(timelineApi.load).mockResolvedValue(canonical);
+    vi.spyOn(branches, "previewRoute").mockResolvedValue({
+      board: {
+        ...board, projectedRoute: "", excludedEvents: missing ? [] : ["former"],
+        anchorTimes: varies ? { former: { a: { title: "往事", varies, conflict: false,
+          slot: { timelineId: "a", start: "1", at: "16:20", duration: "", end: "" } } } } : {},
+      },
+      run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+    });
+    editor.commands.setContent({ type: "doc", content: [{ type: "paragraph", content: [
+      { type: "timeAnchor", attrs: { stamp: { id: "shared", timelineId: "a", name: "旅店",
+        eventId: "former", phase: "after", mode: "day", value: "旧时间" } } },
+      { type: "text", text: "天亮了" },
+    ] }] });
+    editor.commands.setTextSelection(1);
+    const { container } = render(<Fixture />);
+    await waitFor(() => expect(container.querySelector(".story-chip")?.textContent).toContain(reason));
+    expect(container.querySelector(".story-line b")?.textContent).toContain(reason);
+    expect(editor.view.dom.querySelector("[data-time-id]")?.textContent).toContain(reason);
+    expect(container.textContent).not.toContain("旧时间");
+    fireEvent.click(screen.getByText("打开行内锚点"));
+    const form = within(screen.getByRole("dialog"));
+    expect(form.getByRole("alert").textContent).toBe(reason);
+    if (!missing) {
+      const selected = form.getByRole("option", { name: "往事 · " + reason });
+      expect(selected.textContent).not.toContain("16:20");
+    }
+    value(form.getByLabelText("关联事件"), "event");
+    fireEvent.click(form.getByText("保存修改"));
+    expect(parsed().marks[0].stamp).toMatchObject({ id: "shared", eventId: "event", phase: "after" });
+    expect(container.querySelector(".story-chip")?.textContent).toContain("第 5 天 · 归家 · 发生后");
+  },
+);
 it("sets two clocks, switches primary view and ends just one clock", async () => {
   const form = await start();
   value(form.getByPlaceholderText(/填写天数/), "60");

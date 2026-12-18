@@ -87,6 +87,18 @@ fn capture(id: &str) -> Result<Manifest> {
         );
     }
     let board = events::Board::load(&tx)?;
+    if let Some(digest) = board.branch_digest() {
+        entries.insert(
+            format!("branches:{id}"),
+            Entry {
+                digest,
+                directory: None,
+                order: 0,
+                time: None,
+                relations: None,
+            },
+        );
+    }
     if timed || board.has_changes() {
         let times = events::time::Index::load(&tx, &board)?;
         for (id, hash) in events::world::fingerprints(&tx, &board, &times)? {

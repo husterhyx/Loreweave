@@ -211,7 +211,23 @@ fn fingerprint(source: Option<&Source>) -> &str {
     source.map_or("missing", |s| &s.fingerprint)
 }
 
+// Whole-document reviews follow the chapter binding. Inline marks only
+// override it for queries with an explicit manuscript position.
+fn body_route(c: &Connection, id: &str) -> Result<Option<String>> {
+    c.query_row(
+        "SELECT CASE WHEN json_valid(content) THEN json_extract(content,'$.attrs.routeId') END
+         FROM documents WHERE id=?1 AND kind='body' AND instr(content,'\"routeId\"')",
+        [id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(err)
+    .map(|route| route.flatten().filter(|id| !id.is_empty()))
+}
+
 struct Index<'a> {
+    route: Option<Value>,
+    scoped: BTreeMap<String, Index<'a>>,
     c: &'a Connection,
     sources: BTreeMap<String, Option<Source>>,
     memories: BTreeMap<String, Vec<Value>>,
@@ -222,7 +238,10 @@ struct Index<'a> {
 }
 impl<'a> Index<'a> {
     fn new(c: &'a Connection) -> Result<Self> {
-        let board = super::events::Board::load(c)?;
+        Self::routed(c, &Value::Null)
+    }
+    fn routed(c: &'a Connection, a: &Value) -> Result<Self> {
+        let (board, route) = super::events::Board::for_query(c, a, false)?;
         let mut memories = BTreeMap::<String, Vec<Value>>::new();
         for m in memory::snapshot(c)?["entries"]
             .as_array()
@@ -230,7 +249,9 @@ impl<'a> Index<'a> {
             .flatten()
             .filter(|m| m["status"] == "confirmed")
         {
-            if m["kind"] == "event" && board.linked(m["id"].as_str().unwrap_or_default()).is_some()
+            if board.excluded_memory(m["id"].as_str().unwrap_or_default())
+                || (m["kind"] == "event"
+                    && board.linked(m["id"].as_str().unwrap_or_default()).is_some())
             {
                 continue;
             }
@@ -254,8 +275,14 @@ impl<'a> Index<'a> {
             events: board.dependencies(c, &times)?,
             relation_hashes: super::events::world::fingerprints(c, &board, &times)?,
             times,
-            global: doc::hash(&json!(memories.get(""))),
+            global: if let Some(branches) = board.branch_digest() {
+                doc::hash(&json!([memories.get(""), branches, route, a["choices"]]))
+            } else {
+                doc::hash(&json!(memories.get("")))
+            },
             memories,
+            route,
+            scoped: BTreeMap::new(),
         })
     }
     fn get(&mut self, id: &str) -> Result<Option<&Source>> {
@@ -280,6 +307,19 @@ impl<'a> Index<'a> {
     }
     // The check follows directly linked settings, confirmed memories and explicit evidence.
     fn signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
+        // Completion writes and project-wide queues use the same dependency
+        // set as a subsequent single-document review, once per distinct route.
+        if self.route.is_none() {
+            if let Some(route) = self.times.review_routes.get(id) {
+                let index = match self.scoped.entry(route.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(Self::routed(self.c, &json!({"routeId":route}))?)
+                    }
+                };
+                return index.signature(b, id, excerpt);
+            }
+        }
         let mut links = self.source(id)?.links.clone();
         links.insert(id.into());
         links.extend(
@@ -458,7 +498,18 @@ pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
 
 pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let b = Board::load(c)?;
-    let mut index = Index::new(c)?;
+    let mut request = a.clone();
+    if name == "get_review_context" && a.get("routeId").is_none() && a.get("choices").is_none() {
+        if let Some(id) = a["documentId"].as_str() {
+            if let Some(route) = body_route(c, id)? {
+                if route == "?" {
+                    return Err("INVALID_ARGUMENT: 正文路线待确定，请指定审阅路线".into());
+                }
+                request["routeId"] = json!(route);
+            }
+        }
+    }
+    let mut index = Index::routed(c, &request)?;
     if name == "list_reviews" {
         if let Some(id) = a["reviewId"].as_str() {
             let t = b
@@ -539,6 +590,9 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     let mut out = json!({"check":check,"scope":if selection.is_empty(){"document"}else{"selection"},
         "total":queue.len(),"documents":[],"omittedDetails":0,"estimatedTokens":9999,"digest":"0".repeat(64)});
+    if let Some(route) = &index.route {
+        out["route"] = route.clone();
+    }
     let mut details = vec![];
     let mut seen_events = BTreeSet::new();
     let mut count = 0;
@@ -796,6 +850,8 @@ fn decide(c: &Connection, b: &mut Board, a: &Value) -> Result<()> {
 
 fn view(c: &Connection, b: &Board) -> Result<Value> {
     let mut index = Index {
+        route: None,
+        scoped: BTreeMap::new(),
         c,
         sources: BTreeMap::new(),
         memories: BTreeMap::new(),

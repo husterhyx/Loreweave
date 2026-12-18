@@ -7,22 +7,22 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Change {
-    id: String,
+    pub(super) id: String,
     kind: String,
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     target: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     name: String,
-    value: String,
+    pub(super) value: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     reverse: String,
     #[serde(skip_serializing_if = "String::is_empty")]
-    phase: String,
+    pub(super) phase: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    ended: bool,
+    pub(super) ended: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    level: Option<f64>,
+    pub(super) level: Option<f64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     note: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -50,7 +50,7 @@ impl Change {
             &self.value
         }
     }
-    fn protected(&self) -> &str {
+    pub(super) fn protected(&self) -> &str {
         if self.kind == "knowledge" {
             &self.target
         } else {
@@ -112,7 +112,7 @@ struct Suggestion {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct World {
-    initial: Vec<Change>,
+    pub(super) initial: Vec<Change>,
     secrets: Vec<Secret>,
     types: Vec<Kind>,
     views: Vec<Value>,
@@ -150,7 +150,7 @@ fn setting(c: &Connection, id: &str) -> Result<()> {
     }
     Ok(())
 }
-fn phase(s: &str) -> u8 {
+pub(super) fn phase(s: &str) -> u8 {
     match s {
         "before" => 0,
         "during" => 1,
@@ -781,6 +781,11 @@ pub(in crate::mcp_service) fn rows(
         return Err("INVALID_ARGUMENT: phase requires eventId".into());
     }
     let at = points(b, args, time)?;
+    if at.iter().any(|p| p.get("reason").is_some()) {
+        // An unresolved explicit marker supersedes the previous time. There
+        // is no valid event position from which to derive character state.
+        return Ok(vec![]);
+    }
     let state = resolve(b, &at)?;
     let mut out = vec![];
     let matches = |f: &Change| focus.is_none_or(|id| f.settings().any(|k| k == id));
@@ -876,14 +881,24 @@ pub(in crate::mcp_service) fn rows(
 }
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
     let position = time::context_position(a)?;
-    let b = Board::load(c)?;
+    let dynamic =
+        position.is_some() || a.get("eventId").is_some() || a.get("compareEventId").is_some();
+    let (b, route) = Board::for_query(c, a, dynamic)?;
     let mut time = Value::Null;
     if let Some(t) = position {
         let id = string(t, "documentId")?;
         let d = crate::mcp_service::reads::lookup(c, id)?.ok_or("INVALID_ARGUMENT: documentId")?;
         time = time::Index::load(c, &b)?.query(id, &doc::parse(&d.content), t)?;
     }
-    let data = rows(c, &b, a, &time)?;
+    let data = if route.as_ref().is_some_and(|r| r["routeRequired"] == true) {
+        // Validate selectors even if the path is ambiguous. Use the complete
+        // board only for validation, never return its merged values.
+        let canonical = Board::load(c)?;
+        rows(c, &canonical, a, &time)?;
+        vec![]
+    } else {
+        rows(c, &b, a, &time)?
+    };
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     let budget = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let resolved = if time.is_null() {
@@ -892,15 +907,18 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
         Some(
             time["segments"][0]["times"]
                 .as_array()
-                .is_some_and(|v| !v.is_empty()),
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|p| p.get("reason").is_none())),
         )
     };
     // Hash the complete, permission-filtered sequence, before pagination.
     let mut hasher = Sha256::new();
-    serde_json::to_writer(&mut hasher, &(resolved, &data)).map_err(err)?;
+    serde_json::to_writer(&mut hasher, &(resolved, &data, &route)).map_err(err)?;
     let result_digest = format!("{:x}", hasher.finalize());
     let mut out = json!({"items":[],"total":data.len(),"digest":"0".repeat(64),
         "resultDigest":"0".repeat(64),"estimatedTokens":9999});
+    if let Some(v) = route {
+        out["route"] = v;
+    }
     if let Some(ok) = resolved {
         out["timeResolved"] = json!(ok);
     }
@@ -928,6 +946,9 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
     if let Some(scope) = scope {
         let mut same =
             json!({"unchanged":true,"scope":scope,"digest":digest,"resultDigest":result_digest});
+        if let Some(v) = out.get("route") {
+            same["route"] = v.clone()
+        }
         if let Some(ok) = resolved {
             same["timeResolved"] = json!(ok);
         }

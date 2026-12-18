@@ -94,7 +94,8 @@ it("resolves event changes and only shows justified past experiences", () => {
   expect(at(b).get("A")?.point.label).toContain("第 7 天");
   expect(pastEvents(b, at(b), "pilot").map((e) => e.id)).toEqual(["past"]);
   expect(at(board).get("A")?.point.warning).toBeTruthy();
-  expect(at(board).get("A")?.point.label).toBe("原时间");
+  expect(at(board).get("A")?.point.label).toBe("关联事件已失效");
+  expect(at(board).get("A")?.point.stamp.value).toBe("原时间");
   expect(validValue("date", "2024-02-29")).toBe(true);
   expect(validValue("date", "2023-02-29")).toBe(false);
 });

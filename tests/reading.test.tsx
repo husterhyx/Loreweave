@@ -5,6 +5,7 @@ import { Editor } from "@tiptap/core";
 import { readingExtensions } from "../src/components/RichEditor";
 import { applyScope, openPassage, PassageTools } from "../src/components/PassageTools";
 import ReadingRoom from "../src/components/ReadingRoom";
+import * as flags from "../src/lib/flagPlans";
 import * as reading from "../src/lib/reading";
 import { timelineApi, type Board } from "../src/lib/timeline";
 import type { ProjectDocument } from "../src/lib/project-api";
@@ -284,4 +285,34 @@ it("resumes at the earliest affected choice and ignores damaged progress", async
   render(<ReadingRoom {...props} resumeTrial />);
   await screen.findByText(/正文或选择已经变化/);
   await waitFor(() => expect(reading.resume("inn")).toMatchObject({ page: "a", trail: [] }));
+});
+
+it.each([false, true])("keeps Flag cards out of the reader and checks only read markers (resumeTrial=%s)", async (resumeTrial) => {
+  const projection = projected("yes");
+  projection.reading.pages = ["before", "a", "b"].map((id) => ({
+    ...page(id, "敲门"),
+    prior: id === "before",
+    content: JSON.stringify({
+      type: "doc",
+      content: [{type: "paragraph",content: [
+        {type: "text",text: "敲门"},
+        {type: "flagToken",attrs: {tokenId:id,targetId:"key",phase:"setup",title:"钥匙"}}
+      ]}],
+    }),
+  }));
+  const check = vi.spyOn(flags,"flagReport").mockResolvedValue({
+    incomplete:true,
+    reports:{key:{status:"incomplete",pending:1,deferred:0,resolved:0,items:[]}},
+  });
+  vi.spyOn(reading, "readRoute").mockResolvedValue(projection);
+  if (resumeTrial) reading.saveProgress("inn", { page: "a", scroll: 0, trail: projection.reading.trail });
+  const {container} = render(<ReadingRoom {...props} resumeTrial={resumeTrial} />);
+  await waitFor(() => expect(container.querySelector(".is-preview [data-flag-token]")).toBeTruthy());
+  fireEvent.mouseMove(container.querySelector("[data-flag-token]")!);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.click(await screen.findByText("试读信息"));
+  await screen.findByText("已读伏笔 · 1");
+  expect(check).toHaveBeenLastCalledWith("inn",expect.objectContaining({
+    prefix:[expect.objectContaining({tokenId:"a",documentId:"a"})],
+  }));
 });

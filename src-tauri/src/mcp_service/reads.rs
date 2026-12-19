@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use super::events::branches::flags;
 use super::{doc, err, flag_occurrences, metadata, page, store, string, Result};
 use crate::setting::{self, Hit};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -171,7 +172,7 @@ fn search(c: &Connection, args: &Value) -> Result<Value> {
     let mut total = 0;
     while let Some(row) = rows.next().map_err(err)? {
         let mut d = store::document_row(row).map_err(err)?;
-        let content = doc::parse(&d.content);
+        let content = flags::public_tree(&d.content);
         let text = doc::text(&content);
         let lower = text.to_lowercase();
         let hit = lower.find(&query);
@@ -247,14 +248,35 @@ pub(super) fn separated(child: &Value) -> bool {
         )
     )
 }
+// Keep editing offsets and memory fingerprints stable. Only route readers
+// suppress inline Flag labels. Semantic output receives a permission-filtered tree.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum RenderMode {
+    Text,
+    Reading,
+    Source,
+    Semantic,
+}
+
 pub(super) fn render(
     v: &Value,
     index: usize,
     text: &mut String,
     refs: &mut Vec<Value>,
-    semantic: bool,
+    mode: RenderMode,
 ) {
+    let semantic = matches!(mode, RenderMode::Semantic | RenderMode::Source);
     if semantic {
+        if v["type"] == "flagPlan"
+            && v["attrs"].is_object()
+            && (mode == RenderMode::Semantic
+                || v["attrs"]["secretId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty())
+        {
+            refs.push(json!({"block":index,"flagPlan":v["attrs"]}));
+        }
         if v["type"] == "storyCue" {
             refs.push(json!({"block":index,"offset":text.chars().count(),"storyCue":v["attrs"]}));
         }
@@ -284,7 +306,11 @@ pub(super) fn render(
             if mark["type"] == "storyRoute" {
                 let length = match v["type"].as_str() {
                     Some("hardBreak") => 1,
-                    Some("flagToken") => v["attrs"]["title"].as_str().unwrap_or("Flag").chars().count(),
+                    Some("flagToken") => v["attrs"]["title"]
+                        .as_str()
+                        .unwrap_or("Flag")
+                        .chars()
+                        .count(),
                     _ => v["text"].as_str().unwrap_or_default().chars().count(),
                 };
                 let mut span = json!({"block":index,"offset":text.chars().count(),"length":length});
@@ -301,11 +327,16 @@ pub(super) fn render(
                         refs.push(json!({"block":index,"targetId":id}));
                     }
                     Some("flagToken" | "flagReference") => {
-                        refs.push(json!({
-                            "block":index, "targetId":id,
-                            "phase":a["phase"].as_str().unwrap_or("setup"),
-                            "tokenId":a["tokenId"]
-                        }));
+                        let mut marker = json!({"block":index,"targetId":id,
+                            "phase":a["phase"].as_str().unwrap_or("setup"),"tokenId":a["tokenId"]});
+                        if mode == RenderMode::Semantic {
+                            for key in ["planId", "setupIds", "stage"] {
+                                if !a[key].is_null() {
+                                    marker[key] = a[key].clone();
+                                }
+                            }
+                        }
+                        refs.push(marker);
                     }
                     _ => {}
                 }
@@ -327,6 +358,13 @@ pub(super) fn render(
             }
         }
         Some("hardBreak") => text.push('\n'),
+        Some("flagPlan") if mode == RenderMode::Semantic => {
+            for field in ["title", "note"] {
+                text.push_str(v["attrs"][field].as_str().unwrap_or_default());
+            }
+        }
+        Some("flagPlan") => text.push_str(&doc::text(v)),
+        Some("flagToken") if mode == RenderMode::Reading => {}
         Some("flagToken") => text.push_str(v["attrs"]["title"].as_str().unwrap_or("Flag")),
         _ => text.push_str(v["text"].as_str().unwrap_or_default()),
     }
@@ -334,7 +372,7 @@ pub(super) fn render(
         if i > 0 && separated(child) {
             text.push('\n');
         }
-        render(child, index, text, refs, semantic);
+        render(child, index, text, refs, mode);
     }
 }
 
@@ -351,7 +389,9 @@ fn compact_passages(refs: Vec<Value>) -> Vec<Value> {
             if let Some(i) = last {
                 let prev = &mut out[i];
                 let n = prev["length"].as_u64().unwrap_or_default();
-                if len > 0 && prev["block"] == r["block"] && prev["routeId"] == r["routeId"]
+                if len > 0
+                    && prev["block"] == r["block"]
+                    && prev["routeId"] == r["routeId"]
                     && prev["storyScope"] == r["storyScope"]
                     && r["offset"].as_u64() == Some(prev["offset"].as_u64().unwrap_or_default() + n)
                 {
@@ -393,7 +433,12 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
             }
         } else {
             let mut text = String::new();
-            render(b, index, &mut text, &mut refs, mode == "semantic");
+            let projection = if mode == "semantic" {
+                RenderMode::Semantic
+            } else {
+                RenderMode::Text
+            };
+            render(b, index, &mut text, &mut refs, projection);
             lines.push(Value::String(text));
         }
     }
@@ -446,12 +491,16 @@ fn single(c: &Connection, args: &Value) -> Result<Value> {
         }
         return Ok(result);
     }
-    let content = doc::parse(&d.content);
+    let mode = args["mode"].as_str().unwrap_or("full");
+    let content = if matches!(mode, "full" | "semantic") {
+        flags::for_read(c, &d.content, args["includeSecrets"] == true)?
+    } else {
+        flags::public_tree(&d.content)
+    };
     let time = args
         .get("time")
         .map(|a| super::events::time::query(c, &d.id, &content, a))
         .transpose()?;
-    let mode = args["mode"].as_str().unwrap_or("full");
     if mode == "full" {
         let mut content = content;
         let raw = content
@@ -486,6 +535,7 @@ fn batch_item(
     c: &Connection,
     request: &Value,
     mode: &str,
+    include_secrets: bool,
     time: Option<&(super::events::time::Index, Value)>,
     remaining: usize,
     first: bool,
@@ -498,7 +548,11 @@ fn batch_item(
         return Ok(json!({"id":id,"error":"VERSION_CONFLICT"}));
     }
     let (start, limit) = bounds(request);
-    let content = doc::parse(&d.content);
+    let content = if mode == "semantic" {
+        flags::for_read(c, &d.content, include_secrets)?
+    } else {
+        flags::public_tree(&d.content)
+    };
     let total = blocks(&content).len();
     if start > total {
         return Ok(json!({"id":id,"error":"INVALID_OFFSET"}));
@@ -574,7 +628,15 @@ fn batch(c: &Connection, args: &Value) -> Result<Value> {
     let mut remaining = MAX_BYTES - json!({"items":[],"nextIndex":null}).to_string().len();
     let mut items = vec![];
     for request in requests {
-        let item = batch_item(c, request, mode, time.as_ref(), remaining, items.is_empty())?;
+        let item = batch_item(
+            c,
+            request,
+            mode,
+            args["includeSecrets"] == true,
+            time.as_ref(),
+            remaining,
+            items.is_empty(),
+        )?;
         let size = item.to_string().len();
         if size > remaining {
             break;
@@ -597,6 +659,25 @@ pub(super) fn execute(name: &str, id: &str, args: &Value) -> Result<Value> {
         "get_references" => {
             let did = string(args, "documentId")?;
             let d = lookup(&tx, did)?.ok_or("NOT_FOUND: document")?;
+            if args["flagReport"] == true {
+                return super::events::branches::flags::query(&tx, args, &d.revision);
+            }
+            if [
+                "routeId",
+                "choices",
+                "reading",
+                "includePlans",
+                "includeExcerpts",
+                "knownDigest",
+                "offset",
+                "maxTokens",
+                "includeSecrets",
+            ]
+            .iter()
+            .any(|k| args.get(*k).is_some())
+            {
+                return Err("INVALID_ARGUMENT: set flagReport=true".into());
+            }
             let mut stmt = tx
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM documents ORDER BY kind,directory_id,sort_order,id"
@@ -611,7 +692,7 @@ pub(super) fn execute(name: &str, id: &str, args: &Value) -> Result<Value> {
                 }
             }
             Ok(
-                json!({"outgoing":doc::references(&d.content),"backlinks":incoming,"flags":flag_occurrences(&doc::parse(&d.content)),"revision":d.revision}),
+                json!({"outgoing":doc::references(&d.content),"backlinks":incoming,"flags":flag_occurrences(&flags::for_read(&tx,&d.content,false)?),"revision":d.revision}),
             )
         }
         _ => Err("INVALID_ARGUMENT: unknown tool".into()),

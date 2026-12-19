@@ -202,6 +202,57 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
     );
     assert!(execute("list_reviews", &json!({"projectId":copy.id})).is_err());
     set("write");
+    exercise_review_deletions(id);
+}
+
+fn exercise_review_deletions(id: &str) {
+    let revision = || super::super::snapshot_revision(&super::super::snapshot(id).unwrap());
+    let stored = || snapshot(&store::open_database(id).unwrap()).unwrap();
+    let original = stored();
+    let baseline = revision();
+    let op = || uuid::Uuid::new_v4().to_string();
+    for cascade in [false, true] {
+        let dir = cascade.then(|| {
+            store::create_directory(id.into(), "临时目录".into(), "body".into())
+                .unwrap()
+                .id
+        });
+        let doc = store::create_document(id.into(), "临时测试".into(), "body".into(), dir.clone())
+            .unwrap();
+        execute(
+            "submit_review",
+            &json!({"projectId":id,"operationId":op(),"items":[
+                {"documentId":doc.id,"sourceRevision":doc.revision,"check":"伏笔","completed":true}
+            ]}),
+        )
+        .unwrap();
+        let checked = stored();
+        assert_ne!(checked, original);
+        let removed = match &dir {
+            Some(folder) => execute(
+                "delete_directory",
+                &json!({"projectId":id,"operationId":op(),
+                "directoryId":folder,"cascade":true,"expectedRevision":revision()}),
+            )
+            .unwrap(),
+            None => execute(
+                "delete_document",
+                &json!({"projectId":id,"operationId":op(),
+                "documentId":doc.id,"expectedRevision":doc.revision}),
+            )
+            .unwrap(),
+        };
+        assert_eq!(stored(), original);
+        assert_eq!(removed["projectRevision"], baseline);
+        super::super::restore_from_ui(removed["operationId"].as_str().unwrap(), false).unwrap();
+        assert_eq!(stored(), checked);
+        match dir {
+            Some(folder) => store::delete_directory(id.into(), folder).unwrap(),
+            None => store::delete_document(id.into(), doc.id).unwrap(),
+        }
+        assert_eq!(stored(), original);
+        assert_eq!(revision(), baseline);
+    }
 }
 
 pub(crate) fn benchmark(id: &str) {
@@ -366,4 +417,149 @@ fn manual_resolution_acknowledges_missing_evidence_and_restoring_it_reflags() {
     let v = view(&c, &b).unwrap();
     assert_eq!(v["threads"][0]["stale"], false);
     assert_eq!(v["threads"][0]["status"], "resolved");
+}
+
+#[test]
+fn flag_fix_orphans_do_not_affect_review_snapshot_or_erase_discussions() {
+    let c = fixture();
+    submit(&c, &json!({"items":[item(&c),{"documentId":"b","sourceRevision":item(&c)["evidenceRevision"],"completed":true}]})).unwrap();
+    let original = snapshot(&c).unwrap();
+    submit(&c, &json!({"items":[
+        {"documentId":"a","sourceRevision":item(&c)["sourceRevision"],"completed":true,"check":"伏笔"},
+        {"documentId":"a","sourceRevision":item(&c)["sourceRevision"],"completed":true,"excerpt":"读信"}
+    ]})).unwrap();
+    assert_eq!(snapshot(&c).unwrap()["checks"].as_array().unwrap().len(), 3);
+    // Simulate a project containing a stale check from a previous version.
+    c.execute("DELETE FROM documents WHERE id='a'", []).unwrap();
+    let revision = |reviews: Value| {
+        super::super::snapshot_revision(&json!({
+            "documents":[{"id":"b"}], "reviews":reviews
+        }))
+    };
+    assert_eq!(revision(snapshot(&c).unwrap()), revision(original.clone()));
+    prune_checks(&c).unwrap();
+    assert_eq!(snapshot(&c).unwrap(), original);
+}
+
+#[test]
+fn flag_regression_other_chapter_changes_reopen_only_dependent_reviews() {
+    let c = fixture();
+    let marker = |fid: &str, key: &str, phase: &str| {
+        json!({"type":"flagToken","attrs":{
+        "targetId":fid,"tokenId":key,"phase":phase,"title":"旧钥匙"}})
+    };
+    let chapter = |token: Value| {
+        json!({"type":"doc","content":[{"type":"paragraph","content":[
+        {"type":"text","text":"开门。"},token]}]})
+        .to_string()
+    };
+    let first = chapter(marker("f", "key", "setup"));
+    c.execute(
+        "INSERT INTO documents(id,title,kind,content,sort_order) VALUES
+        ('f','旧钥匙','flag','',0),('g','无关','flag','',1),('ch2','第二章','body',?1,2),
+        ('ch3','第三章','body',?2,3),('other','其他','body',?3,4)",
+        params![
+            first,
+            chapter(marker("f", "door", "payoff")),
+            chapter(marker("g", "else", "setup"))
+        ],
+    )
+    .unwrap();
+    let done = |id: &str| {
+        json!({"documentId":id,"sourceRevision":Source::load(&c,id).unwrap().unwrap().revision,
+        "check":"伏笔","completed":true})
+    };
+    submit(&c, &json!({"items":[done("ch3"),done("other")]})).unwrap();
+    let q = json!({"check":"伏笔","documentId":"ch3","maxTokens":500});
+    let initial = queue(&c, q.clone());
+    assert_eq!(initial["documents"][0]["state"], "current");
+    let mut cached = q.clone();
+    cached["knownDigest"] = initial["digest"].clone();
+    let change = |body: &str| {
+        c.execute("UPDATE documents SET content=?1 WHERE id='ch2'", [body])
+            .unwrap();
+    };
+    change(&first.replace("开门。", "轻轻开门。"));
+    assert_eq!(queue(&c, cached.clone())["unchanged"], true);
+    change("删掉铺垫");
+    let removed = queue(&c, cached.clone());
+    assert_eq!(removed["documents"][0]["state"], "recheck", "{removed}");
+    let changed = queue(
+        &c,
+        json!({"check":"伏笔","changedOnly":true,"documentId":"ch3"}),
+    );
+    assert_eq!(changed["total"], 1);
+    assert_eq!(
+        queue(&c, json!({"check":"伏笔","documentId":"other"}))["documents"][0]["state"],
+        "current"
+    );
+    change(&chapter(marker("f", "different", "setup")));
+    let again = queue(&c, q.clone());
+    assert_eq!(again["documents"][0]["state"], "recheck");
+    assert_ne!(removed["digest"], again["digest"]);
+    change(&first);
+    assert_eq!(queue(&c, cached)["unchanged"], true);
+}
+
+#[test]
+fn flag_regression_inherited_route_and_project_queue_share_the_same_dependencies() {
+    let c = fixture();
+    let mut board = json!(super::super::events::Board::default());
+    board["branches"] = json!({
+        "groups":[{"id":"g","name":"旅店"}],
+        "nodes":[{"groupId":"g","id":"guest","kind":"choice","title":"收留",
+            "options":[{"id":"yes","label":"留宿"},{"id":"no","label":"送行"}]}],
+        "routes":[{"id":"warm","name":"灯火长明","choices":{"guest":"yes"}},
+                  {"id":"cold","name":"雪夜归途","choices":{"guest":"no"}}]
+    });
+    c.execute(
+        "INSERT OR REPLACE INTO project_timeline VALUES(1,?1)",
+        [board.to_string()],
+    )
+    .unwrap();
+    let token = |key: &str, phase: &str, route: &str| {
+        json!({"type":"flagToken","attrs":{"targetId":"f",
+        "tokenId":key,"title":"旧钥匙","phase":phase},"marks":[{"type":"storyRoute","attrs":{"routeId":route}}]})
+    };
+    let setup = json!({"type":"doc","content":[{"type":"paragraph","content":[
+            token("warm-key","setup","warm"),token("cold-key","setup","cold")]}]})
+    .to_string();
+    let finale =
+        json!({"type":"doc","attrs":{"routeId":"warm"},"content":[{"type":"paragraph","content":[
+            token("door","payoff","warm")]}]})
+        .to_string();
+    c.execute(
+        "INSERT INTO documents(id,title,kind,content,sort_order) VALUES
+        ('f','旧钥匙','flag','',0),('shared','两条路','body',?1,2),('fin','灯火长明','body',?2,3)",
+        params![setup, finale],
+    )
+    .unwrap();
+    submit(&c,&json!({"items":[{"documentId":"fin","sourceRevision":Source::load(&c,"fin").unwrap().unwrap().revision,
+        "check":"foreshadowing","completed":true}]})).unwrap();
+    let args = json!({"documentId":"fin","check":"foreshadowing"});
+    let initial = queue(&c, args.clone());
+    assert_eq!(initial["documents"][0]["state"], "current");
+    let in_queue = || {
+        queue(&c, json!({"check":"foreshadowing","changedOnly":true}))["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["documentId"] == "fin")
+    };
+    assert!(!in_queue());
+    let rename = |from: &str, to: &str| {
+        c.execute(
+            "UPDATE documents SET content=?1 WHERE id='shared'",
+            [setup.replace(from, to)],
+        )
+        .unwrap();
+        queue(&c, args.clone())
+    };
+    assert_eq!(rename("cold-key", "else")["digest"], initial["digest"]);
+    assert!(!in_queue());
+    assert_eq!(
+        rename("warm-key", "new")["documents"][0]["state"],
+        "recheck"
+    );
+    assert!(in_queue());
 }

@@ -275,3 +275,17 @@ it("lets a stale pending item be resolved in one step", async () => {
     expect.objectContaining({ type: "status", reviewed: true, status: "resolved", documentRevision: "v1" }),
   );
 });
+
+it("suppresses a global missing payoff only when every visible setup has an all-route leave", () => {
+  const flag = {...doc,kind:"flag" as const,id:"flag",content:JSON.stringify({
+    type:"doc",content:[{type:"flagPlan",attrs:{id:"lines",phase:"setup",leaves:[{routeId:"*"}]}}]
+  })};
+  const body = {...doc,kind:"body" as const,id:"chapter",content:JSON.stringify({
+    type:"doc",content:[{type:"paragraph",content:[
+      {type:"flagToken",attrs:{targetId:"flag",tokenId:"a",planId:"lines",phase:"setup"}}
+    ]}]
+  })};
+  expect(checkLocal([flag,body],[])).toHaveLength(0);
+  const another = {...body,id:"another",content:body.content.replace("lines","other")};
+  expect(checkLocal([flag,body,another],[])).toHaveLength(1);
+});

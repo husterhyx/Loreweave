@@ -3,7 +3,6 @@ import {
   extractFlagReferenceContexts,
   extractFlagReferences,
   removeFlagReferences,
-  removeFlagSetupAndPayoffs,
   renameFlagTokenTitles,
 } from "../src/components/FlagReference";
 
@@ -38,11 +37,6 @@ describe("Flag references", () => {
     const renamed = renameFlagTokenTitles(content, "flag-1", "新钥匙");
     expect(JSON.parse(renamed).content[0].content[1].attrs.title).toBe("新钥匙");
     const removed = removeFlagReferences(content, "flag-1");
-    expect(extractFlagReferences(removed)).toEqual([{ targetId: "legacy", phase: "setup", tokenId: null }]);
-  });
-
-  it("removes a selected setup and all payoffs without removing other Flags", () => {
-    const removed = removeFlagSetupAndPayoffs(content, "flag-1", "setup-1", false, true);
     expect(extractFlagReferences(removed)).toEqual([{ targetId: "legacy", phase: "setup", tokenId: null }]);
   });
 });

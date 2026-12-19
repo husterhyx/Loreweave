@@ -199,6 +199,7 @@ pub(super) struct Source {
     pub revision: String,
     pub text: String,
     pub links: BTreeSet<String>,
+    pub flag_ids: BTreeSet<String>,
     pub title: String,
 }
 impl Source {
@@ -208,16 +209,19 @@ impl Source {
         };
         let mut text = String::new();
         let mut refs = vec![];
-        let body = doc::parse(&d.content);
+        let body = super::events::branches::flags::public_tree(&d.content);
         for (i, b) in body["content"].as_array().into_iter().flatten().enumerate() {
             if i > 0 {
                 text.push('\n')
             }
-            reads::render(b, i, &mut text, &mut refs, true);
+            reads::render(b, i, &mut text, &mut refs, reads::RenderMode::Source);
         }
         // Anchors have their own scope-sensitive review dependency. Their presence
         // alone does not invalidate source excerpts, memories or ordinary links.
         refs.retain(|r|r.get("anchorId").is_none());
+        let mut flag_ids: BTreeSet<String> = refs.iter().filter(|r| r.get("phase").is_some())
+            .filter_map(|r|r["targetId"].as_str().map(str::to_owned)).collect();
+        if d.kind=="flag" { flag_ids.insert(d.id.clone()); }
         let links = refs
             .iter()
             .filter_map(|r| r["targetId"].as_str().map(str::to_owned))
@@ -227,6 +231,7 @@ impl Source {
             revision: d.revision,
             text,
             links,
+            flag_ids,
             title: d.title,
         }))
     }

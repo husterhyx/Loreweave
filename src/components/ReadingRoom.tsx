@@ -1,3 +1,4 @@
+import { flagReport, occurrences, type Reports } from "../lib/flagPlans";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { JSONContent } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
@@ -98,7 +99,70 @@ function ReadPage({
   );
 }
 
+function ReadFlags({
+  projectId,
+  page,
+  pos,
+  result,
+  docs,
+}: {
+  projectId: string;
+  page: Page;
+  pos?: number;
+  result: ReadingResult;
+  docs: ProjectDocument[];
+}) {
+  const [data, set] = useState<Reports>();
+  const [error, fail] = useState("");
+  useLayoutEffect(() => {
+    let live = true;
+    set(undefined);
+    fail("");
+    const prefix = [];
+    for (const chapter of result.reading.pages) {
+      if (chapter.prior) continue;
+      const end = chapter.id === page.id;
+      prefix.push(
+        ...occurrences(chapter.id, chapter.content, end ? pos : undefined).map((h) => ({
+          ...h,
+          planId: h.planId ?? "",
+          excerpt: "",
+        })),
+      );
+      if (end) break;
+    }
+    if (!prefix.length) return;
+    void flagReport(projectId, { prefix, routeId: result.board.projectedRoute || undefined })
+      .then((data) => {
+        if (live) set(data);
+      })
+      .catch((e) => {
+        if (live) fail(String(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [page, pos, result, projectId]);
+  if (error) return <small role="alert">{error}</small>;
+  if (!data) return null;
+  return (
+    <details>
+      <summary>已读伏笔 · {Object.keys(data.reports).length}</summary>
+      {Object.entries(data.reports).map(([id, r]) => (
+        <p key={id}>
+          <b>{docs.find((d) => d.id === id)?.title}</b>
+          <br />
+          {r.status === "review"
+            ? "对应待核对"
+            : "已回应 " + r.resolved + " · 仍有悬念 " + (r.pending + r.deferred)}
+        </p>
+      ))}
+    </details>
+  );
+}
+
 function Inspection({
+  projectId,
   result,
   page,
   docs,
@@ -106,6 +170,7 @@ function Inspection({
   back,
   save,
 }: {
+  projectId: string;
   result: ReadingResult;
   page?: Page;
   docs: ProjectDocument[];
@@ -170,6 +235,7 @@ function Inspection({
       ) : (
         <small>此处未指定时间</small>
       )}
+      {page && <ReadFlags projectId={projectId} page={page} pos={pos} result={result} docs={docs} />}
       <h4>已作选择 · {path.length}</h4>
       {path.map(({ nodeId, optionId }, i) => {
         const n = nodes.find((n) => n.id === nodeId);
@@ -773,6 +839,7 @@ export default function ReadingRoom({
               </div>
               {info && (
                 <Inspection
+                  projectId={projectId}
                   result={result}
                   page={page}
                   docs={docs}

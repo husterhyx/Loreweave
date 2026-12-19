@@ -1,3 +1,5 @@
+import { FlagHoverCard, flagMarker, useFlagLookup, type FlagBook, type FlagContext } from "./FlagHoverCard";
+import {FlagPlan,flagClipboard} from "../lib/flagPlans";
 import {StoryRoute} from "./RouteScope";
 import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
@@ -21,17 +23,17 @@ import { ChevronDown } from "lucide-react";
 import { Callout } from "./Callout";
 import { addDocumentReferences, DocumentReference, IgnoreReference, type ReferenceTarget } from "./DocumentReference";
 import { ManualLink, type ManualLinkTarget } from "./ManualLink";
-import { FlagReference, FlagToken, type FlagTarget } from "./FlagReference";
+import { FlagReference, FlagToken } from "./FlagReference";
 import { StoryImage } from "./StoryImage";
 import { Spoiler } from "./Spoiler";
 import type { ImportedImage } from "../lib/project-api";
 
-type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: { id: string; title: string; preview: string; previewParts: { type: "text" | "image"; value: string }[] }[]; flagInsertRequest: { id: number; target: FlagTarget; phase: "setup" | "payoff" } | null; onFlagInserted: () => void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onRemoveFlagSetupAndPayoffs: (flagId: string, setupTokenId: string | null, sourceDocumentId: string) => string | null; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: FlagBook[]; flagContext?: FlagContext; attachFlag?: (editor:Editor|null)=>void; imageInsertRequest: { id: number; src: string; assetId: string | null; title: string } | null; onImageInserted: () => void; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
-type HoverReference = { target: { position?: number; card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
+type HoverReference = { target: { flag?: ReturnType<typeof flagMarker>; position?: number; card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
 export function readingExtensions() {
-  return [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, TimeAnchor, StoryRoute, StoryCue, StoryImage];
+  return [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, FlagPlan, TimeAnchor, StoryRoute, StoryCue, StoryImage];
 }
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
@@ -69,9 +71,10 @@ function isImageTransfer(transfer: DataTransfer | null) {
     || Array.from(transfer.types).some((type) => ["Files", "text/uri-list", "text/html"].includes(type));
 }
 
-export default function RichEditor({ story,onEvent, onReview, reviewThreads, onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagInsertRequest, onFlagInserted, imageInsertRequest, onImageInserted, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onRemoveFlagSetupAndPayoffs, onNavigate, onChange }: Props) {
+export default function RichEditor({ story,onEvent, onReview, reviewThreads, onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagContext, attachFlag, imageInsertRequest, onImageInserted, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
+  const flagLookup = useFlagLookup(flagContext, documentId, content, story?.board?.revision);
   const [hoveredReference, setHoveredReference] = useState<HoverReference | null>(null);
   const [experiences, setExperiences] = useState<{ name: string; history: SettingHistory } | null>(null);
   useEffect(() => { setExperiences(null); }, [documentId, preview]);
@@ -97,20 +100,17 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
   const savedLinkSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const linkPickerOpenRef = useRef(false);
   const cursorPositionRef = useRef(1);
-  const handledFlagInsertRef = useRef<number | null>(null);
   const handledImageInsertRef = useRef<number | null>(null);
   const imagePointerSelectionRef = useRef(false);
   const handledFlagFocusRef = useRef<number | null>(null);
   const handledSearchFocusRef = useRef<number | null>(null);
   const handledOutlineFocusRef = useRef<number | null>(null);
   const suppressFloatingMenuRef = useRef(false);
-  const removeFlagSetupAndPayoffsRef = useRef(onRemoveFlagSetupAndPayoffs);
   const onOutlineActiveRef = useRef(onOutlineActive);
   useEffect(() => { referenceTargetsRef.current = referenceTargets; }, [referenceTargets]);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
   useEffect(() => { onImageFilesRef.current = onImageFiles; }, [onImageFiles]);
   useEffect(() => { onImageUrlsRef.current = onImageUrls; }, [onImageUrls]);
-  useEffect(() => { removeFlagSetupAndPayoffsRef.current = onRemoveFlagSetupAndPayoffs; }, [onRemoveFlagSetupAndPayoffs]);
   useEffect(() => { onOutlineActiveRef.current = onOutlineActive; }, [onOutlineActive]);
   useEffect(() => { if (!linkTargetId && linkTargets[0]) setLinkTargetId(linkTargets[0].id); }, [linkTargetId, linkTargets]);
   const updateOutlineFromCursor = useCallback((instance: Editor) => {
@@ -153,12 +153,24 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     instance.commands.setTextSelection({ from, to });
     onChangeRef.current(JSON.stringify(normalized));
   }, []);
+  const [clipboard] = useState(flagClipboard);
   const editor = useEditor({
     extensions: [...readingExtensions(), Placeholder.configure({ placeholder: "开始书写你的故事…" })],
-    content: contentValue(content), editorProps: { attributes: { class: "tiptap-prose" }, handleDOMEvents: {
+    content: contentValue(content), editorProps: { transformPasted: (slice,view)=>clipboard.paste(slice,view.state.doc,!!attachFlag,!!view.dragging), attributes: { class: "tiptap-prose" }, handleDOMEvents: {
       mousedown: (_view, event) => { imagePointerSelectionRef.current = event.target instanceof Element && Boolean(event.target.closest("[data-story-image]")); hideMenu(); return false; },
       keyup: () => { window.setTimeout(revealMenu, 0); return false; },
-      keydown: (view, event) => { if (!event.isComposing && event.key === "Enter") normalizeAfterParagraphRef.current = true; if ((event.key === "Backspace" || event.key === "Delete") && view.state.selection.empty) { const node = event.key === "Backspace" ? view.state.selection.$from.nodeBefore : view.state.selection.$from.nodeAfter; const tokenId = typeof node?.attrs.tokenId === "string" ? node.attrs.tokenId : null; if (node?.type.name === "flagToken" && node.attrs.phase === "setup" && typeof node.attrs.targetId === "string") { event.preventDefault(); const nextContent = removeFlagSetupAndPayoffsRef.current(node.attrs.targetId, tokenId, documentId); if (nextContent) { const nextDocument = view.state.schema.nodeFromJSON(JSON.parse(nextContent)); view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, nextDocument.content)); } return true; } } return false; },
+      keydown: (view, event) => {
+        if (event.isComposing || !view.editable) return false;
+        if (event.key === "Enter") normalizeAfterParagraphRef.current = true;
+        if (!view.state.selection.empty || !["Backspace", "Delete"].includes(event.key)) return false;
+        const { $from } = view.state.selection;
+        const backwards = event.key === "Backspace";
+        if ((backwards ? $from.nodeBefore : $from.nodeAfter)?.type.name !== "flagToken") return false;
+        event.preventDefault();
+        const start = $from.pos - Number(backwards);
+        view.dispatch(view.state.tr.delete(start, start + 1).scrollIntoView());
+        return true;
+      },
       dragover: (_view, event) => {
         const transfer = (event as DragEvent).dataTransfer;
         if (!isImageTransfer(transfer)) return false;
@@ -166,8 +178,16 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
         if (transfer) transfer.dropEffect = "copy";
         return true;
       },
+      cut: (view) => {
+        if (view.editable) clipboard.cut(view.state.selection.content());
+        return false;
+      },
       drop: (view, event) => {
         if (!view.editable) return false;
+        if (view.dragging) {
+          clipboard.drop(/Mac/.test(navigator.platform) ? event.altKey : event.ctrlKey);
+          return false;
+        }
         const transfer = (event as DragEvent).dataTransfer;
         const files = transfer ? Array.from(transfer.files).filter(isImageFile) : [];
         const urls = files.length ? [] : imageUrlsFromTransfer(transfer);
@@ -222,7 +242,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     },
   });
   useEffect(() => { editorRef.current = editor; return () => { if (editorRef.current === editor) editorRef.current = null; }; }, [editor]);
-  const attachStory=story?.attach;
+  const attachStory=story?.attach ?? attachFlag;
   useLayoutEffect(() => {
     if (!attachStory) return;
     attachStory(editor);
@@ -286,20 +306,12 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     };
   }, [hideImageMenu]);
   useLayoutEffect(() => {
-    if (!hoveredReference || hoveredReference.target.card || hoveredReference.placement === "above") return;
+    if (!hoveredReference || hoveredReference.target.flag || hoveredReference.target.card || hoveredReference.placement === "above") return;
     const bounds = referencePreviewRef.current?.getBoundingClientRect();
     if (bounds && bounds.bottom > window.innerHeight - 12) {
       setHoveredReference((current) => current?.placement === "below" ? { ...current, placement: "above" } : current);
     }
   }, [hoveredReference]);
-  useEffect(() => {
-    if (!editor || !flagInsertRequest || handledFlagInsertRef.current === flagInsertRequest.id) return;
-    const position = Math.max(1, Math.min(cursorPositionRef.current, editor.state.doc.content.size));
-    const tokenId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    editor.chain().focus().setTextSelection(position).insertContent({ type: "flagToken", attrs: { targetId: flagInsertRequest.target.id, tokenId, title: flagInsertRequest.target.title, phase: flagInsertRequest.phase } }).run();
-    handledFlagInsertRef.current = flagInsertRequest.id;
-    onFlagInserted();
-  }, [editor, flagInsertRequest, onFlagInserted]);
   useEffect(() => {
     if (!editor || !imageInsertRequest || handledImageInsertRef.current === imageInsertRequest.id) return;
     const position = Math.max(1, Math.min(cursorPositionRef.current, editor.state.doc.content.size));
@@ -508,7 +520,11 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       story.openAnchor(token.dataset.timeId);
       return;
     }
-    if(!window.getSelection()?.isCollapsed)return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { const target = flagPreviewTargets.find((item) => item.id === flagReference.dataset.targetId); if (target) showHoveredReference({ ...target, kind: "flag" }, event.clientX, event.clientY); else setHoveredReference(null); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) showHoveredReference(target, event.clientX, event.clientY); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { showHoveredReference({ id: manualLink.dataset.href, title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, event.clientX, event.clientY); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) showHoveredReference({ ...target, position: reference && story ? editor.view.posAtDOM(reference, 0) : undefined, kind: "setting" }, event.clientX, event.clientY); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
+    if(!window.getSelection()?.isCollapsed)return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) { onNavigate(flagReference.dataset.targetId); return; } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { onNavigate(manualLink.dataset.targetId); return; } if (manualLink?.dataset.href) { void openUrl(manualLink.dataset.href); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; if (targetId) onNavigate(targetId); }} onMouseMove={(event) => { if (preview) return; const flagReference = findFlagReference(event.target); if (flagReference?.dataset.targetId) {
+        const flag = flagMarker(flagReference);
+        showHoveredReference({ id: flag.targetId, kind: "flag", flag, title: flag.title || "伏笔", preview: "" }, event.clientX, event.clientY);
+        return;
+      } const manualLink = findManualLink(event.target); if (manualLink?.dataset.targetId) { const target = linkTargets.find((item) => item.id === manualLink.dataset.targetId); if (target) showHoveredReference(target, event.clientX, event.clientY); else setHoveredReference(null); return; } if (manualLink?.dataset.href) { showHoveredReference({ id: manualLink.dataset.href, title: "外部链接", preview: `前往：${manualLink.dataset.href}`, kind: "url" }, event.clientX, event.clientY); return; } const reference = findReference(event.target); const targetId = reference?.dataset.targetId; const target = referenceTargets.find((item) => item.id === targetId); if (target) showHoveredReference({ ...target, position: reference && story ? editor.view.posAtDOM(reference, 0) : undefined, kind: "setting" }, event.clientX, event.clientY); else setHoveredReference(null); }} onMouseLeave={() => setHoveredReference(null)}>
     {!preview && !linkPickerOpen && menu.visible && <div ref={toolbarRef} className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
       {onReview && <button title="添加批注或审阅选区" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;
@@ -546,7 +562,14 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     </div>}
     <EditorContent editor={editor} />
     {!preview && hoveredReference?.target.card && <SettingCard history={hoverHistory} card={hoveredReference.target.card} x={hoveredReference.x} y={hoveredReference.y} />}
-    {!preview && hoveredReference && !hoveredReference.target.card && <div ref={referencePreviewRef} className={`reference-preview ${hoveredReference.placement === "above" ? "is-above" : ""}`} style={{ left: hoveredReference.x + 14, top: hoveredReference.placement === "above" ? hoveredReference.y - 12 : hoveredReference.y + 16 }}><b>{hoveredReference.target.kind && hoveredReference.target.kind !== "url" && <i className={`reference-kind kind-${hoveredReference.target.kind}`}>{hoveredReference.target.kind === "setting" ? "设定" : hoveredReference.target.kind === "body" ? "正文" : hoveredReference.target.kind === "flag" ? "Flag" : "补充说明"}</i>}{hoveredReference.target.title}</b>{hoveredReference.target.previewParts?.length ? <div className="reference-preview-content">{hoveredReference.target.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>{hoveredReference.target.preview || "设定内容为空"}</p>}</div>}
+    {!preview && hoveredReference && hovered?.flag && (
+      <FlagHoverCard
+        key={JSON.stringify([hovered.id, hovered.flag.tokenId, hovered.flag.planId])}
+        marker={hovered.flag} book={flagPreviewTargets.find(book => book.id === hovered.id)}
+        context={flagContext} lookup={flagLookup} x={hoveredReference.x} y={hoveredReference.y}
+      />
+    )}
+    {!preview && hoveredReference && !hoveredReference.target.flag && !hoveredReference.target.card && <div ref={referencePreviewRef} className={`reference-preview ${hoveredReference.placement === "above" ? "is-above" : ""}`} style={{ left: hoveredReference.x + 14, top: hoveredReference.placement === "above" ? hoveredReference.y - 12 : hoveredReference.y + 16 }}><b>{hoveredReference.target.kind && hoveredReference.target.kind !== "url" && <i className={`reference-kind kind-${hoveredReference.target.kind}`}>{hoveredReference.target.kind === "setting" ? "设定" : hoveredReference.target.kind === "body" ? "正文" : hoveredReference.target.kind === "flag" ? "Flag" : "补充说明"}</i>}{hoveredReference.target.title}</b>{hoveredReference.target.previewParts?.length ? <div className="reference-preview-content">{hoveredReference.target.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>{hoveredReference.target.preview || "设定内容为空"}</p>}</div>}
   </div>
     {!preview && experiences && (
       <SettingHistoryDialog {...experiences} close={() => setExperiences(null)} />

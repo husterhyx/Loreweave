@@ -520,6 +520,99 @@ pub fn exercise_http(project_id: &str) {
         })).send().await.unwrap().json().await.unwrap();
         assert_ne!(updated["result"]["isError"],true,"{updated}");
         let updated_doc:Value=serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        // Check a real Streamable HTTP round trip, including a later-page edit.
+        {
+            macro_rules! read_tool {
+                ($name:expr,$args:expr) => {{
+                    let reply: Value=call($name,$args).send().await.unwrap().json().await.unwrap();
+                    assert_ne!(reply["result"]["isError"], true, "{reply}");
+                    serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+                }};
+            }
+            let flag=read_tool!("create_document",json!({
+                "projectId":project_id,"kind":"flag","title":"旧钥匙","expectedRevision":updated_doc["projectRevision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"content":{"type":"doc","content":[
+                    {"type":"flagPlan","attrs":{"id":"key","phase":"setup","title":"刻痕"}},
+                    {"type":"flagPlan","attrs":{"id":"room","phase":"payoff","setupIds":["key"]}}
+                ]}
+            }));
+            let fid=&flag["documentId"];
+            let tokens=std::iter::once(json!({"type":"text","text":"两道刻痕"})).chain((0..18).map(|i|json!({"type":"flagToken","attrs":{"phase":"setup","planId":"key","title":"旧钥匙","targetId":fid,"tokenId":format!("scene-{i}")}}))).collect::<Vec<_>>();
+            let chapter=read_tool!("create_document",json!({
+                "projectId":project_id,"kind":"body","title":"七号房","expectedRevision":flag["projectRevision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"content":{"type":"doc","content":[{"type":"paragraph","content":tokens}]}
+            }));
+            let mut query=json!({"projectId":project_id,"documentId":fid,"flagReport":true,"includeExcerpts":true,"choices":{"guest":"yes"},"maxTokens":500});
+            let first=read_tool!("get_references",query.clone());
+            assert_eq!(first["total"],18);
+            assert_eq!(first["items"][0]["excerpt"],"两道刻痕");
+            assert_eq!(first["pending"],1);
+            assert!(first["nextOffset"].is_number() && first["estimatedTokens"].as_u64().unwrap()<=500);
+            let mut insert=json!({"projectId":project_id,"documentId":chapter["documentId"],"expectedRevision":chapter["document"]["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"targetId":fid,"phase":"payoff","blockIndex":0,"planId":"key"});
+            let invalid:Value=call("insert_flag",insert.clone()).send().await.unwrap().json().await.unwrap();
+            assert_eq!(invalid["result"]["isError"],true);
+            insert["planId"]=json!("room");
+            insert["operationId"]=json!(uuid::Uuid::new_v4().to_string());
+            let pay=read_tool!("insert_flag",insert.clone());
+            assert!(pay["tokenId"].is_string());
+            assert_eq!(read_tool!("insert_flag",insert)["tokenId"],pay["tokenId"]);
+            query["knownDigest"]=first["digest"].clone();
+            let changed=read_tool!("get_references",query.clone());
+            assert_eq!(changed["resolved"],1,"{changed}");
+            assert_eq!(changed["total"],19);
+            query["knownDigest"]=changed["digest"].clone();
+            assert_eq!(read_tool!("get_references",query.clone())["unchanged"],true);
+            query.as_object_mut().unwrap().remove("knownDigest");
+            query["offset"]=json!(18);
+            let end=read_tool!("get_references",query);
+            assert_eq!(end["items"][0]["setupIds"],json!(["key"]));
+            let change=read_tool!("update_flag",json!({"documentId":chapter["documentId"],"projectId":project_id,
+                "expectedRevision":pay["document"]["revision"],"operationId":uuid::Uuid::new_v4().to_string(),
+                "tokenId":pay["tokenId"],"planId":null,"stage":true,"setupIds":["key"]}));
+            assert_ne!(change["document"]["revision"],pay["document"]["revision"]);
+            let check=json!({"projectId":project_id,"documentId":fid,"flagReport":true,"choices":{"guest":"yes"},"maxTokens":500});
+            let stage=read_tool!("get_references",check.clone());
+            assert_eq!(stage["items"][0]["status"],"stage");
+            let desktop=crate::mcp_service::events::branches::flags::flag_report(project_id.into(),check).unwrap();
+            assert_eq!(desktop["reports"][fid.as_str().unwrap()]["items"][0],stage["items"][0]);
+
+            let semantic=read_tool!("read_document",json!({"projectId":project_id,
+                "documentId":chapter["documentId"],"mode":"semantic"}));
+            assert_eq!(semantic["refs"][0]["planId"],"key");
+            assert_eq!(semantic["refs"][18]["setupIds"],json!(["key"]));
+            assert_eq!(semantic["refs"][18]["stage"],true);
+            for mode in ["trial","preview"] {
+                let story=read_tool!("get_branches",json!({"projectId":project_id,
+                    "reading":{"mode":mode,"documentId":chapter["documentId"]},"choices":{"guest":"yes"}}));
+                assert_eq!(story["text"],"两道刻痕","{story}");
+            }
+
+            // Completing the finale must not pin an obsolete match in another chapter.
+            let finale=read_tool!("create_document",json!({"projectId":project_id,
+                "title":"03 七号门","kind":"body","expectedRevision":change["projectRevision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),
+                "content":{"type":"doc","content":[{"type":"paragraph","content":[
+                    {"type":"text","text":"开门。"},{"type":"flagToken","attrs":{"targetId":fid,"phase":"payoff",
+                        "tokenId":"last-reveal","title":"旧钥匙","planId":"room"}}]}]}}));
+            read_tool!("submit_review",json!({"projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),
+                "items":[{"documentId":finale["documentId"],"check":"伏笔","completed":true,
+                "sourceRevision":finale["document"]["revision"]}]}));
+            let mut review=json!({"projectId":project_id,"documentId":finale["documentId"],
+                "check":"伏笔","maxTokens":500});
+            let initial=read_tool!("get_review_context",review.clone());
+            assert_eq!(initial["documents"][0]["state"],"current");
+            review["knownDigest"]=initial["digest"].clone();
+            assert_eq!(read_tool!("get_review_context",review.clone())["unchanged"],true);
+            read_tool!("edit_document",json!({"projectId":project_id,"documentId":chapter["documentId"],
+                "expectedRevision":change["document"]["revision"],"operationId":uuid::Uuid::new_v4().to_string(),
+                "edits":[{"index":0,"deleteCount":1,"blocks":[{"type":"paragraph","content":[{"type":"text","text":"两道刻痕"}]}]}]}));
+            let next=read_tool!("get_review_context",review.clone());
+            assert_eq!(next["documents"][0]["state"],"recheck","{next}");
+            review["changedOnly"]=json!(true);
+            assert_eq!(read_tool!("get_review_context",review)["total"],1);
+
+        }
         runtime().lock().settings.projects.insert(project_id.into(),"read".into());
         for (answer,visible,hidden) in [("yes","请进","请回"),("no","请回","请进")] {
             let page: Value=call("get_branches",json!({"projectId":project_id,

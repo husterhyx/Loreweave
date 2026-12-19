@@ -5,6 +5,7 @@ use memory::context::{fits, tokens};
 mod engine;
 pub(in crate::mcp_service) mod passages;
 mod reading;
+pub(crate) mod flags;
 use engine::{Graph, Run};
 #[cfg(test)]
 pub(super) mod acceptance;

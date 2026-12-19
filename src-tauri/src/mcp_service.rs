@@ -156,11 +156,11 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("get_project","Project revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
-        ("read_document","setting for profile only, text to read, semantic for refs, outline for headings. Default full TipTap. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
+        ("read_document","setting for profile only, text to read, semantic for refs, outline for headings. Default full TipTap. semantic includes authored Flag bindings. includeSecrets reveals protected plans. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
         ("read_documents","1-10 docs, semantic by default. Per-item time errors. Resume nextOffset with revision, unread docs at nextIndex. 64 KiB.",vec!["projectId","documents"]),
         ("get_changes","No cursor: baseline. Pass cursor for net changes incl. timeContextChanged; pageToken alone to continue. Save final cursor. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
         ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
-        ("get_references","Get outgoing links, backlinks and Flag occurrences.",vec!["projectId","documentId"]),
+        ("get_references","Links and Flag tokens. On a Flag document flagReport=true checks one reading path. Optional includePlans (preview), includeExcerpts, routeId or choices, reading.mode=preview|trial.",vec!["projectId","documentId"]),
         ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
         ("delete_project","Delete project and preserve recovery data. Requires project revision.",vec!["projectId","expectedRevision","operationId"]),
@@ -176,8 +176,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("reorder_documents","Reorder all documents in a kind/directory. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
         ("insert_reference","Append linked text to inline-capable blockIndex. targetId must exist. Requires document revision.",vec!["projectId","documentId","targetId","blockIndex","expectedRevision","operationId"]),
         ("remove_reference","Remove links to targetId while keeping their text. Requires document revision.",vec!["projectId","documentId","targetId","expectedRevision","operationId"]),
-        ("insert_flag","Append setup/payoff Flag token to blockIndex. Create flag document with create_document first.",vec!["projectId","documentId","targetId","phase","blockIndex","expectedRevision","operationId"]),
-        ("update_flag","Change phase or targetId of tokenId. Requires document revision.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
+        ("insert_flag","Append setup/payoff. Optional planId, payoff setupIds (empty defers), stage. Define flagPlan blocks in Flag documents.",vec!["projectId","documentId","targetId","phase","blockIndex","expectedRevision","operationId"]),
+        ("update_flag","Change phase, targetId, planId, setupIds or stage of tokenId. Requires document revision.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
         ("remove_flag","Remove one Flag token by tokenId. Requires document revision.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
         ("list_recovery","List recovery records for an authorized project.",vec!["projectId"]),
         ("restore_operation","Restore prior operation, or asCopy=true to recover a separate project. New operationId required.",vec!["projectId","restoreId","operationId"]),
@@ -219,7 +219,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         reviews::schema(name,&mut properties);
         events::schema(name,&mut properties);
         events::world::schema(name,&mut properties);
-        if matches!(name,"get_branches"|"get_context"|"get_relations"|"list_events"|"get_timeline"|"get_review_context") {
+        if matches!(name,"get_references"|"get_branches"|"get_context"|"get_relations"|"list_events"|"get_timeline"|"get_review_context") {
             properties.insert("routeId".into(),json!({"type":"string"}));
             properties.insert("choices".into(),json!({"type":"object","additionalProperties":{"type":"string"},"description":"choice node ID to option ID"}));
         }
@@ -233,6 +233,18 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             for k in ["groupId","knownDigest"]{properties.insert(k.into(),json!({"type":"string"}));}
             for k in ["includeSecrets","includeLinks"]{properties.insert(k.into(),json!({"type":"boolean"}));}
             properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
+        }
+        if name=="get_references"{
+            for k in ["flagReport","includePlans","includeExcerpts","includeSecrets"]{properties.insert(k.into(),json!({"type":"boolean"}));}
+            properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
+            properties.insert("knownDigest".into(),json!({"type":"string"}));
+            properties.insert("reading".into(),json!({"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["trial","preview"]},"startId":{"type":"string"}},"additionalProperties":false}));
+        }
+        if matches!(name,"read_document"|"read_documents"){properties.insert("includeSecrets".into(),json!({"type":"boolean"}));}
+        if matches!(name,"insert_flag"|"update_flag") {
+            properties.insert("planId".into(),json!({"type":["string","null"]}));
+            properties.insert("setupIds".into(),json!({"type":["array","null"],"items":{"type":"string"},"maxItems":256}));
+            properties.insert("stage".into(),json!({"type":"boolean"}));
         }
         let mut time=time_query_schema();
         if name=="propose_time_anchors"{
@@ -262,14 +274,15 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "get_project" => &["includeSettingTypes"],
             "list_directories" => &["offset","limit"],
             "list_documents"|"search_documents"=> &["offset","limit","kind","view","settingType","includeSummary"],
-            "read_document"=> &["eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
-            "read_documents"=> &["mode"],
+            "get_references"=> &["flagReport","includePlans","includeExcerpts","includeSecrets","maxTokens","knownDigest","reading","offset"],
+            "read_document"=> &["includeSecrets","eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
+            "read_documents"=> &["mode","includeSecrets"],
             "get_changes"=> &["cursor","pageToken","limit"],
             "create_document"=> &["directoryId","content","setting","passages"],
             "edit_document"=> &["edits","passages"],
             "update_document"=> &["title","icon","iconColor","setting"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
-            "update_flag"=> &["phase","targetId"], "restore_operation"=> &["asCopy"], _=>&[]
+            "insert_flag"|"update_flag"=> &["phase","targetId","planId","setupIds","stage"], "restore_operation"=> &["asCopy"], _=>&[]
         };
         properties.retain(|key,_|matches!(key.as_str(),"routeId"|"choices")||required.contains(&key.as_str())||optional.contains(&key.as_str()));
         serde_json::from_value(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":!is_write(name),"destructiveHint":name.starts_with("delete_"),"idempotentHint":true,"openWorldHint":false}})).unwrap()
@@ -306,6 +319,17 @@ pub fn snapshot(id: &str) -> Result<Value> {
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
+    // Old projects and recovery snapshots may still contain checks for deleted
+    // documents. Compare both sides consistently without writing on a read.
+    if let (Some(docs), Some(checks)) = (
+        s["documents"].as_array(),
+        v.get_mut("reviews").and_then(|r| r.get_mut("checks")).and_then(Value::as_array_mut),
+    ) {
+        if !checks.is_empty() {
+            let live: BTreeSet<_> = docs.iter().filter_map(|d| d["id"].as_str()).collect();
+            checks.retain(|check| check["documentId"].as_str().is_some_and(|id| live.contains(id)));
+        }
+    }
     if let Some(a) = v["documents"].as_array_mut() {
         for d in a {
             if let Some(o) = d.as_object_mut() {
@@ -699,6 +723,7 @@ fn mutate_database(
                 .map_err(err)?;
             tx.execute("DELETE FROM directories WHERE id=?1", [did])
                 .map_err(err)?;
+            reviews::prune_checks(&tx)?;
             result["documentCount"] = json!(count);
         }
         "reorder_directories" | "reorder_documents" => {
@@ -752,6 +777,7 @@ fn mutate_database(
             if let Some(ops) = a.get("passages") {
                 events::branches::passages::apply(&tx, &did, k, &mut content, ops, &mut result)?;
             }
+            events::branches::flags::validate(&tx,&documents,&did,k,&content)?;
             let icon = match k {
                 "setting" => "notebook-pen",
                 "note" => "scroll-text",
@@ -768,6 +794,7 @@ fn mutate_database(
             tx.execute("DELETE FROM setting_profiles WHERE document_id=?1",[did]).map_err(err)?;
             tx.execute("DELETE FROM documents WHERE id=?1", [did])
                 .map_err(err)?;
+            reviews::prune_checks(&tx)?;
         }
         "move_document" => {
             let did = string(a, "documentId")?;
@@ -863,7 +890,7 @@ fn mutate_database(
                     if block.get("content").is_none() {
                         block["content"] = json!([]);
                     }
-                    let node = if name == "insert_reference" {
+                    let mut node = if name == "insert_reference" {
                         json!({"type":"text","text":target.title,"marks":[{"type":"manualLink","attrs":{"targetId":target.id}}]})
                     } else {
                         if target.kind != "flag"
@@ -873,6 +900,12 @@ fn mutate_database(
                         }
                         json!({"type":"flagToken","attrs":{"targetId":target.id,"title":target.title,"phase":a["phase"],"tokenId":uuid::Uuid::new_v4().to_string()}})
                     };
+                    if name=="insert_flag"{
+                        result["tokenId"]=node["attrs"]["tokenId"].clone();
+                        patch_flag(&mut node["attrs"],a);
+                        let marks=block["content"].as_array().and_then(|a|a.last()).and_then(|n|n["marks"].as_array()).and_then(|ms|ms.iter().find(|m|m["type"]=="storyRoute"));
+                        if let Some(mark)=marks{node["marks"]=json!([mark]);}
+                    }
                     block["content"].as_array_mut().unwrap().push(node);
                 }
                 "remove_reference" => {
@@ -894,18 +927,20 @@ fn mutate_database(
                     {
                         return Err("INVALID_ARGUMENT: phase".into());
                     }
+                    if flag_occurrences(&content).iter().filter(|v|v["tokenId"]==token).count()>1 {return Err("INVALID_ARGUMENT: ambiguous tokenId".into())}
                     if !change_flag(
                         &mut content,
                         token,
                         name == "remove_flag",
                         target.as_ref(),
-                        a["phase"].as_str(),
+                        a,
                     ) {
                         return Err("NOT_FOUND: Flag token".into());
                     }
                 }
                 _ => return Err("INVALID_ARGUMENT: unsupported mutation".into()),
             }
+            if matches!(name,"insert_flag"|"update_flag"|"edit_document") {events::branches::flags::validate(&tx,&documents,did,&d.kind,&content)?;}
             // Existing legacy/dangling nodes remain untouched; validate newly supplied blocks above.
             unique_title(&tx, &d.id, &d.title, &d.kind)?;
             tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,content=?4,updated_at=CURRENT_TIMESTAMP WHERE id=?5",params![d.title,d.icon,d.icon_color,content.to_string(),d.id]).map_err(err)?;
@@ -968,12 +1003,15 @@ fn remove_links(v: &mut Value, target: &str) {
         }
     }
 }
+fn patch_flag(attrs:&mut Value, a:&Value){
+    for key in ["planId","setupIds","stage"]{ if let Some(v)=a.get(key){attrs[key]=v.clone();} }
+}
 fn change_flag(
     v: &mut Value,
     token: &str,
     remove: bool,
     target: Option<&store::Document>,
-    phase: Option<&str>,
+    patch: &Value,
 ) -> bool {
     let mut found = false;
     if let Some(a) = v["content"].as_array_mut() {
@@ -983,15 +1021,19 @@ fn change_flag(
                 if remove {
                     return false;
                 }
+                if target.is_some_and(|d|c["attrs"]["targetId"]!=d.id) || patch.get("phase").is_some_and(|p|*p!=c["attrs"]["phase"]) {
+                    for key in ["planId","setupIds","stage"] {c["attrs"].as_object_mut().unwrap().remove(key);}
+                }
+                patch_flag(&mut c["attrs"],patch);
                 if let Some(d) = target {
                     c["attrs"]["targetId"] = json!(d.id);
                     c["attrs"]["title"] = json!(d.title);
                 }
-                if let Some(p) = phase {
+                if let Some(p) = patch["phase"].as_str() {
                     c["attrs"]["phase"] = json!(p);
                 }
             }
-            found |= change_flag(c, token, remove, target, phase);
+            found |= change_flag(c, token, remove, target, patch);
             true
         });
     }

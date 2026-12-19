@@ -120,6 +120,7 @@ pub(super) struct World {
     pending: Vec<Suggestion>,
 }
 impl World {
+    pub(super) fn has_secret(&self, id: &str) -> bool { self.secrets.iter().any(|s| s.id == id) }
     pub(super) fn empty(&self) -> bool {
         self == &Self::default()
     }

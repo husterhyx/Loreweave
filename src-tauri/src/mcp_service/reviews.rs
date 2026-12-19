@@ -115,10 +115,36 @@ impl Board {
 pub(super) fn snapshot(c: &Connection) -> Result<Value> {
     Ok(json!(Board::load(c)?))
 }
+
+// Run in the caller's transaction once the final set of documents is known.
+// Deleted sources leave useful discussion history, but no check can be current.
+pub(crate) fn prune_checks(c: &Connection) -> Result<()> {
+    let mut board = Board::load(c)?;
+    let count = board.checks.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let mut exists = c
+        .prepare_cached("SELECT 1 FROM documents WHERE id=?1")
+        .map_err(err)?;
+    let mut kept = Vec::with_capacity(count);
+    for check in board.checks {
+        if exists.exists([&check.document_id]).map_err(err)? {
+            kept.push(check);
+        }
+    }
+    if kept.len() != count {
+        board.checks = kept;
+        board.save(c)?;
+    }
+    Ok(())
+}
+
 pub(super) fn restore(c: &Connection, v: &Value) -> Result<()> {
     serde_json::from_value::<Board>(v.clone())
         .map_err(err)?
-        .save(c)
+        .save(c)?;
+    prune_checks(c)
 }
 
 pub(super) fn schema(name: &str, p: &mut serde_json::Map<String, Value>) {
@@ -228,6 +254,8 @@ fn body_route(c: &Connection, id: &str) -> Result<Option<String>> {
 struct Index<'a> {
     route: Option<Value>,
     scoped: BTreeMap<String, Index<'a>>,
+    flag_selector: Value,
+    flag_hashes: Option<Value>,
     c: &'a Connection,
     sources: BTreeMap<String, Option<Source>>,
     memories: BTreeMap<String, Vec<Value>>,
@@ -269,7 +297,15 @@ impl<'a> Index<'a> {
             memories.entry(key.into()).or_default().push(m.clone());
         }
         let times = super::events::time::Index::load(c, &board)?;
+        let mut flag_selector = json!({});
+        for field in ["routeId", "choices"] {
+            if let Some(value) = a.get(field) {
+                flag_selector[field] = value.clone();
+            }
+        }
         Ok(Self {
+            flag_selector,
+            flag_hashes: None,
             c,
             sources: BTreeMap::new(),
             events: board.dependencies(c, &times)?,
@@ -305,8 +341,7 @@ impl<'a> Index<'a> {
     fn stale(&mut self, t: &Thread) -> Result<bool> {
         Ok(self.changed(t)? != (false, false))
     }
-    // The check follows directly linked settings, confirmed memories and explicit evidence.
-    fn signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
+    fn for_document(&mut self, id: &str) -> Result<&mut Self> {
         // Completion writes and project-wide queues use the same dependency
         // set as a subsequent single-document review, once per distinct route.
         if self.route.is_none() {
@@ -317,9 +352,38 @@ impl<'a> Index<'a> {
                         entry.insert(Self::routed(self.c, &json!({"routeId":route}))?)
                     }
                 };
-                return index.signature(b, id, excerpt);
+                return Ok(index);
             }
         }
+        Ok(self)
+    }
+
+    fn flag_dependency(&mut self, id: &str) -> Result<Option<String>> {
+        if self.source(id)?.flag_ids.is_empty() {
+            return Ok(None);
+        }
+        if self.flag_hashes.is_none() {
+            self.flag_hashes = Some(super::events::branches::flags::review_dependencies(
+                self.c,
+                &self.flag_selector,
+            )?);
+        }
+        let hashes = self.flag_hashes.as_ref().unwrap();
+        let keys = self.sources[id]
+            .as_ref()
+            .unwrap()
+            .flag_ids
+            .iter()
+            .map(|fid| (fid, hashes.get(fid)))
+            .collect::<Vec<_>>();
+        Ok(Some(doc::hash(&json!(keys))))
+    }
+
+    // The check follows directly linked settings, confirmed memories and explicit evidence.
+    fn signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
+        self.for_document(id)?.scoped_signature(b, id, excerpt)
+    }
+    fn scoped_signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
         let mut links = self.source(id)?.links.clone();
         links.insert(id.into());
         links.extend(
@@ -329,6 +393,9 @@ impl<'a> Index<'a> {
                 .filter_map(|t| t.evidence_id.clone()),
         );
         let mut deps = vec![json!(self.global)];
+        if let Some(flags) = self.flag_dependency(id)? {
+            deps.push(json!(flags));
+        }
         if let Some(time) = self.times.fingerprint(
             self.c,
             id,
@@ -656,8 +723,17 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     }
     let mut seen = BTreeSet::new();
     let mut omitted = 0;
-    // A page already marked unchecked/recheck can still have a new
-    // inherited time, even when the body revision is unchanged.
+    // Another chapter can change inherited time or Flag matches while the
+    // body revision and its unchecked/recheck status both remain unchanged.
+    let mut flag_keys = vec![];
+    for (id, _) in queue.iter().skip(offset).take(count) {
+        if index.source(id)?.flag_ids.is_empty() {
+            continue;
+        }
+        if let Some(key) = index.for_document(id)?.flag_dependency(id)? {
+            flag_keys.push((id, key));
+        }
+    }
     let time_keys = queue
         .iter()
         .skip(offset)
@@ -669,7 +745,11 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
             )
         })
         .collect::<Vec<_>>();
-    let signature = doc::hash(&json!([&queue, selection, &details, time_keys]));
+    let signature = if flag_keys.is_empty() {
+        doc::hash(&json!([&queue, selection, &details, time_keys]))
+    } else {
+        doc::hash(&json!([&queue, selection, &details, time_keys, flag_keys]))
+    };
     for (key, item) in details {
         if !seen.insert(item.to_string()) {
             continue;
@@ -851,6 +931,8 @@ fn decide(c: &Connection, b: &mut Board, a: &Value) -> Result<()> {
 fn view(c: &Connection, b: &Board) -> Result<Value> {
     let mut index = Index {
         route: None,
+        flag_selector: Value::Null,
+        flag_hashes: None,
         scoped: BTreeMap::new(),
         c,
         sources: BTreeMap::new(),

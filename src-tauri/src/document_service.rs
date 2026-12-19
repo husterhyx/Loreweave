@@ -66,6 +66,10 @@ pub fn references(content: &str) -> BTreeSet<String> {
 }
 pub fn text(v: &Value) -> String {
     let mut s = v["text"].as_str().unwrap_or("").to_string();
+    if v["type"] == "flagPlan" && v["attrs"]["secretId"].as_str().unwrap_or_default().is_empty() {
+        s.push_str(v["attrs"]["title"].as_str().unwrap_or_default());
+        s.push_str(v["attrs"]["note"].as_str().unwrap_or_default());
+    }
     if v["type"] == "flagToken" {
         s.push_str(v["attrs"]["title"].as_str().unwrap_or("Flag"));
     }
@@ -129,6 +133,7 @@ pub fn validate(
                     | "orderedList"
                     | "codeBlock"
                     | "horizontalRule"
+                    | "flagPlan"
                     | "image"
             ),
             "paragraph" | "heading" | "callout" => inline,

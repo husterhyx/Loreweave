@@ -447,6 +447,8 @@ fn materialize() -> Result<()> {
             }
             tx.execute("INSERT INTO documents(id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,datetime(?9 / 1000,'unixepoch'))",params![e.id,unique_title(e,&mut document_names),e.payload["kind"].as_str(),e.payload["icon"].as_str().unwrap_or("file-text"),e.payload["iconColor"].as_str().unwrap_or("#d7d4dc"),e.payload["content"].as_str().unwrap_or(""),e.payload["directoryId"].as_str(),e.payload["sortOrder"].as_i64().unwrap_or(0),e.version.modified_ms]).map_err(err)?;
         }
+        // The table was emptied and rebuilt. Only now are absent IDs deletions.
+        crate::mcp_service::reviews::prune_checks(&tx)?;
         for e in docs.iter() {
             for id in references(e.payload["content"].as_str().unwrap_or("")) {
                 if docs.iter().any(|d| d.id == id) {

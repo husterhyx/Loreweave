@@ -7,6 +7,7 @@ import { SettingHistoryDialog } from "../src/components/SettingCard";
 import { useStoryTime } from "../src/components/StoryTime";
 import { blank, timelineApi, type Board } from "../src/lib/timeline";
 import * as branches from "../src/lib/branches";
+import * as projectApi from "../src/lib/project-api";
 import { emptyWorld } from "../src/lib/relations";
 import type { ProjectDocument } from "../src/lib/project-api";
 
@@ -25,8 +26,6 @@ function editorProps(): ComponentProps<typeof RichEditor> {
     referenceTargets: [],
     linkTargets: [],
     flagPreviewTargets: [],
-    flagInsertRequest: null,
-    onFlagInserted: vi.fn(),
     imageInsertRequest: null,
     onImageInserted: vi.fn(),
     onImageFiles: async () => [],
@@ -38,7 +37,6 @@ function editorProps(): ComponentProps<typeof RichEditor> {
     outlineFocusRequest: null,
     onOutlineFocused: vi.fn(),
     onOutlineActive: vi.fn(),
-    onRemoveFlagSetupAndPayoffs: () => null,
     onNavigate: vi.fn(),
     onChange: vi.fn(),
   };
@@ -304,4 +302,107 @@ it("previews three prior events and opens the clicked occurrence's complete hist
   } finally {
     load.mockRestore();
   }
+});
+
+function flagFixture() {
+  const token = (tokenId: string, phase: string, planId: string) => ({
+    type: "flagToken", attrs: { tokenId, phase, planId, title: "旧钥匙", targetId: "f" },
+  });
+  const book = { id: "f", title: "旧钥匙", content: JSON.stringify({type:"doc",content:[
+    {type:"paragraph",content:[{type:"text",text:"旧版构思摘要"}]},
+    ...[
+      {id:"one",phase:"setup",title:"没有房号"},
+      {id:"two",phase:"setup",title:"两道刻痕",note:"为什么偏偏是两道？"},
+      {id:"three",phase:"payoff",title:"确认归属",stage:true},
+    ].map(attrs => ({type:"flagPlan",attrs}))
+  ]})};
+  return {...editorProps(),flagContext:{projectId:"project",chapters:[{id:"end",title:"第六章"}],saved:1,previewLimit:80},
+    flagPreviewTargets:[book],content:JSON.stringify({type:"doc",content:[{type:"paragraph",content:[
+      token("x","setup","one"), token("y","setup","two"), token("z","payoff","three"), token("w","setup","deleted"),
+      {type:"text",text:"老标记",marks:[{type:"flagReference",attrs:{targetId:"f"}}]}
+    ]}]})};
+}
+
+it("shows the hovered plan and its two reading horizons, keeping click navigation and preview clean",async()=>{
+  const props=flagFixture();
+  const invoke=vi.spyOn(projectApi,"invoke").mockResolvedValueOnce({here:"open",end:"resolved",recoveredIn:"end",routeName:"灯火长明"})
+    .mockResolvedValueOnce({here:"open",end:"deferred",routeName:"留宿不追问"})
+    .mockResolvedValueOnce({here:"stage",end:"stage",targets:[{key:"one"},{key:"two"}]});
+  try{
+    const view=render(<RichEditor {...props}/>);
+    await waitFor(()=>expect(view.container.querySelectorAll("[data-flag-token]")).toHaveLength(4));
+    const [first,second,last]=view.container.querySelectorAll("[data-flag-token]");
+    expect(first.getAttribute("title")).toBe("");
+    fireEvent.mouseMove(first);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await screen.findByText("已回收 · 第六章");
+    expect(screen.getByRole("tooltip").textContent).toContain("没有房号");
+    expect(screen.getByRole("tooltip").textContent).toContain("读到此处待交代");
+    expect(screen.getByRole("tooltip").textContent).not.toContain("旧版构思摘要");
+    expect(invoke).toHaveBeenCalledWith("flag_report",{projectId:"project",request:{documentId:"f",hover:{
+      documentId:"document",tokenId:"x",content:props.content}}});
+    fireEvent.mouseMove(first,{clientX:10});
+    fireEvent.mouseMove(second);
+    await screen.findByText("有意留白");
+    expect(screen.getByRole("tooltip").textContent).toContain("为什么偏偏是两道？");
+    expect(screen.getByRole("tooltip").textContent).not.toContain("第六章");
+    fireEvent.mouseMove(last);
+    await screen.findByText("没有房号、两道刻痕");
+    expect(screen.getByRole("tooltip").textContent).toContain("阶段回收");
+    expect(screen.getByRole("tooltip").querySelector("button")).toBeNull();
+    fireEvent.mouseMove(first);
+    await screen.findByText("已回收 · 第六章");
+    expect(invoke).toHaveBeenCalledTimes(3);
+    fireEvent.click(first);
+    expect(props.onNavigate).toHaveBeenCalledWith("f");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    view.rerender(<RichEditor {...props} preview/>);
+    fireEvent.mouseMove(first);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(props.onChange).not.toHaveBeenCalled();
+  } finally {invoke.mockRestore()}
+});
+
+it("ignores stale card responses, warns on invalid plans and falls back to a short legacy preview",async()=>{
+  const props=flagFixture();
+  let reply!:(value:unknown)=>void;
+  const invoke=vi.spyOn(projectApi,"invoke").mockReturnValueOnce(new Promise(resolve=>{reply=resolve}))
+    .mockResolvedValueOnce({here:"open",end:"mixed"});
+  try{
+    const view=render(<RichEditor {...props}/>);
+    await waitFor(()=>expect(view.container.querySelector("[data-flag-reference]")).toBeTruthy());
+    const [first,second,,missing]=view.container.querySelectorAll("[data-flag-token]");
+    fireEvent.mouseMove(first);
+    await waitFor(()=>expect(invoke).toHaveBeenCalledTimes(1));
+    fireEvent.mouseMove(second);
+    await screen.findByText("因路线而异");
+    await act(async()=>reply({here:"open",end:"resolved",recoveredIn:"end"}));
+    expect(screen.getByRole("tooltip").textContent).not.toContain("第六章");
+    fireEvent.mouseMove(missing);
+    expect(screen.getByRole("tooltip").textContent).toContain("待核对");
+    expect(screen.getByRole("tooltip").textContent).not.toContain("旧版构思");
+    fireEvent.mouseMove(view.container.querySelector("[data-flag-reference]")!);
+    expect(screen.getByRole("tooltip").textContent).toContain("旧版构思摘要");
+    fireEvent.wheel(window);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  } finally {invoke.mockRestore()}
+});
+
+it.each(["Backspace", "Delete"])("%s removes one setup and undo restores its original identity",async key=>{
+  const props=editorProps();
+  let editor: import("@tiptap/core").Editor | null=null;
+  const token=(id:string,phase:string)=>({type:"flagToken",attrs:{targetId:"flag",tokenId:id,phase,title:"旧钥匙"}});
+  const body=JSON.stringify({type:"doc",content:[{type:"paragraph",content:[
+    {type:"text",text:"甲"},token("a","setup"),token("b","payoff"),{type:"text",text:"乙"}
+  ]}]});
+  const view=render(<RichEditor {...props} content={body} attachFlag={e=>{editor=e}}/>);
+  await waitFor(()=>expect(editor).toBeTruthy());
+  const ids=()=>Array.from(view.container.querySelectorAll("[data-flag-token-id]")).map(n=>n.getAttribute("data-flag-token-id"));
+  expect(ids()).toEqual(["a","b"]);
+  act(()=>{editor!.commands.setTextSelection(key==="Delete"?2:3)});
+  fireEvent.keyDown(view.container.querySelector(".tiptap")!,{key});
+  expect(ids()).toEqual(["b"]);
+  act(()=>{editor!.commands.undo()});
+  expect(ids()).toEqual(["a","b"]);
 });

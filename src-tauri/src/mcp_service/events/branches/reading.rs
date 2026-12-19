@@ -15,11 +15,15 @@ pub(super) struct Page {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Reading {
+    #[serde(skip)]
+    pub(super) flags: Vec<flags::Hit>,
+    #[serde(skip)]
+    pub(super) uncertain_flags: bool,
     pages: Vec<Page>,
     trail: Vec<Decision>,
-    prompt: Option<Value>,
-    warnings: Vec<String>,
-    problem: Option<Value>,
+    pub(super) prompt: Option<Value>,
+    pub(super) warnings: Vec<String>,
+    pub(super) problem: Option<Value>,
     matches: Vec<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
@@ -32,7 +36,7 @@ struct Decision {
 fn string_at<'a>(a: &'a Value, key: &str) -> &'a str {
     a[key].as_str().unwrap_or("")
 }
-fn scope(attrs: &Value) -> Value {
+pub(super) fn scope(attrs: &Value) -> Value {
     if attrs["storyScope"].is_object() {
         return attrs["storyScope"].clone();
     }
@@ -326,7 +330,13 @@ impl Reader<'_> {
             return None;
         }
         if !self.visible(&s) {
+            if s["kind"] == "pending" && kind == "flagToken" {
+                self.result.uncertain_flags = true;
+            }
             return None;
+        }
+        if !self.prior {
+            flags::collect(n, &self.doc_id, &mut self.result.flags);
         }
         if kind == "storyCue" {
             return self.cue(attrs);
@@ -357,6 +367,18 @@ pub(super) fn project(
     b: &Board,
     a: &Value,
     author: bool,
+) -> Result<(Run, Option<String>, Reading)> {
+    project_with_draft(c, b, a, author, None)
+}
+
+// The author card follows the same cues, jumps and scope rules as the reader.
+// A draft is supplied only by the editor, never by MCP or an ordinary preview.
+pub(super) fn project_with_draft(
+    c: &Connection,
+    b: &Board,
+    a: &Value,
+    author: bool,
+    draft: Option<(&str, &Value)>,
 ) -> Result<(Run, Option<String>, Reading)> {
     let config = &a["reading"];
     let trial = match string_at(config, "mode") {
@@ -424,35 +446,62 @@ pub(super) fn project(
                 reader.jump = None;
             }
         }
-        let title: String = row.get(1).map_err(err)?;
-        let raw: String = row.get(2).map_err(err)?;
+        let reached = reader.jump_from != id && target.as_ref() == Some(&id);
+        let saved;
+        let doc = if let Some((_, body)) = draft.filter(|(did, _)| *did == id) {
+            body
+        } else {
+            let raw: String = row.get(2).map_err(err)?;
+            // Unmarked prose cannot affect a hover unless it is a jump target.
+            if draft.is_some()
+                && !reached
+                && !raw.contains("flagToken")
+                && !raw.contains("flagReference")
+                && !raw.contains("storyCue")
+            {
+                continue;
+            }
+            saved = doc::parse(&raw);
+            &saved
+        };
         reader.doc_id = id.clone();
-        let doc = doc::parse(&raw);
         // Earlier chapters supply inherited time, but jumping to a chapter
         // cannot be used to read text behind an unanswered decision.
-        let filtered = reader.filter(&doc, &Value::Null);
+        let mut first_hit = reader.result.flags.len();
+        let filtered = reader.filter(doc, &Value::Null);
         if !reader.prior {
             reader.seeding = false;
         }
-        let reached = reader.jump_from != id && target.as_ref() == Some(&id);
-        if let Some(page) = filtered {
-            let mut text = String::new();
-            crate::mcp_service::reads::render(&page, 0, &mut text, &mut vec![], false);
-            if !text.trim().is_empty() {
-                reader.result.pages.push(Page {
-                    id: id.clone(),
-                    title,
-                    content: page.to_string(),
-                    text,
-                    prior: reader.prior,
-                });
+        if draft.is_none() || reached {
+            if let Some(page) = filtered {
+                if a["includeExcerpts"] == true && first_hit < reader.result.flags.len() {
+                    flags::excerpts(&page, &mut reader.result.flags, &mut first_hit);
+                }
+                let mut text = String::new();
+                crate::mcp_service::reads::render(
+                    &page,
+                    0,
+                    &mut text,
+                    &mut vec![],
+                    crate::mcp_service::reads::RenderMode::Reading,
+                );
+                if !text.trim().is_empty() && draft.is_none() {
+                    reader.result.pages.push(Page {
+                        id: id.clone(),
+                        title: row.get(1).map_err(err)?,
+                        content: page.to_string(),
+                        text,
+                        prior: reader.prior,
+                    });
+                } else if text.trim().is_empty() && reached && !reader.stopped() {
+                    reader.result.problem = Some(
+                        json!({"documentId":reader.jump_from,"message":"跳转目标没有可读内容"}),
+                    );
+                }
             } else if reached && !reader.stopped() {
                 reader.result.problem =
-                    Some(json!({"documentId":reader.jump_from,"message":"跳转目标没有可读内容"}));
+                    Some(json!({"documentId":reader.jump_from,"message":"跳转目标在此路线不可见"}));
             }
-        } else if reached && !reader.stopped() {
-            reader.result.problem =
-                Some(json!({"documentId":reader.jump_from,"message":"跳转目标在此路线不可见"}));
         }
         target = reader.jump.as_ref().map(|(id, _)| id.clone());
         if reader
@@ -627,6 +676,144 @@ mod tests {
     }
     fn run(db: &Connection, b: &Board, args: Value) -> Reading {
         project(db, b, &args, true).unwrap().2
+    }
+    #[test]
+    fn flag_hover_reads_local_scope_live_draft_and_both_horizons() {
+        let (db, b) = fixture();
+        let plans = json!({"type":"doc","content":[
+            {"type":"flagPlan","attrs":{"id":"cuts","phase":"setup","leaves":[{"routeId":"cold","reason":"留给读者"}]}},
+            {"type":"flagPlan","attrs":{"id":"room","phase":"payoff","setupIds":["cuts"]}}
+        ]});
+        db.execute(
+            "INSERT INTO documents VALUES('f','旧钥匙',?1,'flag',NULL,0)",
+            [plans.to_string()],
+        )
+        .unwrap();
+        chapter(&db, "01", "cold", json!([{"type":"text","text":"旧稿"}]));
+        let marker = |id: &str, phase: &str, plan: &str| json!({"type":"flagToken","attrs":{"targetId":"f","tokenId":id,"phase":phase,"planId":plan}});
+        chapter(&db, "02", "warm", json!([marker("z", "payoff", "room")]));
+        let setup = marker("x", "setup", "cuts");
+        let mut stage = marker("p", "payoff", "room");
+        stage["attrs"]["stage"] = json!(true);
+        let mut body =
+            json!({"type":"doc","content":[{"type":"paragraph","content":[setup,stage]}]});
+        let read = |body: &Value, token: &str| {
+            flags::hover::read(
+                &db,
+                &b,
+                "f",
+                &json!({"content":body.to_string(),"documentId":"01","tokenId":token}),
+            )
+            .unwrap()
+        };
+        let shared = read(&body, "x");
+        assert_eq!(shared["here"], "open", "{shared}");
+        assert_eq!(shared["end"], "mixed");
+        assert!(shared["recoveredIn"].is_null());
+        body["attrs"] = json!({"routeId":"cold"});
+        let cold = read(&body, "x");
+        assert_eq!(cold["end"], "deferred");
+        assert_eq!(cold["routeName"], "雪夜归途");
+        body["content"][0]["content"][0]["marks"] =
+            json!([{"type":"storyRoute","attrs":{"routeId":"warm"}}]);
+        let warm = read(&body, "x");
+        assert_eq!(warm["routeName"], "灯火长明");
+        assert_eq!(warm["end"], "resolved");
+        assert_eq!(warm["recoveredIn"], "02");
+        assert!(read(&body, "p")["issue"].is_string());
+        body["attrs"] = json!({"routeId":"warm"});
+        let response = read(&body, "p");
+        assert_eq!(response["here"], "stage");
+        assert_eq!(response["targets"][0]["key"], "cuts");
+        assert_eq!(response["end"], "resolved");
+        let raw: String = db
+            .query_row("SELECT content FROM documents WHERE id='01'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(raw.contains("旧稿"));
+    }
+
+    #[test]
+    fn flag_hover_excludes_skipped_markers_and_reports_broken_bindings() {
+        let (db, b) = fixture();
+        db.execute(
+            "INSERT INTO documents VALUES('f','钥匙','{}','flag',NULL,0)",
+            [],
+        )
+        .unwrap();
+        chapter(&db, "01", "", json!([]));
+        let setup =
+            json!({"type":"flagToken","attrs":{"targetId":"f","tokenId":"a","phase":"setup"}});
+        let payoff = json!({"type":"flagToken","attrs":{"targetId":"f","tokenId":"p","phase":"payoff","setupIds":["a"]}});
+        let read = |b: &Board, children: Value, token: &str| {
+            let body = json!({"type":"doc","content":[{"type":"paragraph","content":children}]});
+            flags::hover::read(
+                &db,
+                b,
+                "f",
+                &json!({"content":body.to_string(),"documentId":"01","tokenId":token}),
+            )
+            .unwrap()
+        };
+        let jump = cue(json!({"yes":{"documentId":"01","pointId":"finish"}}));
+        let point = json!({"type":"storyCue","attrs":{"kind":"point","id":"finish"}});
+        let skipped = json!([jump, setup, point, payoff]);
+        let reached = read(&b, skipped.clone(), "a");
+        assert_eq!(reached["routeName"], "雪夜归途");
+        assert_eq!(reached["end"], "resolved");
+        assert_eq!(read(&b, skipped, "p")["here"], "mixed");
+        let linear = Board::default();
+        let ordinary = read(&linear, json!([setup, payoff]), "a");
+        assert_eq!(ordinary["routeName"], "全篇");
+        assert_eq!(ordinary["here"], "open");
+        assert_eq!(ordinary["end"], "resolved");
+        let broken = read(&linear, json!([payoff]), "p");
+        assert_eq!(broken["issue"], "对应的铺垫尚未出现或已失效");
+        assert!(broken["here"].is_null());
+        assert!(read(&linear, json!([setup, setup]), "a")["issue"].is_string());
+    }
+
+    #[test]
+    fn flags_follow_repeated_choices_jump_local_scope_and_start() {
+        let (db, b) = fixture();
+        let token = |id: &str| json!({"type":"flagToken","attrs":{"targetId":"flag","tokenId":id,"phase":"setup","title":"钥匙"}});
+        let mut cold = token("cold");
+        cold["marks"] = json!([{"type":"storyRoute","attrs":{"routeId":"cold"}}]);
+        let mut repeat = cue(json!({"yes":{"documentId":"a","pointId":"after"}}));
+        repeat["attrs"]["id"] = json!("ask2");
+        chapter(
+            &db,
+            "a",
+            "",
+            json!([token("shared"),cue(json!({})),cold,repeat,token("skipped"),
+            {"type":"storyCue","attrs":{"id":"after","kind":"point"}},token("after")]),
+        );
+        chapter(&db, "b", "", json!([token("last")]));
+        for (args, expected) in [
+            (json!({"reading":{"mode":"trial"}}), vec!["shared"]),
+            (
+                json!({"reading":{"mode":"trial"},"choices":{"door":"yes"}}),
+                vec!["shared", "after", "last"],
+            ),
+            (
+                json!({"reading":{"mode":"preview"},"routeId":"cold"}),
+                vec!["shared", "cold", "skipped", "after", "last"],
+            ),
+            (
+                json!({"reading":{"mode":"trial","startId":"b"},"trail":[],"seed":"cold"}),
+                vec!["last"],
+            ),
+        ] {
+            let hits = json!(run(&db, &b, args.clone()).flags);
+            let keys = hits
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["tokenId"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(keys, expected, "{args}");
+        }
     }
     #[test]
     fn mixed_paragraph_rewind_and_local_overrides() {
@@ -815,5 +1002,26 @@ mod tests {
         assert_eq!(read(&db, &b, &req).unwrap()["unchanged"], true);
         req["routeId"] = json!("warm");
         assert_eq!(read(&db, &b, &req).unwrap()["visible"], false);
+    }
+
+    #[test]
+    fn flag_regression_reader_omits_marker_titles_but_keeps_prose_and_hits() {
+        let (db, b) = fixture();
+        chapter(
+            &db,
+            "a",
+            "",
+            json!([
+                {"type":"text","text":"旅客递来"},
+                {"type":"flagToken","attrs":{"targetId":"f","title":"失踪的女儿","tokenId":"a","phase":"setup"}},
+                {"type":"text","text":"钥匙。","marks":[{"type":"flagReference","attrs":{"targetId":"f"}}]}
+            ]),
+        );
+        for mode in ["preview", "trial"] {
+            let args = json!({"reading":{"mode":mode,"documentId":"a"}});
+            let r = read(&db, &b, &args).unwrap();
+            assert_eq!(r["text"], "旅客递来钥匙。");
+            assert_eq!(run(&db, &b, args).flags.len(), 2);
+        }
     }
 }

@@ -1,10 +1,5 @@
 import { Mark, Node, mergeAttributes } from "@tiptap/core";
 
-export type FlagTarget = {
-  id: string;
-  title: string;
-};
-
 type ContentNode = {
   type?: string;
   text?: string;
@@ -38,7 +33,7 @@ export const FlagReference = Mark.create({
     };
   },
   parseHTML() { return [{ tag: "span[data-flag-reference]" }]; },
-  renderHTML({ HTMLAttributes }) { return ["span", mergeAttributes(HTMLAttributes, { "data-flag-reference": "", class: "flag-reference is-legacy" }), 0]; },
+  renderHTML({ HTMLAttributes }) { return ["span", mergeAttributes(HTMLAttributes, { "data-flag-reference": "", title: "", class: "flag-reference is-legacy" }), 0]; },
 });
 
 export const FlagToken = Node.create({
@@ -56,6 +51,9 @@ export const FlagToken = Node.create({
         renderHTML: (attributes) =>
           attributes.targetId ? { "data-target-id": attributes.targetId } : {},
       },
+      planId: { default: null, parseHTML: el => el.dataset.planId ?? null, renderHTML: a => a.planId ? {"data-plan-id":a.planId}:{} },
+      setupIds: { default: null, parseHTML: el => { try { const ids=JSON.parse(el.dataset.setupIds??"null");return Array.isArray(ids)?ids:null } catch {return null} }, renderHTML:a=>a.setupIds ? {"data-setup-ids":JSON.stringify(a.setupIds)}:{} },
+      stage: { default: false, parseHTML:el=>el.dataset.stage==="true", renderHTML:a=>a.stage?{"data-stage":"true"}:{} },
       tokenId: {
         default: null,
         parseHTML: (element) => element.getAttribute("data-flag-token-id"),
@@ -83,9 +81,11 @@ export const FlagToken = Node.create({
       "span",
       mergeAttributes(HTMLAttributes, {
         "data-flag-token": "",
+        // Suppress a containing route's native tooltip over the Flag card.
+        title: "",
         class: `flag-reference is-${node.attrs.phase}`,
       }),
-      `⚑ ${node.attrs.phase === "payoff" ? "回收" : "铺垫"} · ${node.attrs.title}`,
+      `⚑ ${node.attrs.phase === "payoff" ? (node.attrs.stage?"阶段回收":"回收") : "铺垫"} · ${node.attrs.title}`,
     ];
   },
 });
@@ -181,24 +181,6 @@ export function renameFlagTokenTitles(content: string, flagId: string, title: st
         : node.attrs;
       const children = node.content?.map(transform);
       return { ...node, ...(attrs ? { attrs } : {}), ...(children ? { content: children } : {}) };
-    };
-    return JSON.stringify(transform(JSON.parse(content)));
-  } catch {
-    return content;
-  }
-}
-
-export function removeFlagSetupAndPayoffs(content: string, flagId: string, setupTokenId: string | null, removeFirstLegacySetup = false, removePayoffs = false): string {
-  try {
-    let removedLegacySetup = false;
-    const transform = (node: ContentNode): ContentNode | null => {
-      const isMatchingToken = node.type === "flagToken" && node.attrs?.targetId === flagId;
-      const removeLegacySetup = isMatchingToken && !setupTokenId && removeFirstLegacySetup && !removedLegacySetup && node.attrs?.phase !== "payoff";
-      if (removeLegacySetup) removedLegacySetup = true;
-      const matchesSpecificSetup = setupTokenId !== null && node.attrs?.tokenId === setupTokenId;
-      if (isMatchingToken && ((removePayoffs && node.attrs?.phase === "payoff") || matchesSpecificSetup || removeLegacySetup)) return null;
-      const children = node.content?.map(transform).filter((child): child is ContentNode => child !== null);
-      return { ...node, ...(children ? { content: children } : {}) };
     };
     return JSON.stringify(transform(JSON.parse(content)));
   } catch {

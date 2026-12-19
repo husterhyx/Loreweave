@@ -143,7 +143,7 @@ impl Mark {
 
 fn rendered(node: &Value) -> String {
     let mut text = String::new();
-    reads::render(node, 0, &mut text, &mut Vec::new(), false);
+    reads::render(node, 0, &mut text, &mut Vec::new(), reads::RenderMode::Text);
     text
 }
 

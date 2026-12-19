@@ -164,7 +164,7 @@ fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) 
 
 fn rendered(n: &Value) -> String {
     let mut text = String::new();
-    reads::render(n, 0, &mut text, &mut vec![], false);
+    reads::render(n, 0, &mut text, &mut vec![], reads::RenderMode::Text);
     text
 }
 fn collect(n: &Value, offset: &mut usize, out: &mut Vec<(usize, Value)>) {

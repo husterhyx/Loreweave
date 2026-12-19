@@ -565,6 +565,7 @@ pub fn delete_directory(project_id: String, directory_id: String) -> Result<(), 
     transaction.execute("DELETE FROM setting_profiles WHERE document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[&directory_id]).map_err(|e|e.to_string())?;
     transaction.execute("DELETE FROM documents WHERE directory_id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
     transaction.execute("DELETE FROM directories WHERE id = ?1", [&directory_id]).map_err(|error| error.to_string())?;
+    crate::mcp_service::reviews::prune_checks(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     cleanup_unused_image_assets(&project_id, &connection)?;
     Ok(())
@@ -671,6 +672,7 @@ pub fn delete_document(project_id: String, document_id: String) -> Result<(), St
     transaction.execute("DELETE FROM setting_profiles WHERE document_id=?1",[&document_id]).map_err(|e|e.to_string())?;
     let deleted = transaction.execute("DELETE FROM documents WHERE id = ?1", [&document_id]).map_err(|error| error.to_string())?;
     if deleted != 1 { return Err("Document not found".into()); }
+    crate::mcp_service::reviews::prune_checks(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     cleanup_unused_image_assets(&project_id, &connection)?;
     Ok(())
@@ -856,12 +858,19 @@ mod tests {
         move_document(project.id.clone(), body.id.clone(), Some(directory.id.clone())).unwrap();
         assert_eq!(list_directories(project.id.clone()).unwrap()[0].document_count, 2);
 
+        let mut flag=create_document(project.id.clone(),"旧钥匙".into(),"flag".into(),None).unwrap();
+        flag.content=serde_json::json!({"type":"doc","content":[{"type":"flagPlan","attrs":{
+            "id":"lines","phase":"setup","settingId":setting.id,"leaves":[{"routeId":"*","reason":"开放结局"}]
+        }}]}).to_string();
+        save_document(project.id.clone(),flag.clone()).unwrap();
         let backup_path = root.join("manual.loreweave");
         export_project(project.id.clone(), backup_path.to_string_lossy().to_string()).unwrap();
         assert!(backup_path.is_file());
         let restored = import_project(backup_path.to_string_lossy().to_string()).unwrap();
         assert_eq!(restored.name, "测试项目");
-        assert_eq!(list_documents(restored.id.clone()).unwrap().len(), 3);
+        assert_eq!(list_documents(restored.id.clone()).unwrap().len(), 4);
+        let restored_flag=list_documents(restored.id.clone()).unwrap().into_iter().find(|d|d.id==flag.id).unwrap();
+        assert_eq!(restored_flag.content,flag.content);
         let restored_setting=list_documents(restored.id.clone()).unwrap().into_iter().find(|d|d.id==setting.id).unwrap();
         assert_eq!(restored_setting.setting,setting.setting);
         assert_eq!(restored_setting.revision,setting.revision);
@@ -882,7 +891,7 @@ mod tests {
         assert_eq!(fs::read_dir(root.join(&project.id).join(AUTO_BACKUP_DIRECTORY)).unwrap().count(), 1);
 
         delete_directory(project.id.clone(), directory.id).unwrap();
-        assert_eq!(list_documents(project.id.clone()).unwrap().len(), 1);
+        assert_eq!(list_documents(project.id.clone()).unwrap().len(), 2);
         delete_project(project.id).unwrap();
         assert_eq!(list_projects().unwrap().len(), 1);
         delete_project(restored.id).unwrap();

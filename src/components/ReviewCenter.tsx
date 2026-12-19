@@ -1,3 +1,5 @@
+import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
+import { flagIssues } from "../lib/reviews";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -25,7 +27,7 @@ import {
 } from "../lib/reviews";
 import "../styles/reviews.css";
 
-const categories = { all: "全部提示", memory: "记忆待复核", reference: "失效引用", flag: "Flag 缺少标记" };
+const categories = { all: "全部提示", memory: "记忆待复核", reference: "失效引用", flag: "伏笔待核对" };
 type Model = ReturnType<typeof useReviews>;
 function localLabel(model: Model) {
   return model.enabled ? "本地检查 " + model.issues.length : "本地检查已关闭";
@@ -114,7 +116,7 @@ function LocalResults({
               ) : (
                 doc && (
                   <button className="review-outline" onClick={() => locate(doc.id)}>
-                    {n.category === "flag" ? "查看 Flag" : "查看文档"}
+                    {n.category === "flag" ? "查看伏笔" : "查看文档"}
                     <ChevronRight size={14} />
                   </button>
                 )
@@ -134,6 +136,7 @@ type Props = {
   selection?: string;
   reviewId?: string;
   local?: boolean;
+  routes?: { id: string; name: string }[];
   reviewMemory: (id: string) => void;
   model: ReturnType<typeof useReviews>;
   ready: () => boolean;
@@ -192,6 +195,7 @@ export default function ReviewCenter({
   selection,
   reviewId,
   local,
+  routes,
   reviewMemory,
   model,
   ready,
@@ -203,6 +207,28 @@ export default function ReviewCenter({
   const modal = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState(local ? "local" : selection ? "new" : "list");
   const [category, setCategory] = useState<keyof typeof categories>("all");
+  const [route, setRoute] = useState("");
+  const [routeIssues, checked] = useState<Notice[]>();
+  const [routeError, failed] = useState("");
+  useEffect(() => {
+    checked(undefined);
+    failed("");
+    if (!route || !model.enabled) return;
+    let live = true;
+    void flagReport(projectId, { routeId: route })
+      .then((data) => {
+        if (live) {
+          checked(flagIssues(data));
+          if (data.incomplete) failed("部分选择或条件尚未确定，暂不能判断整条路线。");
+        }
+      })
+      .catch((e) => {
+        if (live) failed(String(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [route, projectId, model.enabled, model.issues]);
   const [filter, setFilter] = useState("");
   const [current, setCurrent] = useState(false);
   const [selected, setSelected] = useState(reviewId);
@@ -384,7 +410,11 @@ export default function ReviewCenter({
             <strong>本地检查</strong>
             {(Object.keys(categories) as (keyof typeof categories)[]).map((key) => {
               const count =
-                key === "all" ? model.issues.length : model.issues.filter((n) => n.category === key).length;
+                key === "all"
+                  ? model.issues.length
+                  : key === "flag" && category === "flag" && route
+                    ? (routeIssues?.length ?? "…")
+                    : model.issues.filter((n) => n.category === key).length;
               return (
                 <button key={key} aria-pressed={category === key} onClick={() => setCategory(key)}>
                   {categories[key]}
@@ -581,13 +611,40 @@ export default function ReviewCenter({
             </>
           )}
           {tab === "local" && (
-            <LocalResults
-              issues={model.issues.filter((n) => category === "all" || n.category === category)}
-              enabled={model.enabled}
-              documents={documents}
-              locate={locate}
-              reviewMemory={reviewMemory}
-            />
+            <>
+              {model.enabled && category === "flag" && !!routes?.length && (
+                <label className="fp">
+                  核对伏笔的阅读路线
+                  <select value={route} onChange={(e) => setRoute(e.target.value)}>
+                    <option value="">全稿标记检查</option>
+                    {routes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {category === "flag" && routeError && <p role="alert">{routeError}</p>}
+              {model.enabled && category === "flag" && route && !routeIssues ? (
+                !routeError && <small>正在核对…</small>
+              ) : (
+                <LocalResults
+                  issues={
+                    category === "flag" && route && routeIssues
+                      ? routeIssues
+                      : model.issues.filter((n) => category === "all" || n.category === category)
+                  }
+                  enabled={model.enabled}
+                  documents={documents}
+                  locate={(id, excerpt) => {
+                    if (route && category === "flag") rememberFlagRoute(projectId, id, route);
+                    locate(id, excerpt);
+                  }}
+                  reviewMemory={reviewMemory}
+                />
+              )}
+            </>
           )}
           {tab === "compare" && document && (
             <>

@@ -268,3 +268,109 @@ fn time_is_body_only_even_for_setting_mode() {
     }
     assert!(single(&c, &json!({"documentId":"setting","mode":"setting"})).is_ok());
 }
+
+#[test]
+fn flag_fix_search_never_indexes_protected_payoffs_or_their_neighbors() {
+    let c = database();
+    insert(
+        &c,
+        "f",
+        json!([
+            {"type":"paragraph","content":[{"type":"text","text":"公开钥匙"}]},
+            {"type":"flagPlan","attrs":{"phase":"payoff","id":"ending","title":"秘密揭晓","note":"密信藏在桌下","setupIds":["known","lost"]}},
+            {"type":"flagPlan","attrs":{"phase":"setup","id":"lost","title":"失踪的女儿","secretId":"secret"}},
+            {"type":"flagPlan","attrs":{"phase":"setup","id":"known","title":"公开刻痕"}},
+            {"type":"flagPlan","attrs":{"phase":"payoff","id":"open","title":"正常回收","setupIds":["known"]}}
+        ]),
+    );
+    c.execute("UPDATE documents SET kind='flag' WHERE id='f'", [])
+        .unwrap();
+    for view in ["compact", "full"] {
+        let lookup =
+            |word: &str| search(&c, &json!({"kind":"flag","view":view,"query":word})).unwrap();
+        for word in ["公开钥匙", "公开刻痕", "正常回收", "标题f"] {
+            let row = lookup(word);
+            assert_eq!(row["total"], 1);
+            for private in ["秘密揭晓", "密信藏在桌下", "失踪的女儿"] {
+                assert!(!row.to_string().contains(private), "{row}");
+                assert_eq!(lookup(private)["total"], 0);
+            }
+        }
+    }
+    let compact = search(&c, &json!({"view":"compact","query":"公开刻痕"})).unwrap();
+    assert_eq!(compact["items"][0]["blockIndex"], 3);
+    for page in [
+        single(&c, &json!({"documentId":"f","mode":"text"})).unwrap(),
+        batch(&c, &json!({"documents":[{"documentId":"f"}],"mode":"text"})).unwrap(),
+    ] {
+        assert!(page.to_string().contains("正常回收"));
+        assert!(!page.to_string().contains("密信藏在桌下"));
+    }
+    let source = super::super::memory::Source::load(&c, "f")
+        .unwrap()
+        .unwrap();
+    assert!(!source.text.contains("秘密揭晓"));
+    assert!(source.text.contains("公开刻痕"));
+}
+
+#[test]
+fn flag_regression_semantic_includes_authored_links_and_respects_secrets() {
+    let c = database();
+    insert(
+        &c,
+        "f",
+        json!([
+            {"type":"flagPlan","attrs":{"id":"sensitive","phase":"setup","title":"真正身世","secretId":"secret"}},
+            {"type":"flagPlan","attrs":{"id":"public","phase":"setup","title":"铜铃"}},
+            {"type":"flagPlan","attrs":{"id":"end","phase":"payoff","setupIds":["sensitive"]}}
+        ]),
+    );
+    c.execute("UPDATE documents SET kind='flag' WHERE id='f'", [])
+        .unwrap();
+    insert(
+        &c,
+        "ch",
+        json!([{"type":"paragraph","content":[
+            {"type":"flagToken","attrs":{"tokenId":"a","targetId":"f","phase":"payoff","planId":"c","setupIds":["public"],"stage":true}},
+            {"type":"flagToken","attrs":{"tokenId":"b","targetId":"f","phase":"payoff","setupIds":[],"stage":false}},
+            {"type":"flagToken","attrs":{"tokenId":"d","targetId":"f","phase":"payoff","planId":"end","setupIds":["sensitive"]}},
+            {"type":"text","text":"旧标记","marks":[{"type":"flagReference","attrs":{"tokenId":"e","targetId":"f","phase":"setup","planId":"sensitive"}}]}
+        ]}]),
+    );
+    let body = single(&c, &json!({"documentId":"ch","mode":"semantic"})).unwrap();
+    assert_eq!(body["refs"][0]["planId"], "c");
+    assert_eq!(body["refs"][0]["setupIds"], json!(["public"]));
+    assert_eq!(body["refs"][0]["stage"], true);
+    assert_eq!(body["refs"][1]["stage"], false);
+    assert_eq!(body["refs"][1]["setupIds"], json!([]));
+    assert!(body["refs"][2].get("planId").is_none());
+    assert!(body["refs"][3].get("planId").is_none());
+    assert!(!body.to_string().contains("sensitive"));
+    for allowed in [false, true] {
+        let list = batch(
+            &c,
+            &json!({"documents":[{"documentId":"f"},{"documentId":"ch"}],"includeSecrets":allowed}),
+        )
+        .unwrap();
+        assert_eq!(list.to_string().contains("真正身世"), allowed);
+        assert_eq!(list.to_string().contains("sensitive"), allowed);
+        assert_eq!(list["items"][1]["refs"][0]["planId"], "c");
+    }
+    for mode in ["full", "semantic"] {
+        let public = single(&c, &json!({"documentId":"f","mode":mode}))
+            .unwrap()
+            .to_string();
+        assert!(!public.contains("真正身世") && !public.contains("sensitive"));
+        assert!(public.contains("铜铃"));
+        let full = single(
+            &c,
+            &json!({"documentId":"f","mode":mode,"includeSecrets":true}),
+        )
+        .unwrap();
+        assert!(full.to_string().contains("真正身世"));
+        if mode == "semantic" {
+            assert_eq!(full["refs"][0]["flagPlan"]["secretId"], "secret");
+            assert!(full["blocks"][0].as_str().unwrap().contains("真正身世"));
+        }
+    }
+}

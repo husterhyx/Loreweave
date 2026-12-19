@@ -91,7 +91,8 @@ import {
 import RichEditor from "../components/RichEditor";
 import { countReferenceOccurrences, extractReferenceIds, removeDocumentReferences } from "../components/DocumentReference";
 import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds, removeManualDocumentLinks } from "../components/ManualLink";
-import { extractFlagReferenceContexts, extractFlagReferences, removeFlagReferences, removeFlagSetupAndPayoffs, renameFlagTokenTitles } from "../components/FlagReference";
+import { FlagInspector } from "../components/FlagInspector";
+import { removeFlagReferences, renameFlagTokenTitles } from "../components/FlagReference";
 import { compareVersions, documentCharacterCount, documentOutline, documentPreviewPayload, documentSearchText, searchSnippet, type OutlineItem, type PreviewPayload, type PreviewPart } from "../lib/content-utils";
 import {
   projectApi,
@@ -110,7 +111,7 @@ const kinds: { value: DocumentKind; label: string }[] = [
   { value: "setting", label: "设定" },
   { value: "body", label: "正文" },
   { value: "note", label: "补充说明" },
-  { value: "flag", label: "Flag" },
+  { value: "flag", label: "伏笔（Flag）" },
 ];
 const fonts = [
   { value: "default", label: "默认字体" },
@@ -126,7 +127,7 @@ const iconChoices: { value: string; label: string; Icon: LucideIcon }[] = [
   { value: "file-text", label: "文档", Icon: FileText },
   { value: "notebook-pen", label: "笔记", Icon: NotebookPen },
   { value: "scroll-text", label: "卷轴", Icon: ScrollText },
-  { value: "flag", label: "Flag", Icon: Flag },
+  { value: "flag", label: "伏笔（Flag）", Icon: Flag },
   { value: "book-open", label: "书籍", Icon: BookOpen },
   { value: "library", label: "图书馆", Icon: LibraryBig },
   { value: "clock", label: "时钟 时间", Icon: Clock },
@@ -349,9 +350,6 @@ function SearchHighlight({ text, query }: { text: string; query: string }) {
   return <>{parts}</>;
 }
 
-function FlagUsageCounts({ setup, payoff }: { setup: number; payoff: number }) {
-  return <small className="flag-usage-counts"><i className="is-setup">铺垫 {setup}</i><span>·</span><i className="is-payoff">回收 {payoff}</i></small>;
-}
 function displayUpdatedAt(updatedAt: string) {
   if (!updatedAt || updatedAt === "刚刚") return "刚刚";
   const date = new Date(`${updatedAt.replace(" ", "T").replace(/Z$/, "")}Z`);
@@ -379,10 +377,7 @@ export default function App() {
   const [projectPickerQuery, setProjectPickerQuery] = useState("");
   const [welcomeProjectQuery, setWelcomeProjectQuery] = useState("");
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [flagPickerOpen, setFlagPickerOpen] = useState(false);
-  const [selectedFlagTargetId, setSelectedFlagTargetId] = useState<string | null>(null);
-  const [flagInsertRequest, setFlagInsertRequest] = useState<{ id: number; target: { id: string; title: string }; phase: "setup" | "payoff" } | null>(null);
-  const [flagInsertSequence, setFlagInsertSequence] = useState(0);
+  const [flagEditor,attachFlag]=useState<import("@tiptap/core").Editor|null>(null);
   const [imagePickerOpen, setImagePickerOpen] = useState(false);
   const [imageMode, setImageMode] = useState<"local" | "url">("local");
   const [imageUrl, setImageUrl] = useState("");
@@ -696,7 +691,6 @@ export default function App() {
   const [renameDocumentError, setRenameDocumentError] = useState("");
   const [backlinks, setBacklinks] = useState<Backlink[]>([]);
   const [referenceRevision, setReferenceRevision] = useState(0);
-  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current());
   const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
   const active = documents.find((document) => document.id === activeId) ?? null;
   const welcomeProjectMatches = useMemo(() => {
@@ -717,6 +711,7 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
+  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments);
   const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
@@ -770,41 +765,9 @@ export default function App() {
     [documents, activeId, referencePreviewCharacterLimit],
   );
   const flagTargets = useMemo(
-    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId, referencePreviewCharacterLimit],
+    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId),
+    [documents, activeId],
   );
-  const flagUsage = useMemo(() => {
-    const usage = new Map<string, { count: number; setupCount: number; payoffCount: number; sources: { document: ProjectDocument; occurrences: ({ targetId: string; phase: "setup" | "payoff"; tokenId: string | null; context: string })[] }[] }>();
-    documents.filter((document) => document.kind !== "flag").forEach((document) => {
-      const contexts = new Map(extractFlagReferenceContexts(document.content, referencePreviewCharacterLimit).filter((occurrence) => occurrence.tokenId).map((occurrence) => [occurrence.tokenId!, occurrence.context]));
-      const byFlag = new Map<string, { targetId: string; phase: "setup" | "payoff"; tokenId: string | null; context: string }[]>();
-      extractFlagReferences(document.content).forEach((reference) => {
-        const occurrence = { ...reference, context: reference.tokenId ? contexts.get(reference.tokenId) ?? "所在段落" : "所在段落" };
-        const items = byFlag.get(occurrence.targetId) ?? [];
-        items.push(occurrence);
-        byFlag.set(occurrence.targetId, items);
-      });
-      byFlag.forEach((occurrences, flagId) => {
-        const current = usage.get(flagId) ?? { count: 0, setupCount: 0, payoffCount: 0, sources: [] };
-        current.count += occurrences.length;
-        current.setupCount += occurrences.filter((occurrence) => occurrence.phase === "setup").length;
-        current.payoffCount += occurrences.filter((occurrence) => occurrence.phase === "payoff").length;
-        current.sources.push({ document, occurrences });
-        usage.set(flagId, current);
-      });
-    });
-    return usage;
-  }, [documents, referencePreviewCharacterLimit]);
-  const activeFlagUsage = active?.kind === "flag" ? flagUsage.get(active.id) ?? { count: 0, setupCount: 0, payoffCount: 0, sources: [] } : null;
-  const flagPickerTargets = useMemo(
-    () => flagTargets.map((target) => { const usage = flagUsage.get(target.id); return { ...target, setupCount: usage?.setupCount ?? 0, payoffCount: usage?.payoffCount ?? 0, isComplete: Boolean(usage?.setupCount && usage?.payoffCount) }; }).sort((left, right) => Number(left.isComplete) - Number(right.isComplete)),
-    [flagTargets, flagUsage],
-  );
-  const selectedFlagTarget = flagPickerTargets.find((target) => target.id === selectedFlagTargetId) ?? null;
-  const activeBodyFlags = useMemo(() => {
-    if (active?.kind !== "body") return [];
-    return extractFlagReferences(active.content).map((occurrence) => ({ target: documents.find((document) => document.id === occurrence.targetId), occurrence })).filter((item): item is { target: ProjectDocument; occurrence: { targetId: string; phase: "setup" | "payoff"; tokenId: string | null } } => Boolean(item.target));
-  }, [active, documents]);
   const activeBodyLinks = useMemo(() => {
     if (active?.kind !== "body") return [];
     const linkedIds = new Set([...extractReferenceIds(active.content), ...extractManualDocumentLinkIds(active.content)]);
@@ -831,7 +794,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setPreferencesOpen(false); setFlagPickerOpen(false); setSelectedFlagTargetId(null); setImagePickerOpen(false); };
+    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setPreferencesOpen(false); setImagePickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
@@ -1587,13 +1550,6 @@ export default function App() {
     );
     scheduleSave(next);
   }
-  function insertFlagAtCursor(target: { id: string; title: string }, phase: "setup" | "payoff") {
-    const id = flagInsertSequence + 1;
-    setFlagInsertSequence(id);
-    setFlagInsertRequest({ id, target, phase });
-    setFlagPickerOpen(false);
-    setSelectedFlagTargetId(null);
-  }
   function requestImageInsert(src: string, assetId: string | null, title: string) {
     const id = imageInsertSequence + 1;
     setImageInsertSequence(id);
@@ -1792,21 +1748,6 @@ export default function App() {
       setImageError(`获取在线图片失败 ${String(error)}`);
     }
   }
-  function removeFlagSetupAndPayoffsEverywhere(flagId: string, setupTokenId: string | null, sourceDocumentId: string) {
-    if (!project) return null;
-    const setupCount = documents.flatMap((document) => extractFlagReferences(document.content)).filter((occurrence) => occurrence.targetId === flagId && occurrence.phase === "setup").length;
-    const removePayoffs = setupCount <= 1;
-    const updated = documents.map((document) => {
-      const content = removeFlagSetupAndPayoffs(document.content, flagId, setupTokenId, document.id === sourceDocumentId, removePayoffs);
-      return content === document.content ? document : { ...document, content };
-    });
-    const changed = updated.filter((document, index) => document !== documents[index]);
-    if (!changed.length) return null;
-    setDocuments(updated);
-    setStatus("正在移除 Flag 标记…");
-    void Promise.all(changed.map((document) => persistDocument(project.id, document))).then(() => setStatus("所有更改已保存")).catch((error) => setStatus(`保存失败：${String(error)}`));
-    return updated.find((document) => document.id === sourceDocumentId)?.content ?? null;
-  }
   function openSearchResult(result: SearchResult) {
     navigateToDocument(result.document.id, { preview: false });
     searchFocusSequenceRef.current += 1;
@@ -1816,12 +1757,12 @@ export default function App() {
     outlineFocusSequenceRef.current += 1;
     setOutlineFocusRequest({ id: outlineFocusSequenceRef.current, index });
   }
-  function navigateToFlag(documentId: string, tokenId: string | null) {
+  function navigateToFlag(documentId: string, tokenId: string | null, targetId?: string, occurrenceIndex?: number) {
     setInspectorPreview(null);
     navigateToDocument(documentId, { preview: false });
-    if (!tokenId) return;
+    if (!tokenId && occurrenceIndex === undefined) return;
     flagFocusSequenceRef.current += 1;
-    setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId });
+    setFlagFocusRequest({ id: flagFocusSequenceRef.current, tokenId, targetId, occurrenceIndex });
   }
   function focusBodyFlagReference(targetId: string, tokenId: string | null, occurrenceIndex: number) {
     setInspectorPreview(null);
@@ -2581,8 +2522,11 @@ export default function App() {
                 referenceTargets={referenceTargets}
                 linkTargets={manualLinkTargets}
                 flagPreviewTargets={flagTargets}
-                flagInsertRequest={active.kind === "body" ? flagInsertRequest : null}
-                onFlagInserted={() => setFlagInsertRequest(null)}
+                flagContext={active.kind === "body" ? {
+                  projectId: project.id, chapters: readingBodyDocuments, saved: referenceRevision,
+                  previewLimit: referencePreviewCharacterLimit,
+                } : undefined}
+                attachFlag={active.kind==="flag"?attachFlag:undefined}
                 imageInsertRequest={imageInsertRequest}
                 onImageInserted={() => setImageInsertRequest(null)}
                 onImageFiles={importImageFiles}
@@ -2594,7 +2538,6 @@ export default function App() {
                 outlineFocusRequest={outlineFocusRequest}
                 onOutlineFocused={() => setOutlineFocusRequest(null)}
                 onOutlineActive={setActiveOutlineIndex}
-                onRemoveFlagSetupAndPayoffs={removeFlagSetupAndPayoffsEverywhere}
                 onNavigate={(documentId) => navigateToDocument(documentId, { preview: false })}
                 onChange={(content) => updateActive({ content })}
               />
@@ -2642,16 +2585,7 @@ export default function App() {
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
               </section> : null}
-              {!preview && active.kind === "flag" ? <section className="flag-status-section">
-                <h2>⚑　Flag 状态</h2>
-                <div className={`flag-status-card ${activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "is-recovered" : "is-pending"}`}><b>{activeFlagUsage!.setupCount > 0 && activeFlagUsage!.payoffCount > 0 ? "已回收" : "未回收"}</b><p>{activeFlagUsage!.setupCount === 0 ? "尚未插入铺垫；至少需要一个铺垫与一个回收。" : activeFlagUsage!.payoffCount === 0 ? `已有 ${activeFlagUsage!.setupCount} 个铺垫；还需要至少一个回收。` : `已有 ${activeFlagUsage!.setupCount} 个铺垫、${activeFlagUsage!.payoffCount} 个回收。`}</p></div>
-                {activeFlagUsage!.sources.length > 0 && <div className="flag-source-list">{activeFlagUsage!.sources.flatMap(({ document, occurrences }) => occurrences.map((occurrence, index) => <button key={`${document.id}-${occurrence.tokenId ?? index}`} className="backlink-item flag-source-item" onClick={() => navigateToFlag(document.id, occurrence.tokenId)} onMouseEnter={(event) => showInspectorPreview(event, document, occurrence.context)} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span><b>{document.title}</b><small><em className={`flag-phase is-${occurrence.phase}`}>{occurrence.phase === "setup" ? "铺垫" : "回收"}</em>{occurrence.context}</small></span></button>))}</div>}
-              </section> : !preview && active.kind === "body" ? <section className="flag-insert-section">
-                <h2>⚑　Flag <small>{activeBodyFlags.length}</small></h2>
-                <button className="flag-insert-trigger" title="在正文光标处插入 Flag 标记；先选择 Flag，再明确标记为铺垫或回收。" disabled={!flagPickerTargets.length} onClick={(event) => { event.stopPropagation(); setFlagPickerOpen((open) => !open); }}>＋　插入 Flag</button>
-                {flagPickerOpen && <div className="flag-insert-picker" onClick={(event) => event.stopPropagation()}>{selectedFlagTarget ? <div className="flag-phase-picker"><button className="flag-picker-back" onClick={() => setSelectedFlagTargetId(null)}>‹　返回 Flag 列表</button><b>{selectedFlagTarget.title}</b><small>选择这一次标记的用途</small><div className="flag-phase-actions"><button className="is-setup" onClick={() => insertFlagAtCursor(selectedFlagTarget, "setup")}>⚑　作为铺垫</button><button className="is-payoff" onClick={() => insertFlagAtCursor(selectedFlagTarget, "payoff")}>⚑　作为回收</button></div></div> : <>{flagPickerTargets.filter((target) => !target.isComplete).map((target) => <button key={target.id} onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}{flagPickerTargets.some((target) => !target.isComplete) && flagPickerTargets.some((target) => target.isComplete) && <div className="flag-picker-divider">已回收</div>}{flagPickerTargets.filter((target) => target.isComplete).map((target) => <button key={target.id} className="is-recovered" onClick={() => setSelectedFlagTargetId(target.id)}><span>{target.title}</span><FlagUsageCounts setup={target.setupCount} payoff={target.payoffCount} /></button>)}</>}</div>}
-                {activeBodyFlags.length > 0 ? <div className="body-flag-list">{activeBodyFlags.map(({ target, occurrence }, index) => <button key={`${target.id}-${index}`} className={occurrence.phase === "payoff" ? "is-payoff" : "is-setup"} title="定位到正文中的 Flag 引用" onClick={() => focusBodyFlagReference(target.id, occurrence.tokenId, index)} onMouseEnter={(event) => showInspectorPreview(event, target, documentPreviewPayload(target.content, referencePreviewCharacterLimit))} onMouseLeave={() => setInspectorPreview(null)}><span>⚑　{target.title}</span><small>{occurrence.phase === "setup" ? "铺垫" : "回收"}</small></button>)}</div> : <p className="empty-copy">本篇正文暂未插入 Flag。</p>}
-              </section> : null}
+              {!preview && (active.kind==="flag"||active.kind==="body") && <FlagInspector key={active.id} active={active} projectId={project.id} board={story.board} docs={documents} chapters={readingBodyDocuments} saved={referenceRevision} editor={active.kind==="flag"?flagEditor:story.editor} navigate={navigateToFlag} focus={focusBodyFlagReference}/>}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>
                 <button className="image-insert-trigger" title="图片将作为独立段落插入到当前光标处" onClick={(event) => { event.stopPropagation(); setImagePickerOpen((open) => !open); setImageError(""); }}>＋　插入图片</button>
@@ -2891,7 +2825,7 @@ export default function App() {
           }}
         />
       )}
-      {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} model={reviews} documents={documents} activeId={activeId}
+      {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={activeId}
         ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
         locate={(id, excerpt) => {
           setReviewRequest(null);
@@ -3008,7 +2942,7 @@ export default function App() {
       {deleteDialogOpen && active && (
         <Dialog title="删除文档" onClose={() => setDeleteDialogOpen(false)}>
           <p className="delete-copy">
-            确定删除“{active.title}”吗？此操作无法撤销。
+            确定删除“{active.title}”吗？{active.kind==="flag"&&"这会同时移除所有正文中对应的铺垫与回收标记。"}此操作无法撤销。
           </p>
           {active.kind==="setting"&&project&&<SettingUsage remove projectId={project.id} ids={[active.id]}/>}
           <div className="delete-dialog-actions">

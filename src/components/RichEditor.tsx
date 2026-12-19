@@ -1,6 +1,7 @@
 import { FlagHoverCard, flagMarker, useFlagLookup, type FlagBook, type FlagContext } from "./FlagHoverCard";
 import {FlagPlan,flagClipboard} from "../lib/flagPlans";
 import {StoryRoute} from "./RouteScope";
+import { routeLabelKey, routeLabelPlugin } from "./routeLabels";
 import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
 import type {StoryModel} from "./StoryTime";
@@ -248,6 +249,16 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     attachStory(editor);
     return () => attachStory(null);
   }, [editor, attachStory]);
+  const routeBoard = story?.board;
+  // Editing and full-text preview both show every branch. ReadingRoom uses
+  // its own filtered editor without this plugin.
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed || !routeBoard) return;
+    editor.registerPlugin(routeLabelPlugin(routeBoard));
+    return () => {
+      if (!editor.isDestroyed) editor.unregisterPlugin(routeLabelKey);
+    };
+  }, [editor, routeBoard]);
   const openReview = useRef(onReview);
   openReview.current = onReview;
   // Reference targets are updated whenever the parent saves a keystroke.
@@ -490,6 +501,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     : undefined;
 
   return <><div ref={editorRootRef} className={`rich-editor ${story?.hidden||!story?"hide-story-time":""} spacing-${spacing} text-scale-${textScale} font-${font} ${preview ? "is-preview" : ""}`}
+    data-route-ranges={story ? "" : undefined}
     onMouseDownCapture={(event) => {
       if (!preview && event.altKey && event.button === 0 && story?.used && findReference(event.target))
         event.preventDefault();

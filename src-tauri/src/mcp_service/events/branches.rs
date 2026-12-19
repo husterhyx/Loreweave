@@ -512,6 +512,13 @@ pub(crate) fn preview_route(project_id: String, request: Value) -> Result<Value>
     let c = store::open_database(&project_id)?;
     let mut b = Board::load(&c)?;
     let revision = doc::hash(&json!(b));
+    if let Some(scope) = request.get("matchScope") {
+        // Ordinary preview only needs the names of applicable routes. Avoid
+        // loading the manuscript or building a projected board for each one.
+        let mut result = Graph::new(&b, false)?.match_scope(scope)?;
+        result["revision"] = json!(revision);
+        return Ok(result);
+    }
     let (run, route, reading) = if request.get("reading").is_some() {
         let (run, route, pages) = reading::project(&c, &b, &request, true)?;
         (run, route, Some(pages))

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { atRoute, BodyRoute, StoryRoute } from "../src/components/RouteScope";
+import { PreviewRoutes } from "../src/components/PreviewRoutes";
 import Branches from "../src/components/Branches";
 import { layout, withoutNode, emptyStory, dependencies, type Story } from "../src/lib/branches";
 import { blank, type Board, timelineApi } from "../src/lib/timeline";
@@ -103,6 +104,87 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
+it("separates chapter routes and distinct local scopes in the read-only inspector", () => {
+  const mark = { type: "storyRoute", attrs: { routeId: "b" } };
+  const content = JSON.stringify({
+    type: "doc",
+    attrs: { routeId: "a" },
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "下山", marks: [mark] },
+          { type: "text", text: "的灯", marks: [mark, { type: "bold" }] },
+        ],
+      },
+      { type: "image", attrs: { storyScope: { kind: "common" } } },
+    ],
+  });
+  const { rerender } = render(<PreviewRoutes projectId="p" board={fixture()} content={content} />);
+  const panel = screen.getByRole("region", { name: "剧情路线" });
+  expect(panel.textContent).toBe("剧情路线整篇留宿局部谢绝通用");
+  expect(panel.querySelector("button,select,input")).toBeNull();
+  expect(invoke).not.toHaveBeenCalled();
+  rerender(<PreviewRoutes projectId="p" board={fixture()} content="普通正文" />);
+  expect(panel.textContent).toBe("剧情路线整篇通用");
+  rerender(<PreviewRoutes projectId="p" board={{ ...fixture(), branches: emptyStory }} content="普通正文" />);
+  expect(screen.queryByRole("region", { name: "剧情路线" })).toBeNull();
+});
+
+it("shows applicable routes separately from conditions and ignores stale results on project switches", async () => {
+  const content = JSON.stringify({ type: "doc", attrs: { storyScope: { kind: "event", id: "storm" } } });
+  let resolve!: (data: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((r) => {
+      resolve = r;
+    }),
+  );
+  const board = fixture();
+  const { rerender } = render(<PreviewRoutes projectId="p" board={board} content={content} />);
+  expect(invoke).toHaveBeenCalledWith("preview_route", {
+    projectId: "p",
+    request: { matchScope: { kind: "event", id: "storm" } },
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: "rev", matched: ["a"], uncertain: ["b"] });
+  rerender(<PreviewRoutes projectId="q" board={board} content={content} />);
+  expect(await screen.findByText("留宿")).toBeTruthy();
+  expect(screen.getByText("跟随 · 暴风雪来临")).toBeTruthy();
+  await act(async () => resolve({ revision: "rev", matched: ["b"], uncertain: [] }));
+  expect(screen.getByText("谢绝 · 待确定")).toBeTruthy();
+  expect(screen.queryByText("谢绝")).toBeNull();
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: "rev", matched: ["a"], uncertain: [] });
+  rerender(<PreviewRoutes projectId="q" board={{ ...board, revision: "new" }} content={content} />);
+  expect(await screen.findByText("暂时无法核对路线")).toBeTruthy();
+  expect(screen.queryByText("留宿")).toBeNull();
+});
+
+it("keeps a chapter condition visible even when no saved route matches it", async () => {
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: "rev", matched: [], uncertain: [] });
+  const content = JSON.stringify({
+    type: "doc",
+    attrs: { storyScope: { kind: "node", id: "choice", optionId: "stay" } },
+  });
+  render(<PreviewRoutes projectId="p" board={fixture()} content={content} />);
+  expect(await screen.findByText("暂无已保存的路线符合条件")).toBeTruthy();
+  expect(screen.getByText("条件 · 收留")).toBeTruthy();
+  expect(screen.queryByText("通用")).toBeNull();
+});
+
+it("keeps unresolved, missing, and multiple saved routes distinct in preview", () => {
+  const page = (attrs: object) => (
+    <PreviewRoutes projectId="p" board={fixture()} content={JSON.stringify({ type: "doc", attrs })} />
+  );
+  const { rerender } = render(page({ routeId: "?" }));
+  expect(screen.getByText("待确定")).toBeTruthy();
+  rerender(page({ storyScope: { kind: "routes", ids: ["a", "b", "gone"] } }));
+  expect(screen.getByText("留宿")).toBeTruthy();
+  expect(screen.getByText("谢绝")).toBeTruthy();
+  expect(screen.getByText("路线已移除")).toBeTruthy();
+  rerender(page({ storyScope: { kind: "event", id: "gone" } }));
+  expect(screen.getByText("跟随 · 事件已移除")).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it("loads the graph layout with the dialog and confines scrolling to the side panels", () => {
   render(<Branches {...props} />);
   const dialog = screen.getByRole("dialog");

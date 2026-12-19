@@ -1,5 +1,6 @@
 import "../styles/branches.css";
 import {BodyRoute} from "../components/RouteScope";
+import { PreviewRoutes } from "../components/PreviewRoutes";
 import { PassageTools } from "../components/PassageTools";
 import {GitBranch} from "lucide-react";
 import Relations, {SettingRelations} from "../components/Relations";
@@ -2559,6 +2560,9 @@ export default function App() {
           </header>
           {active ? (
             <>
+              {preview && active.kind === "body" && story.board && (
+                <PreviewRoutes key={active.id} projectId={project.id} board={story.board} content={active.content} />
+              )}
               {!preview && (
                 <>
                   {active.kind === "body" && <><BodyRoute editor={story.editor} board={story.board}/><TimePanel model={story} /></>}

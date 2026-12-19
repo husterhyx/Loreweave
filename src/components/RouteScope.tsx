@@ -45,7 +45,6 @@ export const StoryRoute = Mark.create({
       {
         "data-story-route": mark.attrs.routeId ?? "",
         "data-story-scope": mark.attrs.storyScope ? JSON.stringify(mark.attrs.storyScope) : null,
-        title: "局部剧情路线",
       },
       0,
     ];
@@ -145,7 +144,7 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
         <SlidersHorizontal size={14} />
         多条路线、事件与条件
       </button>
-      <small>选中文字或图片可单独设置。虚线标出局部范围。</small>
+      <small>选中文字或图片可单独设置。标签标明路线，虚线标出文字范围。</small>
       <div className="passage-insert">
         <button onClick={() => openPassage(editor, "choice")}>
           <GitBranch size={14} />

@@ -9,9 +9,11 @@
   padding: 7px;
   background: #a489d411;
   border-radius: 6px;
+  overflow-wrap: anywhere;
 }
 .body-route label {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
   margin: 6px 0;
 }
@@ -30,9 +32,108 @@
 .body-route small {
   opacity: 0.8;
 }
-.ProseMirror[contenteditable="true"] [data-story-route] {
+.inspector .preview-routes {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #a489d411;
+  color: var(--lw-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.inspector .preview-routes h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--lw-ink);
+  margin: 0;
+}
+.preview-scope-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px;
+  align-items: baseline;
+}
+.preview-scope-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.preview-scope-loading {
+  padding-block: 2px;
+  animation: preview-scope-wait 180ms step-end;
+}
+@keyframes preview-scope-wait {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.preview-scope-tags [data-type-color] {
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-weight: 500;
+  color: var(--type-ink);
+  background: var(--type-bg);
+}
+.preview-scope-source {
+  padding-left: calc(2em + 9px);
+  margin-top: -3px;
+}
+.preview-routes details {
+  border-top: 1px solid var(--lw-hair);
+  padding-top: 7px;
+}
+.preview-routes summary {
+  color: var(--lw-active);
+  cursor: pointer;
+}
+.preview-routes details .preview-scope-tags {
+  margin-top: 7px;
+}
+[data-route-ranges] [data-story-route] {
   border-bottom: 1px dashed #9674cd;
+}
+.ProseMirror[contenteditable="true"] [data-story-route] {
   background: #9461d109;
+}
+.tiptap-prose .route-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0 0.4em;
+  padding: 0.1em 0.55em;
+  border-radius: 5px;
+  color: var(--type-ink);
+  background: var(--type-bg);
+  font: 500 12px/1.5 system-ui;
+  letter-spacing: normal;
+  text-indent: 0;
+  vertical-align: middle;
+  user-select: none;
+  cursor: default;
+}
+.tiptap-prose .route-label.is-line {
+  display: flex;
+  width: fit-content;
+  margin: 0 0 0.35em;
+}
+.tiptap-prose .route-label::before {
+  content: "";
+  flex: none;
+  width: 1.1em;
+  height: 1.1em;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Ccircle cx='18' cy='6' r='3'/%3E%3Cpath d='M6 15V3M6 15c0-6 12 0 12-6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.tiptap-prose .route-label::after {
+  content: attr(data-route-label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .br-info {
   font-size: 12px;

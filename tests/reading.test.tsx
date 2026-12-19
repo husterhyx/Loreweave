@@ -5,6 +5,7 @@ import { Editor } from "@tiptap/core";
 import { readingExtensions } from "../src/components/RichEditor";
 import { applyScope, openPassage, PassageTools } from "../src/components/PassageTools";
 import ReadingRoom from "../src/components/ReadingRoom";
+import "../src/styles/branches.css";
 import * as flags from "../src/lib/flagPlans";
 import * as reading from "../src/lib/reading";
 import { timelineApi, type Board } from "../src/lib/timeline";
@@ -287,7 +288,7 @@ it("resumes at the earliest affected choice and ignores damaged progress", async
   await waitFor(() => expect(reading.resume("inn")).toMatchObject({ page: "a", trail: [] }));
 });
 
-it.each([false, true])("keeps Flag cards out of the reader and checks only read markers (resumeTrial=%s)", async (resumeTrial) => {
+it.each([false, true])("keeps route labels and Flag cards out of the reader and checks only read markers (resumeTrial=%s)", async (resumeTrial) => {
   const projection = projected("yes");
   projection.reading.pages = ["before", "a", "b"].map((id) => ({
     ...page(id, "敲门"),
@@ -295,7 +296,7 @@ it.each([false, true])("keeps Flag cards out of the reader and checks only read 
     content: JSON.stringify({
       type: "doc",
       content: [{type: "paragraph",content: [
-        {type: "text",text: "敲门"},
+        {type: "text",text: "敲门", marks: [{ type: "storyRoute", attrs: { routeId: "warm" } }]},
         {type: "flagToken",attrs: {tokenId:id,targetId:"key",phase:"setup",title:"钥匙"}}
       ]}],
     }),
@@ -308,6 +309,10 @@ it.each([false, true])("keeps Flag cards out of the reader and checks only read 
   if (resumeTrial) reading.saveProgress("inn", { page: "a", scroll: 0, trail: projection.reading.trail });
   const {container} = render(<ReadingRoom {...props} resumeTrial={resumeTrial} />);
   await waitFor(() => expect(container.querySelector(".is-preview [data-flag-token]")).toBeTruthy());
+  const passage = container.querySelector('[data-story-route="warm"]')!;
+  expect(passage.textContent).toBe("敲门");
+  expect(getComputedStyle(passage).borderBottomStyle).not.toBe("dashed");
+  expect(container.querySelector("[data-route-label]")).toBeNull();
   fireEvent.mouseMove(container.querySelector("[data-flag-token]")!);
   expect(screen.queryByRole("tooltip")).toBeNull();
   fireEvent.click(await screen.findByText("试读信息"));

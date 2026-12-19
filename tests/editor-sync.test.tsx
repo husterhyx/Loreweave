@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import RichEditor from "../src/components/RichEditor";
+import "../src/styles/branches.css";
 import { SettingHistoryDialog } from "../src/components/SettingCard";
 import { useStoryTime } from "../src/components/StoryTime";
 import { blank, timelineApi, type Board } from "../src/lib/timeline";
@@ -299,6 +300,52 @@ it("previews three prior events and opens the clicked occurrence's complete hist
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(props.onChange).not.toHaveBeenCalled();
     expect(load).toHaveBeenCalledTimes(1);
+  } finally {
+    load.mockRestore();
+  }
+});
+
+it("refreshes local route names across projects, renames and preview without editing the draft", async () => {
+  const props = editorProps();
+  props.content = JSON.stringify({
+    type: "doc", content: [{type: "paragraph", content: [
+      { type: "text", text: "开门", marks: [{ type: "storyRoute", attrs: {routeId: "warm"} }] },
+      { type: "text", text: "雪停了。", marks: [{ type: "bold" }] },
+    ]}],
+  });
+  const board = (name: string): Board => ({
+    selected: "", revision: name, views: [], pending: [], direct: false, clocks: [], events: [],
+    branches: { ...branches.emptyStory, routes: [{id: "warm", name, choices: {}}] },
+  });
+  const load = vi.spyOn(timelineApi, "load")
+    .mockResolvedValueOnce(board("灯火长明"))
+    .mockResolvedValueOnce(board("追问七号房"))
+    .mockResolvedValueOnce(board("留下松林"));
+  const options = { status: vi.fn(), backup: vi.fn(), prepare: async () => {}, navigate: vi.fn(), docs: [] };
+  function Fixture({id, preview = false}: {id: string; preview?: boolean}) {
+    const story = useStoryTime({ ...options, projectId: id, activeId: props.documentId });
+    return <RichEditor {...props} story={story} preview={preview} />;
+  }
+  try {
+    const view = render(<Fixture id="inn" />);
+    const labels = () => Array.from(view.container.querySelectorAll<HTMLElement>("[data-route-label]"), el => el.dataset.routeLabel);
+    await waitFor(() => expect(labels()).toEqual(["灯火长明"]));
+    act(() => { window.dispatchEvent(new CustomEvent("loreweave-timeline-changed", {detail: "inn"})); });
+    await waitFor(() => expect(labels()).toEqual(["追问七号房"]));
+    view.rerender(<Fixture id="forest" />);
+    expect(labels()).not.toContain("追问七号房");
+    await waitFor(() => expect(labels()).toEqual(["留下松林"]));
+    const label = view.container.querySelector("[data-route-label]");
+    const underline = (text: string) => getComputedStyle(screen.getByText(text)).borderBottomStyle;
+    expect(underline("开门")).toBe("dashed");
+    view.rerender(<Fixture id="forest" preview />);
+    expect(labels()).toEqual(["留下松林"]);
+    expect(underline("开门")).toBe("dashed");
+    expect(underline("雪停了。")).not.toBe("dashed");
+    expect(view.container.querySelector('.is-preview [contenteditable="false"] [data-route-label]')).toBe(label);
+    view.rerender(<Fixture id="forest" />);
+    expect(labels()).toEqual(["留下松林"]);
+    expect(props.onChange).not.toHaveBeenCalled();
   } finally {
     load.mockRestore();
   }

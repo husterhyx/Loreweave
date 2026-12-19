@@ -336,6 +336,44 @@ impl<'a> Graph<'a> {
         }
         Ok(())
     }
+    // Report the scope of the chapter, independently of any jump that
+    // might skip it during a particular playthrough.
+    pub fn match_scope(&self, scope: &Value) -> Result<Value> {
+        let id = string(scope, "id")?;
+        let option = scope["optionId"].as_str();
+        let event = match string(scope, "kind")? {
+            "event" if self.events.get(id).is_some_and(|e| e.active()) => true,
+            "node" if self.nodes.contains_key(id) => {
+                if let Some(o) = option {
+                    self.option(id, o)?;
+                }
+                false
+            }
+            _ => return invalid("正文适用条件已失效"),
+        };
+        let mut matched = vec![];
+        let mut uncertain = vec![];
+        for route in &self.b.branches.routes {
+            if self.validate(&route.choices).is_err() {
+                uncertain.push(&route.id);
+                continue;
+            }
+            let run = self.run(route.choices.clone(), true);
+            let status = if event {
+                run.events.get(id).copied().unwrap_or(Reached)
+            } else if let Some(o) = option {
+                run.choice(id, o)
+            } else {
+                run.status[id]
+            };
+            match status {
+                Reached => matched.push(&route.id),
+                Blocked => (),
+                Unknown | Pending => uncertain.push(&route.id),
+            }
+        }
+        Ok(json!({"matched":matched,"uncertain":uncertain}))
+    }
     // Search only upstream paths. Stop at the last write on each path. A
     // common write after a merge therefore supersedes just that fact.
     fn fact(&self, run: &Run, node: &str, r: &Rule) -> Status {

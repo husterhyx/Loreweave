@@ -678,6 +678,43 @@ mod tests {
         project(db, b, &args, true).unwrap().2
     }
     #[test]
+    fn preview_matches_saved_routes_without_guessing_unanswered_choices() {
+        let (_, mut b) = fixture();
+        b.branches
+            .routes
+            .push(decode(&json!({"id":"open","name":"尚未决定","choices":{}})).unwrap());
+        b.events.push(Event {
+            id: "arrival".into(),
+            ..Event::default()
+        });
+        b.branches.nodes.push(
+            decode(&json!({
+                "groupId":"inn","id":"checkin","kind":"event","title":"入住","eventId":"arrival"
+            }))
+            .unwrap(),
+        );
+        b.branches
+            .links
+            .push(decode(&json!({"from":"pass","to":"checkin"})).unwrap());
+        let graph = Graph::new(&b, false).unwrap();
+        for scope in [
+            json!({"kind":"node","id":"door","optionId":"yes"}),
+            json!({"kind":"node","id":"pass"}),
+            json!({"kind":"event","id":"arrival"}),
+        ] {
+            assert_eq!(
+                graph.match_scope(&scope).unwrap(),
+                json!({"matched":["warm"],"uncertain":["open"]})
+            );
+        }
+        assert!(graph
+            .match_scope(&json!({"kind":"node","id":"door","optionId":"lost"}))
+            .is_err());
+        assert!(graph
+            .match_scope(&json!({"kind":"event","id":"lost"}))
+            .is_err());
+    }
+    #[test]
     fn flag_hover_reads_local_scope_live_draft_and_both_horizons() {
         let (db, b) = fixture();
         let plans = json!({"type":"doc","content":[

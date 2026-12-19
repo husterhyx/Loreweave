@@ -63,15 +63,27 @@ export const StoryCue = Node.create({
   },
 });
 
-export function scopeTitle(s: Scope | undefined, b?: Board) {
-  if (!s) return "";
-  if (s.kind === "routes") return s.ids.length + " 条路线";
-  if (s.kind === "event") return "跟随 · " + (b?.events.find((e) => e.id === s.id)?.title ?? "事件已移除");
+export function scopeDetails(s: Scope, b?: Board) {
+  if (s.kind === "routes" && s.ids.length) {
+    const names = s.ids.map((id) => b?.branches?.routes.find((r) => r.id === id)?.name);
+    return { label: names.map((n) => n ?? "路线已移除").join("、"), warning: names.includes(undefined) };
+  }
+  if (s.kind === "event") {
+    const event = b?.events.find((e) => e.id === s.id);
+    return { label: "跟随 · " + (event?.title ?? "事件已移除"), warning: !event };
+  }
   if (s.kind === "node") {
     const n = b?.branches?.nodes.find((n) => n.id === s.id);
-    return n?.options?.find((o) => o.id === s.optionId)?.label ?? n?.title ?? "条件已移除";
+    if (!n) return { label: "条件已移除", warning: true };
+    if (!s.optionId) return { label: n.title, warning: false };
+    const option = n.options?.find((o) => o.id === s.optionId);
+    return { label: option?.label ?? "选项已移除", warning: !option };
   }
-  return s.kind === "common" ? "通用" : "待确定";
+  return s.kind === "common" ? { label: "通用", warning: false } : { label: "待确定", warning: true };
+}
+
+export function scopeTitle(s: Scope | undefined, b?: Board) {
+  return s ? scopeDetails(s, b).label : "";
 }
 
 export function applyScope(editor: Editor, local: boolean, scope?: Scope | string) {

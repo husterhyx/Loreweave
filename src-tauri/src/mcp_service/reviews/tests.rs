@@ -19,6 +19,386 @@ fn item(c: &Connection) -> Value {
 fn queue(c: &Connection, a: Value) -> Value {
     read(c, &a, "get_review_context").unwrap()
 }
+fn crossing(choices: Value) -> Connection {
+    let c = fixture();
+    let mut board = json!(super::super::events::Board::default());
+    board["branches"] = json!({
+        "groups":[{"id":"g","name":"渡口"}],
+        "nodes":[{"groupId":"g","id":"buy","kind":"choice","title":"是否买票",
+            "options":[{"id":"yes","label":"买票"},{"id":"no","label":"离开"}]}],
+        "routes":[{"id":"ship","name":"夜航","choices":choices},
+                  {"id":"stay","name":"留下","choices":{"buy":"no"}}]
+    });
+    c.execute(
+        "INSERT INTO project_timeline VALUES(1,?1)",
+        [board.to_string()],
+    )
+    .unwrap();
+    let doc = |route: &str, text: &str| {
+        json!({"type":"doc","attrs":{"routeId":route},
+        "content":[{"type":"paragraph","content":[{"type":"text","text":text}]}]})
+        .to_string()
+    };
+    c.execute(
+        "UPDATE documents SET content=?1,sort_order=0 WHERE id='a'",
+        [doc("", "码头")],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO documents(id,title,kind,content,sort_order) VALUES
+        ('skip','绕路','body',?1,1),('hall','候船室','body',?2,2),('stay','留在岸边','body',?3,3)",
+        params![
+            doc("", "走远路"),
+            doc("ship", "验票"),
+            doc("stay", "还在等")
+        ],
+    )
+    .unwrap();
+    c
+}
+
+#[test]
+fn inherited_unanswered_route_rejects_completion_and_reopens_legacy_checks() {
+    let c = crossing(json!({}));
+    let req = json!({"documentId":"hall"});
+    let review = queue(&c, req.clone());
+    assert_eq!(review["route"]["incomplete"], true);
+    let revision = &review["documents"][0]["revision"];
+    let item = json!({"documentId":"hall","sourceRevision":revision,"completed":true});
+    for route in [json!({}), json!({"routeId":"ship"}), json!({"choices":{}})] {
+        let mut done = item.clone();
+        done.as_object_mut()
+            .unwrap()
+            .extend(route.as_object().unwrap().clone());
+        let err = submit(&c, &json!({"items":[done]})).unwrap_err();
+        assert!(err.contains("补齐路线选择"), "{err}");
+    }
+    let mut old = Board::load(&c).unwrap();
+    assert!(old.checks.is_empty());
+    let fp = Index::new(&c)
+        .unwrap()
+        .for_document("hall")
+        .unwrap()
+        .scoped_signature(&old, "hall", "")
+        .unwrap();
+    old.checks.push(Check {
+        route: "ship".into(),
+        document_id: "hall".into(),
+        check: "consistency".into(),
+        excerpt: String::new(),
+        fingerprint: fp,
+        revision: revision.as_str().unwrap().into(),
+        at: now(),
+    });
+    old.save(&c).unwrap();
+    for scope in [
+        req,
+        json!({"documentId":"hall","routeId":"ship"}),
+        json!({}),
+    ] {
+        let mut q = scope;
+        q["changedOnly"] = json!(true);
+        assert!(queue(&c, q)["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["documentId"] == "hall" && d["state"] == "recheck"));
+    }
+}
+
+#[test]
+fn unknown_ending_blocks_completion() {
+    check_unresolved_ending(json!({"kind":"manual","label":"渡船获准离港","value":"unknown"}));
+}
+
+#[test]
+fn pending_ending_blocks_completion() {
+    check_unresolved_ending(json!({"kind":"pending"}));
+}
+
+fn check_unresolved_ending(condition: Value) {
+    let c = crossing(json!({"buy":"yes"}));
+    let mut timeline = json!(super::super::events::Board::load(&c).unwrap());
+    timeline["branches"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"night","groupId":"g","title":"夜航","kind":"ending","condition":condition
+        }));
+    timeline["branches"]["links"] = json!([{"from":"buy","optionId":"yes","to":"night"}]);
+    let save = |timeline: &Value| {
+        c.execute(
+            "UPDATE project_timeline SET data=?1",
+            [timeline.to_string()],
+        )
+        .unwrap();
+    };
+    save(&timeline);
+    let done = |id: &str| {
+        json!({"documentId":id,"completed":true,
+        "sourceRevision":Source::load(&c,id).unwrap().unwrap().revision})
+    };
+    let ship = json!({"documentId":"hall"});
+    let stay = json!({"documentId":"stay"});
+    assert_eq!(
+        queue(&c, json!({"inspection":"issues","routeId":"ship"}))["incomplete"],
+        true
+    );
+    assert_eq!(
+        queue(&c, json!({"inspection":"flags","routeId":"ship"}))["incomplete"],
+        true
+    );
+    for selector in [
+        json!({}),
+        json!({"routeId":"ship"}),
+        json!({"choices":{"buy":"yes"}}),
+    ] {
+        let mut item = done("hall");
+        item.as_object_mut()
+            .unwrap()
+            .extend(selector.as_object().unwrap().clone());
+        let result = submit(&c, &json!({"items":[done("stay"),item]}));
+        assert!(
+            result.is_err(),
+            "unresolved ending accepted for {selector}: {result:?}"
+        );
+        assert!(Board::load(&c).unwrap().checks.is_empty());
+        let mut scope = ship.clone();
+        scope
+            .as_object_mut()
+            .unwrap()
+            .extend(selector.as_object().unwrap().clone());
+        assert_eq!(queue(&c, scope)["route"]["incomplete"], true);
+    }
+    submit(&c, &json!({"items":[done("stay")]})).unwrap();
+    assert_eq!(queue(&c, stay.clone())["documents"][0]["state"], "current");
+
+    // Simulate a previously accepted completion, even with a matching fingerprint.
+    let mut saved = Board::load(&c).unwrap();
+    let fingerprint = Index::new(&c)
+        .unwrap()
+        .for_document("hall")
+        .unwrap()
+        .scoped_signature(&saved, "hall", "")
+        .unwrap();
+    saved.checks.push(Check {
+        route: "ship".into(),
+        document_id: "hall".into(),
+        check: "consistency".into(),
+        excerpt: String::new(),
+        fingerprint,
+        revision: done("hall")["sourceRevision"].as_str().unwrap().into(),
+        at: now(),
+    });
+    saved.save(&c).unwrap();
+    assert_eq!(queue(&c, ship.clone())["documents"][0]["state"], "recheck");
+    for mut scope in [
+        ship.clone(),
+        json!({"routeId":"ship","visibleOnly":true}),
+        json!({}),
+    ] {
+        scope["changedOnly"] = json!(true);
+        let changed = queue(&c, scope);
+        let docs = changed["documents"].as_array().unwrap();
+        assert!(docs
+            .iter()
+            .any(|d| d["documentId"] == "hall" && d["state"] == "recheck"));
+        assert!(!docs.iter().any(|d| d["documentId"] == "stay"));
+    }
+    timeline["branches"]["nodes"][1]["condition"] =
+        json!({"kind":"manual","label":"渡船获准离港","value":"yes"});
+    save(&timeline);
+    submit(&c, &json!({"items":[done("hall")]})).unwrap();
+    for scope in [ship, stay] {
+        assert_eq!(
+            queue(&c, scope.clone())["documents"][0]["state"],
+            "current",
+            "{scope}"
+        );
+    }
+}
+
+#[test]
+fn visible_queue_uses_preview_order_jumps_and_filtered_keyword_matches() {
+    let c = crossing(json!({"buy":"yes"}));
+    let body = json!({"type":"doc","content":[{"type":"paragraph","content":[
+        {"type":"text","text":"到达码头"},
+        {"type":"text","text":"岸边等候","marks":[{"type":"storyRoute","attrs":{"routeId":"stay"}}]},
+        {"type":"storyCue","attrs":{"id":"cue","kind":"choice","nodeId":"buy","jumps":{"yes":{"documentId":"hall"}}}}]}]});
+    c.execute(
+        "UPDATE documents SET content=?1 WHERE id='a'",
+        [body.to_string()],
+    )
+    .unwrap();
+    let args = json!({"routeId":"ship","visibleOnly":true,"maxTokens":6000});
+    let review = queue(&c, args.clone());
+    assert_eq!(
+        review["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["documentId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["a", "hall"]
+    );
+    assert_eq!(queue(&c, json!({"routeId":"ship"}))["total"], 5);
+    let mut filter = args.clone();
+    filter["query"] = json!("岸边等候");
+    assert_eq!(queue(&c, filter)["total"], 0);
+    assert_eq!(
+        queue(&c, json!({"choices":{"buy":"yes"},"visibleOnly":true}))["total"],
+        2
+    );
+    let revision = &review["documents"][0]["revision"];
+    submit(&c,&json!({"items":[{"documentId":"a","sourceRevision":revision,"routeId":"ship","completed":true}]})).unwrap();
+    let mut changed = args;
+    changed["changedOnly"] = json!(true);
+    let pending = queue(&c, changed);
+    assert_eq!(pending["total"], 1);
+    assert_eq!(pending["documents"][0]["documentId"], "hall");
+    for invalid in [
+        json!({"visibleOnly":true}),
+        json!({"visibleOnly":true,"routeId":"ship","documentId":"hall"}),
+        json!({"visibleOnly":true,"routeId":"ship","inspection":"issues"}),
+    ] {
+        assert!(read(&c, &invalid, "get_review_context").is_err());
+    }
+}
+
+#[test]
+fn requirement_identity_and_reviews_survive_primary_source_and_time_anchor_changes() {
+    let c = crossing(json!({"buy":"yes"}));
+    let mut board = json!(super::super::events::Board::load(&c).unwrap());
+    let manual = json!({"kind":"manual","label":"已买票","value":"no"});
+    board["events"] = json!([{"id":"gate","title":"检票","timelineId":"main","start":"夜晚",
+        "sequence":1,"progress":"written","requirement":manual,
+        "sources":[{"role":"mention","documentId":"a"}]}]);
+    let update = |b: &Value| {
+        c.execute(
+            "UPDATE project_timeline SET data=?1 WHERE id=1",
+            [b.to_string()],
+        )
+        .unwrap();
+    };
+    update(&board);
+    let args = json!({"inspection":"issues","routeId":"ship"});
+    let first = queue(&c, args.clone());
+    let issue = &first["items"][0];
+    assert_eq!(issue["kind"], "requirement", "{first}");
+    let id = &issue["issueId"];
+    let rev = Source::load(&c, "a").unwrap().unwrap().revision;
+    let new = json!({"documentId":"a","routeId":"ship","sourceRevision":rev,"issueId":id,"text":"船票在哪里？"});
+    let old_id = doc::hash(&json!([
+        "requirement",
+        "a",
+        "gate",
+        null,
+        null,
+        null,
+        issue["message"]
+    ]));
+    let mut legacy = new.clone();
+    legacy["issueId"] = json!(old_id);
+    legacy["text"] = json!("上次检查的批注");
+    submit(&c, &json!({"items":[new,legacy]})).unwrap();
+    let anchor = json!({"type":"doc","content":[{"type":"paragraph","content":[
+        {"type":"timeAnchor","attrs":{"stamp":{"id":"mark","timelineId":"main","eventId":"gate","phase":"after"}}},
+        {"type":"text","text":"站台"}]}]});
+    c.execute(
+        "UPDATE documents SET content=?1 WHERE id='skip'",
+        [anchor.to_string()],
+    )
+    .unwrap();
+    board["events"][0]["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"primary","documentId":"hall"}));
+    update(&board);
+    let latest = queue(&c, args.clone());
+    assert_eq!(latest["issueCount"], 1);
+    assert_eq!(latest["total"], 1);
+    assert_eq!(latest["items"][0]["documentId"], "hall");
+    assert_eq!(
+        latest["items"][0]["documentIds"],
+        json!(["a", "hall", "skip"])
+    );
+    for doc in ["a", "skip", "hall"] {
+        let scoped = queue(
+            &c,
+            json!({"inspection":"issues","documentId":doc,"routeId":"ship"}),
+        );
+        assert_eq!(scoped["items"][0]["issueId"], *id);
+        assert_eq!(scoped["total"], 1);
+    }
+    let by_old = queue(&c, json!({"issueId":old_id,"routeId":"ship"}));
+    assert_eq!(by_old["items"][0]["issueId"], *id);
+    let list = read(&c, &json!({"issueId":id,"routeId":"ship"}), "list_reviews").unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn audit_leave_edits_the_existing_plan_and_protects_the_document_revision() {
+    let c = fixture();
+    let mut board = json!(super::super::events::Board::default());
+    board["branches"] = json!({
+      "groups":[{"id":"inn","name":"旅店"}],
+      "nodes":[{"id":"guest","groupId":"inn","title":"旅客","kind":"choice",
+      "options":[{"id":"yes","label":"收留"},{"id":"no","label":"离开"}]}],
+      "routes":[{"id":"warm","name":"留宿","choices":{"guest":"yes"}},
+                {"id":"cold","name":"离开","choices":{"guest":"no"}}]
+    });
+    c.execute(
+        "INSERT OR REPLACE INTO project_timeline VALUES(1,?1)",
+        [board.to_string()],
+    )
+    .unwrap();
+    let flag = json!({"type":"doc","content":[{"type":"flagPlan","attrs":{"id":"lock","phase":"setup","title":"钥匙"}}]});
+    let raw = json!({"type":"doc","content":[{"type":"paragraph","content":[
+      {"type":"text","text":"掌柜收好钥匙。"},
+      {"type":"flagToken","attrs":{"targetId":"f","planId":"lock","tokenId":"first","phase":"setup"}}]}]});
+    c.execute(
+        "INSERT INTO documents(id,title,kind,content) VALUES('f','钥匙','flag',?1)",
+        [flag.to_string()],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE documents SET content=?1 WHERE id='a'",
+        [raw.to_string()],
+    )
+    .unwrap();
+    let issues = || queue(&c, json!({"inspection":"issues","checkEnding":true}));
+    assert_eq!(issues()["total"], 2);
+    let mut action = json!({"routeId":"warm","flagId":"f","key":"lock","reason":"留给下一部",
+        "documentRevision":reads::lookup(&c,"f").unwrap().unwrap().revision});
+    let updated = flag_leave(&c, &action).unwrap();
+    assert!(flag_leave(&c, &action).is_err());
+    let one = issues();
+    assert_eq!(one["total"], 1);
+    assert_eq!(one["items"][0]["routeId"], "cold");
+    let report = queue(
+        &c,
+        json!({"inspection":"flags","documentId":"f","compareRoutes":["warm","cold"]}),
+    );
+    assert_eq!(report["items"][0]["report"]["status"], "deferred");
+    assert_eq!(report["items"][1]["report"]["status"], "open");
+    let mut proposal = item(&c);
+    proposal["excerpt"] = json!("钥匙");
+    proposal["issueId"] = one["items"][0]["issueId"].clone();
+    proposal["routeId"] = json!("cold");
+    submit(&c, &json!({"items":[proposal]})).unwrap();
+    let listed = read(
+        &c,
+        &json!({"issueId":proposal["issueId"],"routeId":"cold"}),
+        "list_reviews",
+    )
+    .unwrap();
+    assert_eq!(listed["items"][0]["issueId"], proposal["issueId"]);
+    action["documentRevision"] = updated["revision"].clone();
+    action["remove"] = json!(true);
+    flag_leave(&c, &action).unwrap();
+    assert_eq!(issues()["total"], 2);
+}
+
 #[test]
 fn coverage_is_typed_scoped_and_follows_evidence() {
     let c = fixture();
@@ -279,9 +659,14 @@ pub(crate) fn benchmark(id: &str) {
         .unwrap();
     for id in &ids {
         b.checks.push(Check {
+            route: String::new(),
             document_id: id.clone(),
             revision: index.source(id).unwrap().revision.clone(),
-            fingerprint: index.signature(&b, id, "").unwrap(),
+            fingerprint: index
+                .for_document(id)
+                .unwrap()
+                .scoped_signature(&b, id, "")
+                .unwrap(),
             check: "consistency".into(),
             excerpt: String::new(),
             at: now(),

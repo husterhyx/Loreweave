@@ -156,10 +156,7 @@ pub(in crate::mcp_service::events::branches) fn read(
         }
         let (run, route, view) =
             reading::project_with_draft(c, b, &args, true, Some((did, &body)))?;
-        let partial = run.unanswered > 0
-            || view.problem.is_some()
-            || !view.warnings.is_empty()
-            || view.uncertain_flags;
+        let partial = view.incomplete(&run) || run.incomplete(&b.branches);
         let hits = view
             .flags
             .iter()

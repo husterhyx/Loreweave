@@ -18,7 +18,7 @@ import SearchSelect from "./SearchSelect";
 import { symbols } from "./BranchCanvas";
 
 type Data = { board: Board; story: Story; docs: ProjectDocument[] };
-function Condition({
+export function Condition({
   rule: r,
   change,
   data,
@@ -137,6 +137,7 @@ function Condition({
             <small>条件 {i + 1}</small>
             {r.items!.length > 1 && (
               <button
+                type="button"
                 aria-label="移除条件"
                 onClick={() => change({ ...r, items: r.items!.filter((_, j) => i !== j) })}
               >
@@ -154,7 +155,7 @@ function Condition({
         </div>
       ))}
       {(r.kind === "all" || r.kind === "any") && (
-        <button onClick={() => change({ ...r, items: [...r.items!, initialRule("choice")] })}>
+        <button type="button" onClick={() => change({ ...r, items: [...r.items!, initialRule("choice")] })}>
           <Plus size={14} />
           添加条件
         </button>

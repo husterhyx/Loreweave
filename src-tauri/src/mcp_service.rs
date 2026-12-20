@@ -138,9 +138,9 @@ pub fn tools() -> &'static [rmcp::model::Tool] {
 fn build_tools() -> Vec<rmcp::model::Tool> {
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
-        ("get_review_context","Review queue by check (default consistency). documentId inherits the chapter route unless routeId/choices supplied. Optional excerpt or changedOnly. Never marks complete.",vec!["projectId"]),
+        ("get_review_context","Review queue by check (default consistency). documentId inherits the chapter route unless routeId/choices supplied. Optional excerpt or changedOnly. Project visibleOnly with routeId/choices limits chapters to preview. inspection=issues|coverage|flags or issueId gets local findings. Never marks complete.",vec!["projectId"]),
         ("list_events","Filter confirmed active events. documentId includes sources and time anchors. eventId adds detail.",vec!["projectId"]),
-        ("get_branches","Preview DAG. routeId loads saved choices, choices overrides by nodeId. Only reached nodes take effect. knownDigest covers whole result.",vec!["projectId"]),
+        ("get_branches","Preview DAG. findNodeId/findEventId searches choices, explore checks bounded coverage (maxPaths). routeId loads saved choices, choices overrides by nodeId. Only reached nodes take effect. knownDigest covers whole result.",vec!["projectId"]),
         ("manage_branches","Full write. Project revision. Upsert groups, nodes, links, routes, overrides atomically. Stable local IDs. No deletion.",vec!["projectId","operationId","expectedRevision","patch"]),
         ("get_relations","Initial facts or snapshot at time or eventId, never both. settingId filters both ends. viewerId for known secrets. compareEventId compares to after that event. Check timeResolved. knownResultDigest checks all pages, knownDigest only this page.",vec!["projectId"]),
         ("propose_relations","Project revision. Upsert initial facts or changes on eventId. Reuse fact id to inherit protection, format and options. subject/target are setting IDs, knowledge targets a secret ID. Default after.",vec!["projectId","operationId","expectedRevision","items"]),
@@ -148,7 +148,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("propose_time_anchors","Insert body time changes. Unicode offsets within semantic block. Use value, confirmed eventId, or endOf anchor ID. Optional exclusive end makes a range. Reviewed by default.",vec!["projectId","operationId","documentId","expectedRevision","items"]),
         ("manage_timeline","Full write only. Use get_project revision. Create with name, update by timelineId or plotId. No deletion.",vec!["projectId","operationId","expectedRevision","action"]),
         ("propose_events","Up to 10 new events (title) or patches (eventId,expectedRevision). Sources need documentId and sourceRevision. Pending unless direct writes enabled.",vec!["projectId","operationId","items"]),
-        ("list_reviews","Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
+        ("list_reviews","Filter by routeId/issueId. Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
         ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
         ("get_context","Writing context with confirmed memories and sources. Use time or eventId, never both. Default ~2000 tokens. Reuse knownDigest.",vec!["projectId"]),
@@ -160,7 +160,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("read_documents","1-10 docs, semantic by default. Per-item time errors. Resume nextOffset with revision, unread docs at nextIndex. 64 KiB.",vec!["projectId","documents"]),
         ("get_changes","No cursor: baseline. Pass cursor for net changes incl. timeContextChanged; pageToken alone to continue. Save final cursor. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
         ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
-        ("get_references","Links and Flag tokens. On a Flag document flagReport=true checks one reading path. Optional includePlans (preview), includeExcerpts, routeId or choices, reading.mode=preview|trial.",vec!["projectId","documentId"]),
+        ("get_references","Links and Flag tokens. Flag: flagReport=true checks one path or compareRoutes summarizes several. Optional includePlans (preview), includeExcerpts, routeId or choices, reading.mode=preview|trial.",vec!["projectId","documentId"]),
         ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
         ("delete_project","Delete project and preserve recovery data. Requires project revision.",vec!["projectId","expectedRevision","operationId"]),
@@ -226,7 +226,11 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         if name=="manage_branches"{
             properties.insert("patch".into(),json!({"type":"object","description":"Partial arrays. groups[{id,name}], nodes[{id,groupId,kind:choice|event|merge|condition|ending,title,eventId?,options?:[{id,label}],condition?}], links[{from,to,optionId?}], routes[{id,name,choices}], overrides[{routeId,eventId,timelineId,start,at?,end?}]. Rules {kind:all|any|not,items}, {kind:choice,nodeId,optionId}, {kind:event,eventId}, {kind:manual,label,value:yes|no|unknown}, {kind:fact,factId,op:eq|gte|lte|exists,value?}, {kind:pending}."}));
         }
+        if matches!(name,"get_references"|"get_relations"|"get_review_context"){properties.insert("compareRoutes".into(),json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64}));}
         if name=="get_branches"{
+            for k in ["findEventId","findNodeId"]{properties.insert(k.into(),json!({"type":"string"}));}
+            properties.insert("explore".into(),json!({"type":"boolean"}));
+            properties.insert("maxPaths".into(),json!({"type":"integer","minimum":1,"maximum":4096}));
             properties.insert("reading".into(),json!({"type":"object","additionalProperties":false,"required":["mode"],
                 "description":"Visible chapters in reading order or projected text by documentId (offset in characters). trial stops at next choice. Use choices to answer.",
                 "properties":{"mode":{"type":"string","enum":["preview","trial"]},"documentId":{"type":"string"},"startId":{"type":"string"}}}));
@@ -261,20 +265,20 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             else {properties.insert("time".into(),time);}
         }
         let optional:&[&str]=match name {
-            "get_branches"=> &["groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens","reading"],
-            "get_relations"=> &["time","eventId","phase","timelineId","compareEventId","settingId","viewerId","includeSecrets","includeHistory","offset","maxTokens","knownDigest","knownResultDigest"],
+            "get_branches"=> &["findEventId","findNodeId","explore","maxPaths","groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens","reading"],
+            "get_relations"=> &["compareRoutes","time","eventId","phase","timelineId","compareEventId","settingId","viewerId","includeSecrets","includeHistory","offset","maxTokens","knownDigest","knownResultDigest"],
             "propose_relations"=> &["eventId"],
             "manage_timeline"=> &["name","timelineId","plotId","group","description","mode","color","periods"],
             "list_events"|"get_timeline"=> &["eventId","timelineId","plotId","unplanned","includeSchedules","includeChanges","person","participantId","placeId","parentId","documentId","importance","status","progress","query","offset","limit","maxTokens","knownDigest","changesOnly"],
-            "list_reviews"=> &["reviewId","replyOffset","documentId","status","limit","offset"],
-            "get_review_context"=> &["check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
+            "list_reviews"=> &["issueId","reviewId","replyOffset","documentId","status","limit","offset"],
+            "get_review_context"=> &["visibleOnly","checkEnding","inspection","compareRoutes","issueId","includeSecrets","check","documentId","excerpt","changedOnly","maxTokens","knownDigest","offset","query"],
             "get_context"=> &["time","includeRelations","settingId","viewerId","includeSecrets","eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
             "get_project" => &["includeSettingTypes"],
             "list_directories" => &["offset","limit"],
             "list_documents"|"search_documents"=> &["offset","limit","kind","view","settingType","includeSummary"],
-            "get_references"=> &["flagReport","includePlans","includeExcerpts","includeSecrets","maxTokens","knownDigest","reading","offset"],
+            "get_references"=> &["compareRoutes","flagReport","includePlans","includeExcerpts","includeSecrets","maxTokens","knownDigest","reading","offset"],
             "read_document"=> &["includeSecrets","eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode","includeSecrets"],
             "get_changes"=> &["cursor","pageToken","limit"],

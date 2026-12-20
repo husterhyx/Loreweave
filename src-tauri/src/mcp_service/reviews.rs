@@ -17,10 +17,14 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Board {
     threads: Vec<Thread>,
     checks: Vec<Check>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    audit: BTreeMap<String, Value>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Check {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    route: String,
     document_id: String,
     check: String,
     excerpt: String,
@@ -31,6 +35,10 @@ struct Check {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Thread {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    route_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    issue_id: String,
     id: String,
     document_id: String,
     source_revision: String,
@@ -64,6 +72,12 @@ impl Thread {
         let mut v = json!({"reviewId":self.id,"revision":self.revision(),"documentId":self.document_id,
             "status":self.status,"kind":self.kind,"text":self.text.chars().take(100).collect::<String>(),
             "stale":stale,"replyCount":self.replies.len()});
+        if !self.route_id.is_empty() {
+            v["routeId"] = json!(self.route_id)
+        }
+        if !self.issue_id.is_empty() {
+            v["issueId"] = json!(self.issue_id)
+        }
         if let Some(last) = self
             .replies
             .iter()
@@ -112,6 +126,10 @@ impl Board {
         Ok(i)
     }
 }
+pub(super) fn audit_state(c: &Connection) -> Result<BTreeMap<String, Value>> {
+    Ok(Board::load(c)?.audit)
+}
+
 pub(super) fn snapshot(c: &Connection) -> Result<Value> {
     Ok(json!(Board::load(c)?))
 }
@@ -157,12 +175,12 @@ pub(super) fn schema(name: &str, p: &mut serde_json::Map<String, Value>) {
                 "items":{"type":"object","additionalProperties":false,"properties":{
                     "documentId":s,"sourceRevision":s,"excerpt":s,"kind":s,"text":s,"replacement":s,
                     "evidenceId":s,"evidenceRevision":s,"reviewId":s,"expectedRevision":s,
-                    "completed":{"type":"boolean"},"check":s
+                    "routeId":s,"issueId":s,"choices":{"type":"object","additionalProperties":{"type":"string"}},"completed":{"type":"boolean"},"check":s
                 }}}),
             );
         }
         "list_reviews" => {
-            for k in ["reviewId", "status"] {
+            for k in ["reviewId", "status", "issueId", "routeId"] {
                 p.insert(k.into(), s.clone());
             }
             p.insert("replyOffset".into(), json!({"type":"integer","minimum":0}));
@@ -172,10 +190,18 @@ pub(super) fn schema(name: &str, p: &mut serde_json::Map<String, Value>) {
             );
         }
         "get_review_context" => {
+            p.insert("issueId".into(), s.clone());
+            p.insert("checkEnding".into(), json!({"type":"boolean"}));
+            p.insert(
+                "inspection".into(),
+                json!({"type":"string","enum":["issues","coverage","compare","flags"]}),
+            );
+            p.insert("includeSecrets".into(), json!({"type":"boolean"}));
             for k in ["check", "excerpt", "knownDigest"] {
                 p.insert(k.into(), s.clone());
             }
             p.insert("changedOnly".into(), json!({"type":"boolean"}));
+            p.insert("visibleOnly".into(), json!({"type":"boolean"}));
             p.insert(
                 "maxTokens".into(),
                 json!({"type":"integer","minimum":500,"maximum":6000}),
@@ -265,6 +291,9 @@ struct Index<'a> {
     relation_hashes: BTreeMap<String, String>,
 }
 impl<'a> Index<'a> {
+    fn incomplete(&self) -> bool {
+        self.route.as_ref().is_some_and(|s| s["incomplete"] == true)
+    }
     fn new(c: &'a Connection) -> Result<Self> {
         Self::routed(c, &Value::Null)
     }
@@ -380,16 +409,16 @@ impl<'a> Index<'a> {
     }
 
     // The check follows directly linked settings, confirmed memories and explicit evidence.
-    fn signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
-        self.for_document(id)?.scoped_signature(b, id, excerpt)
-    }
     fn scoped_signature(&mut self, b: &Board, id: &str, excerpt: &str) -> Result<String> {
         let mut links = self.source(id)?.links.clone();
         links.insert(id.into());
         links.extend(
             b.threads
                 .iter()
-                .filter(|t| t.document_id == id)
+                .filter(|t| {
+                    t.document_id == id
+                        && (t.route_id.is_empty() || self.flag_selector["routeId"] == t.route_id)
+                })
                 .filter_map(|t| t.evidence_id.clone()),
         );
         let mut deps = vec![json!(self.global)];
@@ -404,7 +433,10 @@ impl<'a> Index<'a> {
         )? {
             deps.push(json!(time))
         }
-        for t in b.threads.iter().filter(|t| t.document_id == id) {
+        for t in b.threads.iter().filter(|t| {
+            t.document_id == id
+                && (t.route_id.is_empty() || self.flag_selector["routeId"] == t.route_id)
+        }) {
             if t.author == "author" || t.replies.iter().any(|r| r["author"] == "author") {
                 deps.push(json!([
                     t.id,
@@ -430,6 +462,14 @@ impl<'a> Index<'a> {
     }
 }
 
+fn selector(a: &Value, inherited: Option<&str>) -> String {
+    let id = a["routeId"].as_str().or(inherited).unwrap_or("");
+    if let Some(choices) = a.get("choices") {
+        format!("choices:{}", doc::hash(&json!([id, choices])))
+    } else {
+        id.into()
+    }
+}
 fn add(c: &Connection, b: &mut Board, a: &Value, author: &str) -> Result<Value> {
     let text = bounded(a, "text", 2000)?;
     if a.get("reviewId").is_some() {
@@ -451,6 +491,17 @@ fn add(c: &Connection, b: &mut Board, a: &Value, author: &str) -> Result<Value> 
     let s = Source::load(c, id)?.ok_or("NOT_FOUND: document")?;
     if string(a, "sourceRevision")? != s.revision {
         return Err("VERSION_CONFLICT: document".into());
+    }
+    let route_id = a["routeId"].as_str().unwrap_or_default();
+    let issue_id = a["issueId"].as_str().unwrap_or_default();
+    if !route_id.is_empty() {
+        super::events::Board::for_query(c, &json!({"routeId":route_id}), false)?;
+    }
+    if a.get("choices").is_some() {
+        return Err("INVALID_ARGUMENT: choices only for completed".into());
+    }
+    if !issue_id.is_empty() {
+        super::events::branches::audit::validate_issue(c, issue_id, route_id)?;
     }
     let q = excerpt(a, &s)?;
     let kind = if a.get("kind").is_some() {
@@ -479,6 +530,8 @@ fn add(c: &Connection, b: &mut Board, a: &Value, author: &str) -> Result<Value> 
     if author == "ai" {
         if let Some(t) = b.threads.iter().find(|t| {
             t.author == author
+                && t.route_id == route_id
+                && t.issue_id == issue_id
                 && t.document_id == id
                 && t.excerpt == q
                 && t.kind == kind
@@ -492,6 +545,8 @@ fn add(c: &Connection, b: &mut Board, a: &Value, author: &str) -> Result<Value> 
     }
     let (prefix, suffix) = context(&s.text, &q);
     let t = Thread {
+        route_id: route_id.into(),
+        issue_id: issue_id.into(),
         id: uuid::Uuid::new_v4().to_string(),
         document_id: id.into(),
         source_revision: s.revision,
@@ -525,7 +580,13 @@ pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
             if item.as_object().unwrap().keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "documentId" | "sourceRevision" | "check" | "excerpt" | "completed"
+                    "documentId"
+                        | "sourceRevision"
+                        | "check"
+                        | "excerpt"
+                        | "completed"
+                        | "routeId"
+                        | "choices"
                 )
             }) {
                 return Err("INVALID_ARGUMENT: separate findings from completion".into());
@@ -546,11 +607,28 @@ pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
         }
         let check = check_name(item)?;
         let q = excerpt(item, s)?;
-        let fingerprint = index.signature(&board, id, &q)?;
-        board
-            .checks
-            .retain(|x| x.document_id != id || x.check != check || x.excerpt != q);
+        let explicit = item.get("routeId").is_some() || item.get("choices").is_some();
+        let mut selected;
+        let scope = if explicit {
+            selected = Index::routed(c, item)?;
+            &mut selected
+        } else {
+            let inherited = index.for_document(id)?;
+            if inherited.route.is_none() && body_route(c, id)?.is_some() {
+                return Err("INVALID_ARGUMENT: 正文路线待确定，请指定审阅路线".into());
+            }
+            inherited
+        };
+        if scope.incomplete() {
+            return Err("INVALID_ARGUMENT: 请补齐路线选择，确认未定事件和结局条件后再登记完成".into());
+        }
+        let route = selector(&scope.flag_selector, None);
+        let fingerprint = scope.scoped_signature(&board, id, &q)?;
+        board.checks.retain(|x| {
+            x.document_id != id || x.check != check || x.excerpt != q || x.route != route
+        });
         board.checks.push(Check {
+            route,
             document_id: id.into(),
             check: check.into(),
             excerpt: q,
@@ -565,6 +643,38 @@ pub(super) fn submit(c: &Connection, a: &Value) -> Result<Value> {
 
 pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let b = Board::load(c)?;
+    let visible = a["visibleOnly"] == true;
+    if visible
+        && (name != "get_review_context"
+            || a.get("documentId").is_some()
+            || (a.get("routeId").is_none() && a.get("choices").is_none()))
+    {
+        return Err(
+            "INVALID_ARGUMENT: visibleOnly 仅用于指定 routeId 或 choices 的项目审阅队列".into(),
+        );
+    }
+    if name == "get_review_context"
+        && (a.get("inspection").is_some()
+            || a.get("issueId").is_some()
+            || a.get("compareRoutes").is_some()
+            || a.get("checkEnding").is_some())
+    {
+        if visible {
+            return Err("INVALID_ARGUMENT: visibleOnly 不能用于综合检查".into());
+        }
+        let mut request = a.clone();
+        if request.get("inspection").is_none() {
+            request["inspection"] = json!("issues")
+        }
+        if request["inspection"] == "flags" && a.get("documentId").is_some() {
+            request["flagId"] = request
+                .as_object_mut()
+                .unwrap()
+                .remove("documentId")
+                .unwrap()
+        }
+        return super::events::branches::audit::query(c, &request);
+    }
     let mut request = a.clone();
     if name == "get_review_context" && a.get("routeId").is_none() && a.get("choices").is_none() {
         if let Some(id) = a["documentId"].as_str() {
@@ -579,6 +689,9 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let mut index = Index::routed(c, &request)?;
     if name == "list_reviews" {
         if let Some(id) = a["reviewId"].as_str() {
+            if a.get("issueId").is_some() || a.get("routeId").is_some() {
+                return Err("INVALID_ARGUMENT: reviewId 不能与路线或问题筛选混用".into());
+            }
             let t = b
                 .threads
                 .iter()
@@ -595,11 +708,30 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
             }
             return Ok(v);
         }
+        if let Some(route) = a["routeId"].as_str() {
+            super::events::Board::for_query(c, &json!({"routeId":route}), false)?;
+        }
+        let mut prior = BTreeSet::new();
+        if let Some(id) = a["issueId"].as_str() {
+            let docs: BTreeSet<_> = b
+                .threads
+                .iter()
+                .filter(|t| !t.issue_id.is_empty() && t.issue_id != id)
+                .map(|t| t.document_id.as_str())
+                .collect();
+            if !docs.is_empty() {
+                prior = super::events::branches::audit::prior_issue_keys(c, id, docs)?;
+            }
+        }
         let mut items = vec![];
         for t in b.threads.iter().rev().filter(|t| {
-            a["documentId"]
-                .as_str()
-                .is_none_or(|id| id == t.document_id)
+            a["routeId"].as_str().is_none_or(|r| r == t.route_id)
+                && a["issueId"]
+                    .as_str()
+                    .is_none_or(|i| i == t.issue_id || prior.contains(&t.issue_id))
+                && a["documentId"]
+                    .as_str()
+                    .is_none_or(|id| id == t.document_id)
                 && a["status"].as_str().is_none_or(|s| s == t.status)
         }) {
             items.push(t.compact(index.stale(t)?))
@@ -612,13 +744,18 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     }
     let check = check_name(a)?;
     let mut selection = String::new();
+    let query = a["query"].as_str().unwrap_or("").to_lowercase();
+    if query.len() > 1024 {
+        return Err("INVALID_ARGUMENT: query too long".into());
+    }
     let ids = if let Some(id) = a["documentId"].as_str() {
         selection = excerpt(a, index.source(id)?)?;
         vec![id.to_string()]
+    } else if a.get("excerpt").is_some() {
+        return Err("INVALID_ARGUMENT: specify documentId for excerpt".into());
+    } else if visible {
+        super::events::branches::visible_chapters(c, &request, &query)?
     } else {
-        if a.get("excerpt").is_some() {
-            return Err("INVALID_ARGUMENT: specify documentId for excerpt".into());
-        }
         c.prepare("SELECT id FROM documents ORDER BY id")
             .map_err(err)?
             .query_map([], |r| r.get::<_, String>(0))
@@ -627,38 +764,72 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
             .map_err(err)?
     };
     let mut queue = vec![];
-    let query = a["query"].as_str().unwrap_or("").to_lowercase();
-    if query.len() > 1024 {
-        return Err("INVALID_ARGUMENT: query too long".into());
-    }
     let checks: BTreeMap<_, _> = b
         .checks
         .iter()
-        .filter(|x| x.check == check && x.excerpt == selection)
+        .filter(|x| {
+            x.check == check
+                && x.excerpt == selection
+                && x.route
+                    == selector(
+                        &request,
+                        if request.get("choices").is_none() {
+                            index
+                                .times
+                                .review_routes
+                                .get(&x.document_id)
+                                .map(String::as_str)
+                        } else {
+                            None
+                        },
+                    )
+        })
         .map(|x| (&x.document_id, x))
         .collect();
+    let mut full_keys = Vec::new();
     for id in ids {
-        if !query.is_empty() {
+        if !visible && !query.is_empty() {
             let s = index.source(&id)?;
             if !s.title.to_lowercase().contains(&query) && !s.text.to_lowercase().contains(&query) {
                 continue;
             }
         }
+        let scope = index.for_document(&id)?;
+        let signature = scope.scoped_signature(&b, &id, &selection)?;
         let state = match checks.get(&id) {
+            None if b
+                .checks
+                .iter()
+                .any(|x| x.document_id == id && x.check == check && x.excerpt == selection) =>
+            {
+                "recheck"
+            }
             None => "unchecked",
-            Some(x) if x.fingerprint == index.signature(&b, &id, &selection)? => "current",
+            Some(x) if !scope.incomplete() && x.fingerprint == signature => "current",
             _ => "recheck",
         };
         if state != "current" || a["changedOnly"] != true {
+            full_keys.push(signature);
             queue.push((id, state))
         }
     }
     let budget = a["maxTokens"].as_u64().unwrap_or(2000) as usize;
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-    let mut out = json!({"check":check,"scope":if selection.is_empty(){"document"}else{"selection"},
+    let result_digest = doc::hash(&json!([
+        check,
+        request.get("routeId"),
+        request.get("choices"),
+        visible,
+        &queue,
+        full_keys
+    ]));
+    let mut out = json!({"resultDigest":result_digest,"check":check,"scope":if selection.is_empty(){"document"}else{"selection"},
         "total":queue.len(),"documents":[],"omittedDetails":0,"estimatedTokens":9999,"digest":"0".repeat(64)});
     if let Some(route) = &index.route {
         out["route"] = route.clone();
+    }
+    if visible {
+        out["visibleOnly"] = json!(true);
     }
     let mut details = vec![];
     let mut seen_events = BTreeSet::new();
@@ -666,8 +837,8 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     for (id, state) in queue.iter().skip(offset).take(20) {
         let s = index.source(id)?;
         let mut item = json!({"documentId":id,"revision":s.revision,"title":s.title,"state":state});
-        if *state != "unchecked" {
-            item["checkedAt"] = json!(checks[id].at);
+        if let Some(entry) = checks.get(id) {
+            item["checkedAt"] = json!(entry.at);
         }
         let mut next = out.clone();
         next["documents"].as_array_mut().unwrap().push(item);
@@ -677,7 +848,9 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         out = next;
         count += 1;
         let mut links = s.links.clone();
-        for t in b.threads.iter().rev().filter(|t| t.document_id == *id) {
+        for t in b.threads.iter().rev().filter(|t| {
+            t.document_id == *id && (t.route_id.is_empty() || request["routeId"] == t.route_id)
+        }) {
             if let Some(e) = &t.evidence_id {
                 links.insert(e.clone());
             }
@@ -766,7 +939,7 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     out["omittedDetails"] = json!(omitted);
     let digest = doc::hash(&json!([signature, out]));
     if a["knownDigest"] == digest {
-        return Ok(json!({"unchanged":true,"digest":digest}));
+        return Ok(json!({"unchanged":true,"digest":digest,"resultDigest":result_digest}));
     }
     out["digest"] = json!(digest);
     out["estimatedTokens"] = json!(tokens(&out.to_string()));
@@ -873,6 +1046,50 @@ fn change(c: &Connection, b: &mut Board, i: usize, a: &Value, undo: bool) -> Res
 }
 // Only desktop decisions can acknowledge changes. Never rebase the original
 // undo context of an accepted edit, even when its excerpt still exists.
+fn flag_leave(c: &Connection, a: &Value) -> Result<Value> {
+    let id = string(a, "flagId")?;
+    let key = string(a, "key")?;
+    let route = string(a, "routeId")?;
+    if route != "*" {
+        super::events::Board::for_query(c, &json!({"routeId":route}), false)?;
+    }
+    let d = reads::lookup(c, id)?.ok_or("NOT_FOUND: Flag")?;
+    if d.kind != "flag" || d.revision != string(a, "documentRevision")? {
+        return Err("VERSION_CONFLICT: 请重新读取伏笔计划".into());
+    }
+    let mut tree = doc::parse(&d.content);
+    let plan = tree["content"]
+        .as_array_mut()
+        .and_then(|blocks| {
+            blocks.iter_mut().find(|n| {
+                n["type"] == "flagPlan" && n["attrs"]["id"] == key && n["attrs"]["phase"] == "setup"
+            })
+        })
+        .ok_or("请先在 Flag 文档建立对应的铺垫计划")?;
+    let mut leaves = plan["attrs"]["leaves"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if route != "*" && leaves.iter().any(|v| v["routeId"] == "*") {
+        return Err("请先撤销全部路线的留白".into());
+    }
+    if route == "*" && a["remove"] != true && leaves.iter().any(|v| v["routeId"] != "*") {
+        return Err("已有单独的路线留白，请在伏笔计划中调整以保留原有说明".into());
+    }
+    leaves.retain(|v| v["routeId"] != route);
+    if a["remove"] != true {
+        leaves.push(json!({"routeId":route,"reason":bounded(a,"reason",500)?}))
+    }
+    plan["attrs"]["leaves"] = json!(leaves);
+    let raw = tree.to_string();
+    c.execute(
+        "UPDATE documents SET content=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+        params![raw, id],
+    )
+    .map_err(err)?;
+    doc::sync_references(c, id, &raw)?;
+    Ok(json!(reads::lookup(c, id)?))
+}
 fn decide(c: &Connection, b: &mut Board, a: &Value) -> Result<()> {
     let i = b.find(a)?;
     let t = &mut b.threads[i];
@@ -958,7 +1175,7 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
                 .is_some_and(|s| unique(&s.text, t.anchor()).is_some()));
         rows.push(v)
     }
-    Ok(json!({"threads":rows,"checked":b.checks.len()}))
+    Ok(json!({"threads":rows,"checked":b.checks.len(),"auditRevision":doc::hash(&json!(b.audit))}))
 }
 #[tauri::command]
 pub(crate) fn project_reviews(project_id: String) -> Result<Value> {
@@ -979,6 +1196,30 @@ pub(crate) fn save_review(project_id: String, action: Value) -> Result<Value> {
     let mut selected = action["reviewId"].clone();
     match string(&action, "type")? {
         "add" | "reply" => selected = add(&tx, &mut b, &action, "author")?["reviewId"].clone(),
+        "flagLeave" => document = flag_leave(&tx, &action)?,
+        "audit" => {
+            let route = action["routeId"].as_str().unwrap_or("");
+            if !route.is_empty() {
+                super::events::Board::for_query(&tx, &json!({"routeId":route}), false)?;
+            }
+            let decision = string(&action, "decision")?;
+            let key = if matches!(decision, "finish" | "writing") {
+                format!("finish:{route}")
+            } else {
+                let id = string(&action, "issueId")?;
+                if !matches!(decision, "intentional" | "deferred" | "ignored" | "reopen")
+                    || id.len() > 128
+                {
+                    return Err("INVALID_ARGUMENT: action".into());
+                }
+                format!("issue:{id}:{route}")
+            };
+            if matches!(decision, "writing" | "reopen") {
+                b.audit.remove(&key);
+            } else {
+                b.audit.insert(key,json!({"decision":decision,"fingerprint":action["fingerprint"],"reason":action["reason"],"at":now()}));
+            }
+        }
         "status" | "recheck" => decide(&tx, &mut b, &action)?,
         "apply" | "undo" => {
             let i = b.find(&action)?;

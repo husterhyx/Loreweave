@@ -12,7 +12,7 @@ export function invoke<T>(command: string, args?: Record<string, unknown>): Prom
     localWriteGeneration++;
     writes.add(promise);
     const reviewAction = (args?.action as { type?: string })?.type;
-    const localOnly = command === "save_timeline" || command === "save_library" || (command === "save_review" && reviewAction !== "apply" && reviewAction !== "undo");
+    const localOnly = command === "save_timeline" || command === "save_library" || (command === "save_review" && reviewAction !== "apply" && reviewAction !== "undo" && reviewAction !== "flagLeave");
     void promise.then(() => {
       writes.delete(promise);
       if (!localOnly) window.dispatchEvent(new Event("loreweave-local-saved"));

@@ -1,3 +1,5 @@
+import { Condition } from "./BranchForms";
+import { emptyStory, initialRule } from "../lib/branches";
 import { ChangesEditor, changeError, bindFields } from "./FactEditor";
 import EventSchedules from "./EventSchedules";
 import { useEffect, useMemo, useState } from "react";
@@ -542,6 +544,28 @@ export default function EventEditor({
           />
           轻量事件（故事顺序中默认收起）
         </label>
+        <details className="audit-requirement">
+          <summary>发生前的状态要求 · {draft.requirement ? "已设置" : "可选"}</summary>
+          <small>只在路线检查时核对，不改变事件是否发生。</small>
+          {draft.requirement ? (
+            <>
+              <Condition
+                data={{ board, story: board.branches ?? emptyStory, docs }}
+                node={{ kind: "event", id: "", groupId: "", title: draft.title, eventId: draft.id }}
+                rule={draft.requirement}
+                change={(requirement) => patch({ requirement })}
+              />
+              <button type="button" onClick={() => patch({ requirement: null })}>
+                移除要求
+              </button>
+            </>
+          ) : (
+            <button type="button" onClick={() => patch({ requirement: initialRule("fact") })}>
+              <Plus size={14} />
+              添加要求
+            </button>
+          )}
+        </details>
         <ChangesEditor
           board={board}
           docs={docs}

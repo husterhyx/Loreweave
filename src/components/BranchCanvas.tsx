@@ -67,6 +67,7 @@ function keepVisible(view: View, positions: Map<string, Point>, stage: HTMLEleme
   return result;
 }
 type Props = {
+  audit?: import("../lib/audit").AuditLink;
   story: Story;
   group: string;
   selected?: string;
@@ -91,6 +92,7 @@ export default function BranchCanvas({
   move,
   title,
   jump,
+  audit,
 }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const [horizontal, rotate] = useState(false);
@@ -360,7 +362,13 @@ export default function BranchCanvas({
               onFocus={(e) => {
                 if (e.target.matches(":focus-visible")) reveal(n.id);
               }}
-              onContextMenu={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.stopPropagation();
+                if (!audit || !["event", "ending", "merge"].includes(n.kind)) return;
+                e.preventDefault();
+                select(n);
+                audit({ mode: "issues", nodeId: n.id, focus: true });
+              }}
             >
               <button
                 type="button"

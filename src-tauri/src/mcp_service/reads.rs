@@ -659,6 +659,7 @@ pub(super) fn execute(name: &str, id: &str, args: &Value) -> Result<Value> {
         "get_references" => {
             let did = string(args, "documentId")?;
             let d = lookup(&tx, did)?.ok_or("NOT_FOUND: document")?;
+            if args.get("compareRoutes").is_some(){if args["flagReport"]!=true{return Err("INVALID_ARGUMENT: compareRoutes requires flagReport".into())}let mut a=args.clone();a["inspection"]=json!("flags");a["flagId"]=json!(did);a.as_object_mut().unwrap().remove("documentId");return super::events::branches::audit::query(&tx,&a)}
             if args["flagReport"] == true {
                 return super::events::branches::flags::query(&tx, args, &d.revision);
             }

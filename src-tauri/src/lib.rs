@@ -32,6 +32,7 @@ pub fn run() {
             mcp_service::memory::save_library,
             mcp_service::events::project_timeline,
             mcp_service::events::branches::preview_route,
+            mcp_service::events::branches::audit::inspect_story,
             mcp_service::events::branches::flags::flag_report,
             mcp_service::events::save_timeline,
             mcp_service::reviews::project_reviews,

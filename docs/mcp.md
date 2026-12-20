@@ -1,6 +1,6 @@
 # 使用 MCP 连接 AI
 
-Loreweave 1.12.0 开发版内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
+Loreweave 1.13.0 开发版内置本机 MCP Server。外部 AI 可以浏览、搜索和管理你授权的创作项目；Loreweave 必须保持打开。无需安装 Node.js 或额外的 MCP 服务程序。
 
 ## 连接步骤
 
@@ -101,7 +101,7 @@ tool_timeout_sec = 120
 
 ## 项目记忆与写作上下文
 
-在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.12.0 共 44 个。若客户端仍显示 42 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_branches`，再用只读工具 `get_branches` 验证新连接。仅能列出工具不代表服务当前在线。
+在「应用设置 → AI 功能 → 本机服务」展开版本号旁的工具数量，可查看当前程序注册的工具。1.13.0 共 44 个。若客户端仍显示 42 个或更少，先确认运行的程序已更新、服务已开启、连接地址一致，再重新连接客户端并查询工具清单。可检查工具清单是否包含 `manage_branches`，再用只读工具 `get_branches` 验证新连接。仅能列出工具不代表服务当前在线。
 
 1.4.0 可沿用原配置，重新连接后应能看到下列三个工具。项目类型、创作说明、记忆、摘要和历史只保存在本机，包含在完整项目备份中。导入会新建副本，需单独授权。旧版项目默认归入“通用”。项目管理菜单的「项目设置」可以更改类型、说明和接受策略，切换类型不会重建目录。
 
@@ -168,6 +168,12 @@ tool_timeout_sec = 120
 
 ```json
 {"projectId":"项目ID","check":"consistency","changedOnly":true,"maxTokens":2000}
+```
+
+只想检查一条路线读到的正文时，传入 `visibleOnly=true` 和 `routeId` 或 `choices`。返回顺序与路线预览一致，排除其他路线、被跳过的章节和非正文文档。此时 `query` 只匹配标题和该路线可见的正文。可配合 `changedOnly` 和分页使用。省略 `visibleOnly` 保留原来的项目范围。请勿与 `documentId`、`excerpt` 或综合检查混用。
+
+```json
+{"projectId":"项目ID","routeId":"night","visibleOnly":true,"changedOnly":true,"maxTokens":500}
 ```
 
 - 按检查类型、文档和选区分别登记。状态为 `unchecked`、`current` 或 `recheck`。增量查询仅返回未查或需复查内容，首次使用可能包含整个项目。检查依据包括正文、直接引用、关联 Flag、明确关联的依据文档、相关来源记忆、无标签通用规则及作者讨论。隐含关系需要额外检索。
@@ -633,6 +639,42 @@ tool_timeout_sec = 120
 - 正文用 `insert_flag` 传项目和正文 ID、伏笔的 `targetId`、`blockIndex`、`phase`、正文 `expectedRevision` 和唯一的 `operationId`。可加同类型的 `planId`，返回独立 `tokenId`。段末插入沿用末尾的局部范围。用 `update_flag` 修改该标记，`remove_flag` 只删除这一处。
 - 回收可传 `setupIds`，使用同一伏笔中铺垫计划的 ID，或未绑定计划的铺垫 `tokenId`。本次标记指定的对应优先，空数组表示稍后指定。省略时，沿用这条阅读路线中同一回收计划首次明确的对应，包括手动指定的多处铺垫。单次改选只影响该处。首次使用时优先采用计划里的对应，未指定时仅自动匹配此前唯一待回收的铺垫。默认最终回收，`stage:true` 表示阶段回收。
 - 首次指定的铺垫已删除或尚未出现时，后续沿用该计划的回收也会提示核对，并保留其他铺垫的待交代状态。修正首次对应或恢复原铺垫后，沿用该对应的标记会重新计算。
+
+## 综合检查与跨路线查询
+
+1.13.0 沿用 44 个工具。以下调用均需传入已授权的 `projectId`。命名路线使用 `routeId`，并排读取用 `compareRoutes`，传 1 至 64 个不同的路线 ID。不要同时传两种范围。未指定路线时，综合检查遍历已保存路线，只有线性正文时按全稿检查。
+
+| 目的 | 工具和参数 | 结果 |
+| --- | --- | --- |
+| 查找结局或事件 | `get_branches` 传 `findNodeId` 或 `findEventId` | `found` 返回一组可用于预演的 `choices`。另有 `unreachable`、`unknown` 和 `limited` |
+| 检查剧情覆盖 | `get_branches(explore=true, maxPaths=512)` | 含已查路径数、覆盖数和未覆盖节点。只有 `exhaustive=true` 且条件可确定才判为不可达 |
+| 查看已保存路线的缺口 | `get_review_context(inspection="coverage")` | 未经过和条件未定的节点，不计入待核对数 |
+| 读取问题 | `get_review_context(inspection="issues")` | 按路线返回问题、级别和关联 ID。`issueCount` 按问题编号去重，`total` 按返回行统计 |
+| 核对具体依据 | `get_review_context(issueId=…, routeId=…)` | 按需返回适用要求与实际值。临时结尾检查的问题也传 `checkEnding=true` |
+| 对比各路线的状态 | `get_relations(compareRoutes=[…], eventId=…, phase="before", timelineId=…)` | 单路线和多路线都默认取发生后。核对事件要求时显式传 `before`。省略事件时比较各路线最后的已安排事件。可加 `settingId`，不能同时指定正文位置、人物视角或历史对比 |
+| 批量核对伏笔 | `get_review_context(inspection="flags", compareRoutes=[…])` | 每条路线、每篇 Flag 的摘要。单篇可用 `get_references(documentId=…, flagReport=true, compareRoutes=[…])`，计划与摘录仍按单条路线读取 |
+
+**建议的读取顺序**　先用 500 Token 请求一次问题摘要，有需要再用问题编号和路线读取依据，最后只读相关正文或事件。默认不含秘密。作者明确要求时可使用 `includeSecrets=true`。即使模型可以提出建议，作者仍在桌面端决定是否标记刻意安排、修改留白或标记完成。
+
+```json
+{"projectId":"项目ID","inspection":"issues","compareRoutes":["warm","quiet"],"maxTokens":500}
+```
+
+分页时将 `nextOffset` 传给下一次查询的 `offset`，保持其他范围与预算不变。`resultDigest` 覆盖整份可见结果。需要核对后页变化时也比较它。若看到 `detailsOmitted`，请增大预算或缩小范围。达到搜索上限、返回 `incomplete=true` 或仍有未读页面时，不能声称已完成全稿核对。
+
+`submit_review.items[]` 的建议可以带 `issueId` 和 `routeId`，使用 `list_reviews` 的同名参数筛选。单篇审阅完成记录带 `documentId`、`sourceRevision`、`completed=true`、`check` 和对应的路线或选择组合。未显式指定路线时继承整篇正文路线。检查完成记录只覆盖该文档或选区，不会把整条路线标记为完成。
+
+- 显式指定 `routeId`、传入 `choices` 与自动继承正文路线使用相同的完成条件。缺少必答选择、事件未定或当前路线的结局仍为 `unknown` 或 `pending` 时，`get_review_context` 返回 `route.incomplete=true`，`submit_review` 会拒绝登记完成。原来误登为完成的记录显示为 `recheck`，可用 `changedOnly=true` 重新获取。确认条件后重新审阅并提交即可。
+- 事件状态问题用 `documentId` 标出主要定位文档，`documentIds` 包含原文来源、相关文档及当前路线可见的时间锚点所在正文。以其中任一篇正文反查都会得到同一个问题。补充来源后，问题编号和关联批注保持不变，依据变动时会重新提示。
+- 读完正文也可能尚未确定结局。综合检查会提示核对条件并返回 `incomplete=true`，此时不判定结尾遗漏。如果当前选择已排除某个结局，仅修改该结局的条件不会使本路线的完成记录失效。
+
+### 事件状态要求
+
+`propose_events.items[].requirement` 沿用剧情条件的规则结构，检查正式事件发生前的状态，不修改事件可达性。以下片段表示事件开始前已经持有旧钥匙。读取事件时传 `includeChanges=true` 可以查看公开要求。
+
+```json
+{"kind":"fact","factId":"has-key","op":"eq","value":"是"}
+```
 
 ## 冲突与恢复
 

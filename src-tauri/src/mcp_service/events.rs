@@ -69,6 +69,8 @@ pub(super) struct Event {
     moves: Vec<Slot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     changes: Vec<world::Change>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    requirement: Option<branches::Rule>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     minor: bool,
     parent_id: String,
@@ -116,6 +118,8 @@ pub(super) struct Board {
     #[serde(skip)]
     route_uncertain: BTreeSet<String>,
     #[serde(skip)]
+    skipped_endings: BTreeSet<String>,
+    #[serde(skip)]
     anchor_times: time::AnchorTimes,
     #[serde(skip)]
     excluded_memories: BTreeSet<String>,
@@ -149,6 +153,7 @@ impl Default for Board {
             route_id: None,
             route_events: BTreeSet::new(),
             route_uncertain: BTreeSet::new(),
+            skipped_endings: BTreeSet::new(),
             anchor_times: Default::default(),
             excluded_memories: BTreeSet::new(),
             clocks: vec![Clock {
@@ -753,6 +758,7 @@ fn prepare(c: &Connection, b: &Board, a: &Value, author: bool) -> Result<(Event,
             }
         }
     }
+    if a.get("requirement").is_some(){ branches::audit::validate_requirement(b,&e,old,author)?; }
     e.validate(b)?;
     Ok((e, base))
 }
@@ -766,7 +772,7 @@ pub(super) fn propose(c: &Connection, a: &Value, full: bool) -> Result<Value> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|v| v.get("changes").is_some()));
+                .any(|v| v.get("changes").is_some()||v.get("requirement").is_some()));
     let mut out = vec![];
     for input in a["items"].as_array().ok_or("INVALID_ARGUMENT: items")? {
         let (e, base) = prepare(c, &b, input, false)?;
@@ -881,6 +887,7 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
                 p.event.validate_bindings(c)?;
                 let mut p = p;
                 world::validate_changes(c, b, &mut p.event.changes, false)?;
+                branches::audit::validate_requirement(b,&p.event,None,true)?;
                 selected = p.event.id.clone();
                 b.put(p.event, &p.base)?;
             }

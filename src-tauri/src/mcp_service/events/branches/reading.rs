@@ -6,9 +6,9 @@ use engine::Status::{Blocked, Reached, Unknown};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Page {
-    id: String,
+    pub(super) id: String,
     title: String,
-    content: String,
+    pub(super) content: String,
     text: String,
     prior: bool,
 }
@@ -18,13 +18,21 @@ pub(super) struct Reading {
     #[serde(skip)]
     pub(super) flags: Vec<flags::Hit>,
     #[serde(skip)]
+    pub(super) anchors: Vec<(Value,usize,String)>,
+    #[serde(skip)]
     pub(super) uncertain_flags: bool,
-    pages: Vec<Page>,
+    pub(super) pages: Vec<Page>,
     trail: Vec<Decision>,
     pub(super) prompt: Option<Value>,
     pub(super) warnings: Vec<String>,
     pub(super) problem: Option<Value>,
     matches: Vec<String>,
+}
+impl Reading {
+    pub(super) fn incomplete(&self, run: &Run) -> bool {
+        run.unanswered > 0 || self.problem.is_some() || self.prompt.is_some()
+            || !self.warnings.is_empty() || self.uncertain_flags
+    }
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -336,6 +344,7 @@ impl Reader<'_> {
             return None;
         }
         if !self.prior {
+            if kind=="timeAnchor" && attrs["stamp"]["eventId"].is_string(){self.result.anchors.push((attrs["stamp"].clone(),self.result.flags.len(),self.doc_id.clone()));}
             flags::collect(n, &self.doc_id, &mut self.result.flags);
         }
         if kind == "storyCue" {
@@ -372,6 +381,20 @@ pub(super) fn project(
 }
 
 // The author card follows the same cues, jumps and scope rules as the reader.
+// Follow the same visible passages and forward jumps as the route preview.
+// Search the projected prose so hidden alternatives cannot cause matches.
+pub(in crate::mcp_service) fn visible_chapters(
+    c: &Connection, a: &Value, query: &str,
+) -> Result<Vec<String>> {
+    let mut args = a.clone();
+    args["reading"] = json!({"mode":"preview"});
+    let (_, _, view) = project(c, &Board::load(c)?, &args, a["includeSecrets"] == true)?;
+    Ok(view.pages.into_iter()
+        .filter(|p| !p.prior && (query.is_empty() || p.title.to_lowercase().contains(query)
+            || p.text.to_lowercase().contains(query)))
+        .map(|p| p.id).collect())
+}
+
 // A draft is supplied only by the editor, never by MCP or an ordinary preview.
 pub(super) fn project_with_draft(
     c: &Connection,

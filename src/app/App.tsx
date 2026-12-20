@@ -405,7 +405,7 @@ export default function App() {
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
   const [newProfile, setNewProfile] = useState(initialProfile);
-  const [branchView,setBranchView]=useState<{projectId:string;active:boolean}>();
+  const [branchView,setBranchView]=useState<{projectId:string;active:boolean;seed?:import("../lib/audit").AuditPreview}>();
   const [readingProject,readProject]=useState<string>();
   const [resumeTrial,offerResume]=useState(false);
   useEffect(()=>{readProject(undefined);offerResume(false)},[project?.id]);
@@ -434,7 +434,7 @@ export default function App() {
   useEffect(() => {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
   }, [project?.id]);
-  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean} | null>(null);
+  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean; inspection?:import("../lib/audit").AuditOpen} | null>(null);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
@@ -712,11 +712,11 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
-  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments);
   const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
+  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board);
   const activeBodyReadingIndex = active?.kind === "body" ? readingBodyDocuments.findIndex((document) => document.id === active.id) : -1;
   const previousBodyDocument = activeBodyReadingIndex > 0 ? readingBodyDocuments[activeBodyReadingIndex - 1] : null;
   const nextBodyDocument = activeBodyReadingIndex >= 0 && activeBodyReadingIndex < readingBodyDocuments.length - 1 ? readingBodyDocuments[activeBodyReadingIndex + 1] : null;
@@ -1293,14 +1293,14 @@ export default function App() {
       setTimelineSession(current => openTimelineSession(current, project.id, request));
     }catch(e){setStatus(String(e))}
   }
-  async function openReviews(selection?:string, reviewId?:string, local = false) {
+  async function openReviews(selection?:string, reviewId?:string, local = false, inspection?:import("../lib/audit").AuditOpen) {
     if (!project) return;
     try {
       await flushPendingSave();
       await settleLocalWrites();
       if (mcpBusyRef.current()) throw new Error("请先处理草稿或等待同步完成");
       reviews.reload();
-      setReviewRequest({ projectId: project.id, selection, reviewId, local });
+      setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection });
     } catch(e) { setStatus(String(e)); }
   }
   async function openMemory(request: LibraryRequest) {
@@ -2808,7 +2808,8 @@ export default function App() {
           saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
         />
       </Suspense>}
-      {branchView?.projectId===project.id&&story.board&&<Suspense fallback={null}><Branches key={project.id} projectId={project.id} board={story.board} docs={documents} active={branchView.active}
+      {branchView?.projectId===project.id&&story.board&&<Suspense fallback={null}><Branches key={project.id} projectId={project.id} board={story.board} docs={documents} active={branchView.active} seed={branchView.seed}
+        audit={t=>{setBranchView({...branchView,active:false});void openReviews(undefined,undefined,false,t)}}
         ready={()=>!mcpBusyRef.current()} close={()=>setBranchView({...branchView,active:false})}
         saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
         openEvent={eventId=>{setBranchView({...branchView,active:false});void openTimeline({eventId})}}
@@ -2820,6 +2821,7 @@ export default function App() {
         <Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={activeId}
           request={timelineSession.request} paused={timelineSession.paused}
+          audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
           ready={() => !mcpBusyRef.current()} close={() => setTimelineSession({ ...timelineSession, paused: true })}
           onSaved={changed=>{story.refresh();if(changed)void refreshExternalChanges();void createAutomaticBackup(project.id)}}
@@ -2829,7 +2831,10 @@ export default function App() {
           }}
         />
       )}
-      {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={activeId}
+      {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} storyBoard={story.board}
+        openEvent={eventId=>{setReviewRequest(null);void openTimeline({eventId})}}
+        previewPath={seed=>{setReviewRequest(null);setBranchView({projectId:project.id,active:true,seed})}}
+        routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={activeId}
         ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
         locate={(id, excerpt) => {
           setReviewRequest(null);

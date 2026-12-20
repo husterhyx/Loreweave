@@ -1,5 +1,6 @@
+import { auditKey, grouped, type Inspection } from "./audit";
 import { flagReport, markers, readPlans, type Reports } from "./flagPlans";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, type ProjectDocument } from "./project-api";
 import type { Memory } from "./memory";
 type StaleMemory = Pick<Memory, "id" | "kind" | "documentId" | "sourceState" | "status" | "text">;
@@ -31,12 +32,18 @@ export type Review = {
   located: boolean;
   replies: { text: string; at: number; author: string; status?: string; from?: string; to?: string }[];
 };
-export type Board = { threads: Review[]; checked: number; selected?: string; document?: ProjectDocument };
+export type Board = {
+  auditRevision?: string;
+  threads: Review[];
+  checked: number;
+  selected?: string;
+  document?: ProjectDocument;
+};
 export function needsReview(t: Review) {
   return t.status === "pending" || t.stale;
 }
-export type Notice = { documentId: string | null; text: string } & (
-  | { category: "reference" | "flag" }
+export type Notice = { issueId?: string; documentId: string | null; text: string } & (
+  | { category: "reference" | "flag" | "route" }
   | { category: "memory"; memoryId: string; kind: Memory["kind"]; missing: boolean }
 );
 export const reviewApi = {
@@ -140,6 +147,7 @@ export function checkLocal(
   docs: ProjectDocument[],
   memories: StaleMemory[],
   cache = new Map<string, { content: string; refs: Ref[] }>(),
+  includeOpen = true,
 ) {
   const ids = new Set(docs.map((d) => d.id));
   const issues: Notice[] = [];
@@ -187,6 +195,7 @@ export function checkLocal(
   }
   for (const d of docs.filter((d) => d.kind === "flag")) {
     const seen = phases.get(d.id);
+    if (!includeOpen && seen?.has("setup") && !seen.has("payoff")) continue;
     if (seen?.has("setup") && !seen.has("payoff") && d.content.includes('"leaves"')) {
       const left = new Set(
         readPlans(d.content)
@@ -228,20 +237,112 @@ export function flagIssues(data: Reports): Notice[] {
   return issues;
 }
 
+type Cue = {
+  id: string;
+  kind: string;
+  nodeId: string;
+  jumps?: Record<string, { documentId: string; pointId?: string }>;
+};
+type Links = { content: string; cues: Cue[]; routes: Set<string>; events: Set<string> };
+// A save only re-parses changed chapters. Exhaustive exploration and world
+// snapshots belong to the explicit review actions.
+export function checkPassages(
+  docs: ProjectDocument[],
+  board: import("./timeline").Board,
+  cache = new Map<string, Links>(),
+) {
+  const positions = new Map(docs.map((d, i) => [d.id, i]));
+  const routes = new Set(board.branches?.routes.map((r) => r.id));
+  const choices = new Map(
+    board.branches?.nodes
+      .filter((n) => n.kind === "choice")
+      .map((n) => [n.id, new Set(n.options?.map((o) => o.id))]),
+  );
+  const events = new Set(board.events.map((e) => e.id));
+  for (const id of cache.keys()) if (!positions.has(id)) cache.delete(id);
+  for (const d of docs) {
+    if (cache.get(d.id)?.content === d.content) continue;
+    const links: Links = { content: d.content, cues: [], routes: new Set(), events: new Set() };
+    cache.set(d.id, links);
+    if (!/storyCue|storyScope|routeId|timeAnchor/.test(d.content)) continue;
+    function visit(n: Node) {
+      const a = n.attrs as
+        | undefined
+        | (Cue & {
+            routeId?: string;
+            eventId?: string;
+            storyScope?: { kind: string; id: string; ids?: string[] };
+          });
+      if (a) {
+        if (n.type === "storyCue") links.cues.push(a);
+        if (n.type === "timeAnchor") {
+          const id = (a as { stamp?: { eventId?: string } }).stamp?.eventId;
+          if (id) links.events.add(id);
+        }
+        if (a.routeId && a.routeId !== "?") links.routes.add(a.routeId);
+        if (a.storyScope?.kind === "routes") a.storyScope.ids?.forEach((id) => links.routes.add(id));
+        if (a.storyScope?.kind === "event") links.events.add(a.storyScope.id);
+      }
+      n.content?.forEach(visit);
+      n.marks?.forEach(visit);
+    }
+    visit(parse(d.content));
+  }
+  const issues: Notice[] = [];
+  function contradiction(rule: import("./branches").Rule, seen = new Map<string, string>()): boolean {
+    if (rule.kind === "all") return !!rule.items?.some((child) => contradiction(child, seen));
+    if (rule.kind === "any") return !!rule.items?.length && rule.items.every((child) => contradiction(child));
+    if (rule.kind === "choice" && rule.nodeId && rule.optionId) {
+      const prev = seen.get(rule.nodeId);
+      seen.set(rule.nodeId, rule.optionId);
+      return !!prev && prev !== rule.optionId;
+    }
+    return false;
+  }
+  for (const n of board.branches?.nodes ?? [])
+    if (n.condition && contradiction(n.condition))
+      issues.push({ category: "route", documentId: null, text: n.title + " · 同一选择要求了互斥选项" });
+  docs.forEach((d, index) => {
+    const l = cache.get(d.id)!;
+    const warnings = new Set<string>();
+    if ([...l.routes].some((id) => !routes.has(id))) warnings.add("剧情路线已失效");
+    if ([...l.events].some((id) => !events.has(id))) warnings.add("关联事件已失效");
+    l.cues.forEach((cue, i) => {
+      if (cue.kind !== "choice") return;
+      const options = choices.get(cue.nodeId);
+      if (!options) warnings.add("选择问题已失效");
+      for (const [key, dest] of Object.entries(cue.jumps ?? {})) {
+        if (!options?.has(key)) warnings.add("跳转选项已失效");
+        const target = positions.get(dest.documentId);
+        const point = dest.pointId
+          ? cache.get(dest.documentId)?.cues.findIndex((c) => c.kind === "point" && c.id === dest.pointId)
+          : -1;
+        if (target === undefined || (dest.pointId && (point ?? -1) < 0)) warnings.add("跳转目标已失效");
+        else if (target < index || (target === index && (point ?? -1) <= i))
+          warnings.add("跳转指向了当前位置或前文");
+      }
+    });
+    if (warnings.size) issues.push({ category: "route", documentId: d.id, text: [...warnings].join("，") });
+  });
+  return issues;
+}
 export function useReviews(
   projectId: string | undefined,
   docs: ProjectDocument[],
   saved: number,
   busy: () => boolean,
   chapters?: ProjectDocument[],
+  timeline?: import("./timeline").Board | null,
 ) {
   const [board, setBoard] = useState<Board>({ threads: [], checked: 0 });
+  const [lastInspection, rememberInspection] = useState<{ key: string; result: Inspection }>();
   const [issues, setIssues] = useState<Notice[]>([]);
   const [enabled, setEnabled] = useState(() => localStorage.getItem("loreweave.local-check") !== "off");
   const [marks, setMarks] = useState(() => localStorage.getItem("loreweave.review-marks") !== "off");
   const [generation, refresh] = useState(0);
   const [error, setError] = useState("");
   const cache = useRef(new Map<string, { content: string; refs: Ref[] }>());
+  const passageCache = useRef(new Map<string, Links>());
   const lastCheck = useRef<
     { generation: number; versions: Map<string, string | undefined>; stale: StaleMemory[] } | undefined
   >(undefined);
@@ -249,7 +350,9 @@ export function useReviews(
   current.current = { docs, busy, chapters };
   const seq = useRef(0);
   useEffect(() => {
+    rememberInspection(undefined);
     cache.current.clear();
+    passageCache.current.clear();
     lastCheck.current = undefined;
     setBoard({ threads: [], checked: 0 });
     setIssues([]);
@@ -307,8 +410,9 @@ export function useReviews(
           const merged =
             changed && old ? [...old.stale.filter((m) => !ids.has(m.documentId!)), ...stale] : stale;
           lastCheck.current = { generation, versions, stale: merged };
-          let next = checkLocal(current.current.docs, merged, cache.current);
+          let next = checkLocal(current.current.docs, merged, cache.current, false);
           const bodies = current.current.chapters;
+          if (bodies && timeline) next.push(...checkPassages(bodies, timeline, passageCache.current));
           if (
             bodies &&
             current.current.docs.some((d) => d.kind === "flag") &&
@@ -327,7 +431,7 @@ export function useReviews(
                 const present = new Set(hits.map((h) => h.targetId));
                 next = next
                   .filter((i) => i.category !== "flag" || !present.has(i.documentId ?? ""))
-                  .concat(flagIssues(data));
+                  .concat(flagIssues(data).filter((i) => data.reports[i.documentId!]?.status === "review"));
               }
             }
           }
@@ -342,10 +446,44 @@ export function useReviews(
       seq.current++;
       window.clearTimeout(timer);
     };
-  }, [projectId, docs.length, saved, enabled, generation]);
+  }, [projectId, docs.length, saved, enabled, generation, timeline?.revision]);
+  const inspectionKey = useMemo(
+    () =>
+      enabled && lastInspection && timeline && projectId
+        ? auditKey(projectId, timeline.revision, board.auditRevision, docs)
+        : undefined,
+    [enabled, lastInspection, timeline?.revision, projectId, board.auditRevision, docs],
+  );
+  let displayed = issues;
+  if (lastInspection && lastInspection.key === inspectionKey) {
+    const problemGroups = grouped(
+      lastInspection.result.items.filter((i) => !i.decision && i.level !== "info"),
+    );
+    // A broken target can be outside every saved route. Preserve those local warnings.
+    const covered = new Set(
+      lastInspection.result.items.flatMap((i) =>
+        i.kind === "jump" || i.kind === "condition" ? [i.documentId || null] : [],
+      ),
+    );
+    const flags = new Set(lastInspection.result.items.map((i) => i.flagId));
+    displayed = issues.filter(
+      (n) =>
+        !(n.category === "route" && covered.has(n.documentId)) &&
+        !(n.category === "flag" && n.documentId && flags.has(n.documentId)),
+    );
+    displayed.push(
+      ...problemGroups.map((g) => ({
+        category: "route" as const,
+        issueId: g[0].issueId,
+        documentId: g[0].documentId || null,
+        text: [g[0].title, g[0].message, g.length + " 条路线"].filter(Boolean).join(" · "),
+      })),
+    );
+  }
   return {
     board,
-    issues,
+    rememberInspection,
+    issues: displayed,
     enabled,
     marks,
     setEnabled,

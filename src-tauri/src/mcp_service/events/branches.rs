@@ -3,8 +3,10 @@
 use super::*;
 use memory::context::{fits, tokens};
 mod engine;
+pub(crate) mod audit;
 pub(in crate::mcp_service) mod passages;
 mod reading;
+pub(in crate::mcp_service) use reading::visible_chapters;
 pub(crate) mod flags;
 use engine::{Graph, Run};
 #[cfg(test)]
@@ -80,7 +82,7 @@ struct Override {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct Rule {
+pub(super) struct Rule {
     kind: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     items: Vec<Rule>,
@@ -427,8 +429,15 @@ impl Board {
         // Moving a card on the canvas must not invalidate the manuscript review.
         let mut graph = self.branches.clone();
         for node in &mut graph.nodes {
+            if self.skipped_endings.contains(&node.id) {
+                node.condition = None;
+            }
             node.x = None;
             node.y = None
+        }
+        if let Some(id)=&self.route_id {
+            graph.routes.retain(|r| r.id==*id);
+            graph.overrides.retain(|r|r.route_id==*id);
         }
         let linked = graph
             .nodes
@@ -441,7 +450,8 @@ impl Board {
             .filter(|e| linked.contains(e.id.as_str()))
             .map(Event::revision)
             .collect::<Vec<_>>();
-        Some(doc::hash(&json!([graph, revisions, self.world.initial])))
+        let inputs=self.world.initial.iter().filter(|f|graph.nodes.iter().any(|n|n.condition.as_ref().is_some_and(|r|r.related(&f.id))) || self.events.iter().any(|e|e.requirement.as_ref().is_some_and(|r|r.related(&f.id)))).collect::<Vec<_>>();
+        Some(doc::hash(&json!([graph,revisions,inputs])))
     }
     pub(in crate::mcp_service) fn for_query(
         c: &Connection,
@@ -483,11 +493,8 @@ impl Board {
             b.anchor_times = b.shared_anchor_times(&run, author)?;
         }
         let id = request["routeId"].as_str();
-        let mut info = run.summary(id);
+        let mut info = run.summary(&b.branches, id);
         b.project(&run, id)?;
-        if !b.route_uncertain.is_empty() {
-            info["incomplete"] = json!(true);
-        }
         if (implicit && !b.branches.overrides.is_empty())
             || (id.is_none() && !b.route_uncertain.is_empty())
         {
@@ -503,6 +510,7 @@ impl Board {
                 return invalid("指定事件在此路线不可达或信息不足");
             }
         }
+        b.skipped_endings = run.skipped_endings;
         Ok((b, Some(info)))
     }
 }
@@ -540,6 +548,7 @@ pub(crate) fn preview_route(project_id: String, request: Value) -> Result<Value>
 }
 
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
+    if a.get("findNodeId").is_some()||a.get("findEventId").is_some()||a["explore"]==true||a.get("maxPaths").is_some(){return audit::search(c,a,false)}
     let b = Board::load(c)?;
     if a.get("reading").is_some() {
         return reading::read(c, &b, a);
@@ -605,7 +614,7 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
     if a["knownDigest"] == digest {
         return Ok(json!({"unchanged":true,"digest":digest}));
     }
-    let mut out = json!({"total":rows.len(),"items":[],"digest":digest,"estimatedTokens":9999,"route":run.summary(a["routeId"].as_str())});
+    let mut out = json!({"total":rows.len(),"items":[],"digest":digest,"estimatedTokens":9999,"route":run.summary(story, a["routeId"].as_str())});
     for row in rows.iter().skip(offset).take(100) {
         out["items"].as_array_mut().unwrap().push(row.clone());
         if !fits(&out, limit - 24) {

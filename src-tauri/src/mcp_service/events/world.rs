@@ -138,7 +138,7 @@ impl World {
         doc::hash(&json!([facts, secrets]))
     }
 }
-fn setting(c: &Connection, id: &str) -> Result<()> {
+pub(super) fn setting(c: &Connection, id: &str) -> Result<()> {
     if !c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM documents WHERE id=? AND kind='setting')",
@@ -881,6 +881,7 @@ pub(in crate::mcp_service) fn rows(
     Ok(out)
 }
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
+    if a.get("compareRoutes").is_some(){return super::branches::audit::query(c,a)}
     let position = time::context_position(a)?;
     let dynamic =
         position.is_some() || a.get("eventId").is_some() || a.get("compareEventId").is_some();

@@ -1,4 +1,6 @@
 import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
+import AuditPanel from "./AuditPanel";
+import type { AuditOpen, AuditPreview } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -27,7 +29,13 @@ import {
 } from "../lib/reviews";
 import "../styles/reviews.css";
 
-const categories = { all: "全部提示", memory: "记忆待复核", reference: "失效引用", flag: "伏笔待核对" };
+const categories = {
+  all: "全部提示",
+  memory: "记忆待复核",
+  reference: "失效引用",
+  route: "剧情与跳转",
+  flag: "伏笔待核对",
+};
 type Model = ReturnType<typeof useReviews>;
 function localLabel(model: Model) {
   return model.enabled ? "本地检查 " + model.issues.length : "本地检查已关闭";
@@ -52,7 +60,7 @@ export function ReviewCounts({
         className="review-check-launch"
         data-warning={model.enabled && model.issues.length > 0}
         onClick={onLocal}
-        title="查看引用、Flag 和记忆来源的检查结果"
+        title="查看引用、剧情跳转、伏笔和记忆来源的检查结果"
       >
         <ListChecks size={15} />
         {model.enabled ? localLabel(model) : "检查已关"}
@@ -62,12 +70,14 @@ export function ReviewCounts({
 }
 
 function LocalResults({
+  routeCheck,
   issues,
   enabled,
   documents,
   locate,
   reviewMemory,
 }: {
+  routeCheck: (id?: string) => void;
   issues: Notice[];
   enabled: boolean;
   documents: ProjectDocument[];
@@ -93,7 +103,10 @@ function LocalResults({
           const doc = n.documentId ? docs.get(n.documentId) : undefined;
           const mem = n.category === "memory";
           return (
-            <article className="review-issue" key={mem ? n.memoryId : n.category + ":" + n.documentId}>
+            <article
+              className="review-issue"
+              key={mem ? n.memoryId : n.issueId || n.category + ":" + n.documentId + n.text}
+            >
               <div className="review-issue-info">
                 <div className="review-tags">
                   <span className="review-badge warn">
@@ -109,7 +122,11 @@ function LocalResults({
                 {doc && <strong>{doc.title}</strong>}
                 <p>{n.text}</p>
               </div>
-              {mem ? (
+              {n.issueId || (n.category === "route" && !doc) ? (
+                <button className="review-outline" onClick={() => routeCheck(n.issueId)}>
+                  路线检查 ↗
+                </button>
+              ) : mem ? (
                 <button className="review-outline" onClick={() => reviewMemory(n.memoryId)}>
                   复核记忆 <ChevronRight size={14} />
                 </button>
@@ -129,7 +146,12 @@ function LocalResults({
   );
 }
 
+const lastAudit = new Map<string, AuditOpen>();
 type Props = {
+  storyBoard?: import("../lib/timeline").Board | null;
+  inspection?: AuditOpen;
+  openEvent?: (id: string) => void;
+  previewPath?: (seed: AuditPreview) => void;
   projectId: string;
   documents: ProjectDocument[];
   activeId: string | null;
@@ -189,6 +211,10 @@ function Draft({
 }
 
 export default function ReviewCenter({
+  storyBoard,
+  inspection,
+  openEvent,
+  previewPath,
   projectId,
   documents,
   activeId,
@@ -205,6 +231,12 @@ export default function ReviewCenter({
   memory,
 }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
+  const [audit, inspect] = useState<AuditOpen | undefined>(
+    () => inspection ?? (!local && !selection && !reviewId ? lastAudit.get(projectId) : undefined),
+  );
+  useEffect(() => {
+    if (audit) lastAudit.set(projectId, { mode: audit.mode });
+  }, [projectId, audit]);
   const [tab, setTab] = useState(local ? "local" : selection ? "new" : "list");
   const [category, setCategory] = useState<keyof typeof categories>("all");
   const [route, setRoute] = useState("");
@@ -272,6 +304,8 @@ export default function ReviewCenter({
     setIgnoring(false);
   }, [thread?.id, tab, category]);
   function go(next: string, id?: string) {
+    inspect(undefined);
+    lastAudit.delete(projectId);
     setTab(next);
     if (next === "list" || next === "compare") setSelected(id);
     setError("");
@@ -354,56 +388,8 @@ export default function ReviewCenter({
       panel.current?.scrollTo?.(0, 0);
     }
   }
-  return (
-    <dialog
-      ref={modal}
-      className="memory-center review-center"
-      aria-label="审阅中心"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!busy) onClose();
-      }}
-    >
-      <header>
-        <MessageSquareText size={17} />
-        <strong>审阅中心</strong>
-        <div className="review-tabs" role="group" aria-label="审阅视图">
-          <button
-            disabled={busy}
-            aria-pressed={tab !== "local" && tab !== "ask"}
-            onClick={() => go("list", thread?.id)}
-          >
-            <MessageSquareText size={15} />
-            批注与建议
-          </button>
-          <button
-            disabled={busy}
-            aria-pressed={tab === "local"}
-            data-warning={model.enabled && model.issues.length > 0}
-            onClick={() => go("local")}
-          >
-            <ListChecks size={16} />
-            {model.enabled ? (
-              <>
-                本地检查 <b>{model.issues.length}</b>
-              </>
-            ) : (
-              "本地检查已关闭"
-            )}
-          </button>
-        </div>
-        <button
-          className="review-outline"
-          disabled={busy}
-          aria-pressed={tab === "ask"}
-          onClick={() => go("ask")}
-        >
-          请求 AI 审阅
-        </button>
-        <button disabled={busy} aria-label="关闭审阅中心" onClick={onClose}>
-          <X size={17} />
-        </button>
-      </header>
+  function standardView() {
+    return (
       <div className="memory-body">
         {tab === "local" ? (
           <nav className="review-local-nav" aria-label="检查类别">
@@ -630,6 +616,7 @@ export default function ReviewCenter({
                 !routeError && <small>正在核对…</small>
               ) : (
                 <LocalResults
+                  routeCheck={(issueId) => inspect({ mode: "issues", issueId })}
                   issues={
                     category === "flag" && route && routeIssues
                       ? routeIssues
@@ -790,7 +777,9 @@ export default function ReviewCenter({
                     <button
                       className="review-outline"
                       disabled={!target || busy}
-                      onClick={() => void save({ type: "undo", documentRevision: target?.revision }, thread)}
+                      onClick={() =>
+                        void save({ type: "undo", documentRevision: target?.revision }, thread)
+                      }
                     >
                       <RotateCcw size={13} /> 撤销这次修改
                     </button>
@@ -890,6 +879,95 @@ export default function ReviewCenter({
           )}
         </div>
       </div>
+    );
+  }
+  return (
+    <dialog
+      ref={modal}
+      className={"memory-center review-center" + (audit ? " with-audit" : "")}
+      aria-label="审阅中心"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) onClose();
+      }}
+    >
+      <header>
+        <MessageSquareText size={17} />
+        <strong>审阅中心</strong>
+        <div className="review-tabs" role="group" aria-label="审阅视图">
+          <button
+            disabled={busy}
+            aria-pressed={!audit && tab !== "local" && tab !== "ask"}
+            onClick={() => go("list", thread?.id)}
+          >
+            <MessageSquareText size={15} />
+            批注与建议
+          </button>
+          <button
+            disabled={busy}
+            aria-pressed={!audit && tab === "local"}
+            data-warning={model.enabled && model.issues.length > 0}
+            onClick={() => go("local")}
+          >
+            <ListChecks size={16} />
+            {model.enabled ? (
+              <>
+                本地检查 <b>{model.issues.length}</b>
+              </>
+            ) : (
+              "本地检查已关闭"
+            )}
+          </button>
+          {storyBoard && (
+            <>
+              <button
+                disabled={busy}
+                aria-pressed={audit?.mode === "issues"}
+                onClick={() => inspect({ mode: "issues" })}
+              >
+                路线检查
+              </button>
+              <button
+                disabled={busy}
+                aria-pressed={audit?.mode === "compare"}
+                onClick={() => inspect({ mode: "compare" })}
+              >
+                综合对照
+              </button>
+            </>
+          )}
+        </div>
+        <button
+          className="review-outline"
+          disabled={busy}
+          aria-pressed={!audit && tab === "ask"}
+          onClick={() => go("ask")}
+        >
+          请求 AI 审阅
+        </button>
+        <button disabled={busy} aria-label="关闭审阅中心" onClick={onClose}>
+          <X size={17} />
+        </button>
+      </header>
+      {audit && storyBoard ? (
+        <AuditPanel
+          key={audit.mode}
+          target={audit}
+          auditRevision={model.board.auditRevision}
+          remember={model.rememberInspection}
+          projectId={projectId}
+          board={storyBoard}
+          docs={documents}
+          ready={ready}
+          save={onSaved}
+          switchTo={inspect}
+          locate={locate}
+          preview={previewPath}
+          openEvent={openEvent}
+        />
+      ) : (
+        standardView()
+      )}
     </dialog>
   );
 }

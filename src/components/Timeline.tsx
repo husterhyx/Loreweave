@@ -64,6 +64,7 @@ import "../styles/timeline.css";
 import "../styles/planning.css";
 
 type Props = {
+  audit?: import("../lib/audit").AuditLink;
   projectId: string;
   projectName: string;
   docs: ProjectDocument[];
@@ -353,9 +354,9 @@ function Details({
 function Timeline(props: Props) {
   const { projectId, projectName, docs, request, activeId, close } = props;
   const modal = useRef<HTMLDialogElement>(null);
-  const [canonical,setData]=useState<Board>();
-  const route=useRouteView(projectId,canonical);
-  const data=route.result?.board??canonical;
+  const [canonical, setData] = useState<Board>();
+  const route = useRouteView(projectId, canonical);
+  const data = route.result?.board ?? canonical;
   const [fault, setFault] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -511,10 +512,10 @@ function Timeline(props: Props) {
     setFault("");
   };
   function start(item?: StoryEvent) {
-    if(route.id){
-      if(item)item=canonical?.events.find(e=>e.id===item?.id);
+    if (route.id) {
+      if (item) item = canonical?.events.find((e) => e.id === item?.id);
       route.set("");
-      setNote("已切回全部路线，正在编辑共享事件。")
+      setNote("已切回全部路线，正在编辑共享事件。");
     }
     setCreatedForEvent(undefined);
     setSeed(undefined);
@@ -603,7 +604,10 @@ function Timeline(props: Props) {
   }, [projectId]);
   async function save(action?: Record<string, unknown>) {
     if (busy || switching) return;
-    if (route.id&&action){setFault("路线预演为只读，请切回全部路线后修改");return}
+    if (route.id && action) {
+      setFault("路线预演为只读，请切回全部路线后修改");
+      return;
+    }
     // Reflect the requested check immediately without dimming the rest of the workspace.
     if (action?.type === "direct") setPendingDirect(!!action.enabled);
     else if (action?.type === "directAnchors") setPendingAnchors(!!action.enabled);
@@ -820,7 +824,16 @@ function Timeline(props: Props) {
         <GitCommitVertical size={21} />
         <strong>时间线</strong>
         <span title={projectName}>{projectName}</span>
-        <RouteSelector board={canonical} id={route.id} set={id=>{route.set(id);pick("");show("browse")}} disabled={!!draft||!!clock||busy}/>
+        <RouteSelector
+          board={canonical}
+          id={route.id}
+          set={(id) => {
+            route.set(id);
+            pick("");
+            show("browse");
+          }}
+          disabled={!!draft || !!clock || busy}
+        />
         {board && (
           <>
             <button
@@ -906,7 +919,11 @@ function Timeline(props: Props) {
           </button>
         </div>
       )}
-      {route.id&&<div className="br-info">{route.error||(route.result?"仅显示本路线的事件 · 编辑时返回共享资料":"正在计算路线…")}</div>}
+      {route.id && (
+        <div className="br-info">
+          {route.error || (route.result ? "仅显示本路线的事件 · 编辑时返回共享资料" : "正在计算路线…")}
+        </div>
+      )}
       {board?.orderWarning && (
         <div className="tl-notice" role="alert">
           原有事件关系冲突，顺序待核对。{board.orderWarning}
@@ -914,7 +931,11 @@ function Timeline(props: Props) {
       )}
       {!board && !fault && <p>正在读取事件…</p>}
       {board && (
-        <div className="tl-work" inert={switching || route.waiting} style={route.waiting ? {visibility:"hidden"} : undefined}>
+        <div
+          className="tl-work"
+          inert={switching || route.waiting}
+          style={route.waiting ? { visibility: "hidden" } : undefined}
+        >
           <div className="tl-main" inert={!!draft || !!clock || busy}>
             <div className="tl-bar">
               <div className="tl-tabs">
@@ -1433,6 +1454,27 @@ function Timeline(props: Props) {
                               <ChangeList board={board} docs={docs} items={current.changes} />
                             </section>
                           )}
+                          {props.audit && panel === "browse" && (
+                            <div className="memory-actions">
+                              <button
+                                className="review-outline"
+                                onClick={() =>
+                                  props.audit?.({ mode: "compare", eventId: current.id, focus: true })
+                                }
+                              >
+                                综合对照
+                              </button>
+                              <button
+                                className="review-outline"
+                                onClick={() =>
+                                  props.audit?.({ mode: "issues", eventId: current.id, focus: true })
+                                }
+                              >
+                                寻找可达路线
+                              </button>
+                            </div>
+                          )}
+                          {current.requirement && <small>已设置发生前的状态要求 · 在综合对照中核对</small>}
                           <Details
                             board={board}
                             item={current}

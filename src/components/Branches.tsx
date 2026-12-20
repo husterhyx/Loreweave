@@ -40,6 +40,8 @@ import { NodeForm, OptionPicker, RouteTime } from "./BranchForms";
 import SearchSelect from "./SearchSelect";
 import "../styles/branchStructure.css";
 type Props = {
+  audit?: import("../lib/audit").AuditLink;
+  seed?: import("../lib/audit").AuditPreview;
   projectId: string;
   active: boolean;
   board: Board;
@@ -61,6 +63,8 @@ export default function Branches({
   saved,
   locate,
   openEvent,
+  audit,
+  seed,
 }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
   const [local, refresh] = useState(board);
@@ -162,6 +166,19 @@ export default function Branches({
       if (center) focus({ id: n.id });
     }
   }
+  useEffect(() => {
+    if (!seed) return;
+    play(true);
+    choose("");
+    answer(seed.choices);
+    searchNode("");
+    const n = board.branches?.nodes.find((x) => x.id === seed.nodeId);
+    if (n) {
+      pick(n.id);
+      show(n.groupId);
+      focus({ id: n.id });
+    }
+  }, [seed]);
   function goGroup(id: string) {
     show(id);
     pick("");
@@ -528,6 +545,24 @@ export default function Branches({
           {run.reasons[node.id]?.map((reason, i) => <small key={i}>{reason}</small>)}
         </div>
       )}
+      {audit && (
+        <>
+          {(node.kind === "merge" || event) && (
+            <button
+              className="br-outline"
+              onClick={() => audit({ mode: "compare", nodeId: node.id, eventId: event?.id, focus: true })}
+            >
+              综合对照
+            </button>
+          )}
+          <button
+            className="br-outline"
+            onClick={() => audit({ mode: "issues", nodeId: node.id, focus: true })}
+          >
+            寻找可达路线
+          </button>
+        </>
+      )}
       {node.condition && (
         <div className="br-stack">
           <small>适用条件</small>
@@ -770,6 +805,7 @@ export default function Branches({
               active={active && !!group}
               selected={selected}
               select={select}
+              audit={busy || form ? undefined : audit}
               preview={preview}
               run={run}
               jump={jump}

@@ -36,18 +36,40 @@ pub(super) struct Run {
     pub reasons: BTreeMap<String, Vec<String>>,
     pub choices: Choices,
     pub events: BTreeMap<String, Status>,
+    #[serde(skip)]
+    pub(super) skipped_endings: BTreeSet<String>,
     order: Vec<String>,
     pub(super) unanswered: usize,
 }
 impl Run {
+    // Blocked endings belong to other paths. An unresolved ending on this
+    // path cannot establish that the reader reached the end of the story.
+    pub(super) fn unresolved_endings<'a>(
+        &'a self,
+        story: &'a Story,
+    ) -> impl Iterator<Item = &'a Node> {
+        story.nodes.iter().filter(|node| {
+            node.kind == "ending" && matches!(self.status.get(&node.id), Some(Unknown | Pending))
+        })
+    }
+
     pub fn includes(&self, id: &str) -> bool {
         self.events.get(id).is_none_or(|s| *s == Reached)
     }
-    pub fn summary(&self, id: Option<&str>) -> Value {
-        json!({"routeId":id,"unanswered":self.unanswered,"unknown":self.status.values().filter(|s|**s==Unknown).count(),
-            "pending":self.status.values().filter(|s|**s==Pending).count()})
+    pub(super) fn incomplete(&self, story: &Story) -> bool {
+        self.unanswered > 0
+            || self.events.values().any(|s| matches!(s, Unknown | Pending))
+            || self.unresolved_endings(story).next().is_some()
     }
-    fn choice(&self, node: &str, option: &str) -> Status {
+    pub fn summary(&self, story: &Story, id: Option<&str>) -> Value {
+        let mut info = json!({"routeId":id,"unanswered":self.unanswered,"unknown":self.status.values().filter(|s|**s==Unknown).count(),
+            "pending":self.status.values().filter(|s|**s==Pending).count()});
+        if self.incomplete(story) {
+            info["incomplete"] = json!(true);
+        }
+        info
+    }
+    pub(super) fn choice(&self, node: &str, option: &str) -> Status {
         match self.status[node] {
             Reached => self.choices.get(node).map_or(Unknown, |v| yes(v == option)),
             Blocked => Blocked,
@@ -81,7 +103,7 @@ impl Rule {
         (self.kind == "fact" && facts(b).any(|f| f.id == self.fact_id && !f.protected().is_empty()))
             || self.items.iter().any(|r| r.guarded(b))
     }
-    fn dependencies<'a>(
+    pub(super) fn dependencies<'a>(
         &'a self,
         g: &Graph<'a>,
         deps: &mut BTreeSet<&'a str>,
@@ -501,6 +523,11 @@ impl<'a> Graph<'a> {
                     }
                     .into(),
                 )
+            }
+            // An ending blocked by its incoming paths never evaluates its own
+            // condition. Changing just that condition cannot affect this route.
+            if n.kind == "ending" && status == Blocked {
+                run.skipped_endings.insert(id.to_owned());
             }
             if let Some(r) = &n.condition {
                 if status == Reached {

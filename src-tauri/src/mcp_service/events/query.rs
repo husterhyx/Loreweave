@@ -55,7 +55,7 @@ pub(in crate::mcp_service) fn schema(name: &str, p: &mut serde_json::Map<String,
     }
     if name == "propose_events" {
         let many = json!({"type":"array","items":s,"maxItems":100});
-        let props = json!({"title":s,"eventId":s,"expectedRevision":s,"timelineId":s,"description":s,"outcome":s,
+        let props = json!({"requirement":{"type":"object","description":"Optional pre-event requirement. Same rule as branch conditions. Does not change reachability."},"title":s,"eventId":s,"expectedRevision":s,"timelineId":s,"description":s,"outcome":s,
        "people":many,"participantIds":{"type":"array","items":s,"maxItems":100,"description":"Align with people. Character/group IDs or empty strings."},"tags":many,"place":s,"placeId":s,"documentIds":many,"parentId":s,"start":s,"end":s,"duration":s,"rank":{"type":"integer"},
        "importance":importance,"progress":progress,"plotIds":many,
         "schedules":{"type":"array","description":"Replace all local times. [] for library only. before/after use relativeTo on same clock. at=HH:mm.","items":{"type":"object","required":["timelineId"],"additionalProperties":false,"properties":{"timelineId":s,"start":s,"end":s,"duration":s,"at":s,"position":{"type":"string","enum":["before","after","first","last","waiting"]},"relativeTo":s,"inheritedFrom":s}}},
@@ -309,6 +309,7 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
 
         if a["includeChanges"] == true {
             v["changes"] = json!(world::public_changes(e));
+            if let Some(rule)=&e.requirement {if !branches::audit::private(&b,rule){v["requirement"]=json!(rule)}}
         }
         if requested {
             v["schedules"] = resolved.schedule_details(&times);

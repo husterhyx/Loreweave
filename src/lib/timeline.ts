@@ -48,6 +48,7 @@ export type Schedule = {
   detachSame?: boolean;
 };
 export type StoryEvent = {
+  requirement?: import("./branches").Rule | null;
   changes?: import("./relations").Change[];
   minor?: boolean;
   schedules?: Schedule[];
@@ -190,6 +191,7 @@ export function eventInput(e: StoryEvent) {
       : {}),
     ...(!e.schedules && e.at ? { at: e.at } : {}),
     ...(e.plotIds ? { plotIds: e.plotIds } : {}),
+    ...(e.requirement !== undefined ? { requirement: e.requirement } : {}),
     ...(e.changes ? { changes: e.changes } : {}),
     ...(e.minor !== undefined ? { minor: e.minor } : {}),
     ...(id ? { eventId: id, expectedRevision: revision } : {}),

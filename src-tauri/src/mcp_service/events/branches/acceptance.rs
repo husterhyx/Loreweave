@@ -85,13 +85,25 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
             {"type":"text","text":"🌨️门已锁天将明"}
         ]}]}).to_string();
     store::save_document(id.into(), body.clone()).unwrap();
-    let rev=execute("read_document",&json!({"projectId":id,"documentId":body.id,"mode":"semantic"})).unwrap();
-    execute("edit_document",&json!({"projectId":id,"documentId":body.id,"operationId":events::uuid(),
+    let rev = execute(
+        "read_document",
+        &json!({"projectId":id,"documentId":body.id,"mode":"semantic"}),
+    )
+    .unwrap();
+    execute(
+        "edit_document",
+        &json!({"projectId":id,"documentId":body.id,"operationId":events::uuid(),
         "expectedRevision":rev["revision"],"passages":[{"scope":"welcome"},
-            {"blockIndex":0,"offset":2,"endOffset":5,"scope":"refuse"}]})).unwrap();
+            {"blockIndex":0,"offset":2,"endOffset":5,"scope":"refuse"}]}),
+    )
+    .unwrap();
     for (route, visible) in [("refuse", "门已锁"), ("welcome", "🌨️天将明")] {
-        let view = execute("get_branches", &json!({"projectId":id,"routeId":route,
-            "reading":{"mode":"preview","documentId":body.id},"maxTokens":500})).unwrap();
+        let view = execute(
+            "get_branches",
+            &json!({"projectId":id,"routeId":route,
+            "reading":{"mode":"preview","documentId":body.id},"maxTokens":500}),
+        )
+        .unwrap();
         assert_eq!(view["text"].as_str().unwrap().trim(), visible);
     }
     let mixed = json!({"projectId":id,"time":{"documentId":body.id,"offset":0,"endOffset":6}});
@@ -150,6 +162,12 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
     let args = json!({"projectId":id,"documentId":body.id,"maxTokens":6000});
     let automatic = execute("get_review_context", &args).unwrap();
     assert_eq!(automatic, a);
+    let preview = execute("get_branches", &json!({"projectId":id,"routeId":"welcome",
+        "reading":{"mode":"preview"},"maxTokens":6000})).unwrap();
+    let visible = execute("get_review_context", &json!({"projectId":id,"routeId":"welcome",
+        "visibleOnly":true,"maxTokens":6000})).unwrap();
+    assert_eq!(visible["total"],preview["total"]);
+    assert_eq!(visible["documents"][0]["documentId"], preview["items"][0]["id"]);
     let mut custom = args.clone();
     custom["choices"] = json!({"guest":"no"});
     assert_eq!(
@@ -162,13 +180,36 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
         execute("get_review_context", &cached).unwrap()["unchanged"],
         true
     );
-    let completion = execute("submit_review", &json!({"projectId":id, "operationId":events::uuid(),
-        "items":[{"documentId":body.id,"sourceRevision":a["documents"][0]["revision"],"completed":true}]})).unwrap();
+    let complete = || execute("submit_review", &json!({"projectId":id,"operationId":events::uuid(),
+        "items":[{"documentId":body.id,"sourceRevision":a["documents"][0]["revision"],"completed":true}]}));
+    // This fixture has both a pending ending and an ending with a guarded condition.
+    // Authorize the review only after resolving both. The unrelated standalone
+    // "雪停" condition remains unknown and must not block completion.
+    assert_eq!(automatic["route"]["incomplete"], true);
+    assert!(complete().unwrap_err().starts_with("INVALID_ARGUMENT"));
+    let revision = execute("get_project", &json!({"projectId":id})).unwrap();
+    let resolved = execute("manage_branches", &json!({"projectId":id,"operationId":events::uuid(),
+        "expectedRevision":revision["revision"],"patch":{"nodes":[
+            {"id":"draft","groupId":"team","kind":"ending","title":"来年",
+             "condition":{"kind":"choice","nodeId":"staff","optionId":"leave"}},
+            {"id":"secret","groupId":"team","kind":"ending","title":"隐约的身影",
+             "condition":{"kind":"choice","nodeId":"guest","optionId":"yes"}}
+        ]}})).unwrap();
+    assert_ne!(review("welcome")["route"]["incomplete"], true);
+    let completion = complete().unwrap();
     assert_eq!(
         execute("get_review_context", &args).unwrap()["documents"][0]["state"],
         "current"
     );
     assert_eq!(review("refuse")["documents"][0]["state"], "recheck");
+    let second=execute("submit_review",&json!({"projectId":id,"operationId":events::uuid(),"items":[{"routeId":"refuse","documentId":body.id,"sourceRevision":a["documents"][0]["revision"],"completed":true}]})).unwrap();
+    assert_eq!(review("refuse")["documents"][0]["state"], "current");
+    assert_eq!(review("welcome")["documents"][0]["state"], "current");
+    execute(
+        "restore_operation",
+        &json!({"projectId":id,"operationId":events::uuid(),"restoreId":second["operationId"]}),
+    )
+    .unwrap();
     let queue = execute(
         "get_review_context",
         &json!({"projectId":id, "changedOnly":true,"maxTokens":6000}),
@@ -185,6 +226,10 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
         "restoreId":completion["operationId"]}),
     )
     .unwrap();
+    execute(
+        "restore_operation",
+        &json!({"projectId":id,"operationId":events::uuid(),"restoreId":resolved["operationId"]}),
+    ).unwrap();
     store::delete_document(id.into(), body.id).unwrap();
 }
 
@@ -252,16 +297,25 @@ fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
         .as_str()
         .unwrap()
         .contains("20:00"));
-    let trial = events::branches::preview_route(id.into(),json!({"reading":{"mode":"trial"},"trail":[]})).unwrap();
-    assert_eq!(trial["board"]["anchorTimes"][key.as_str().unwrap()][line]["slot"]["start"],"1");
-    let mut scoped = mark(key,"visible");
+    let trial =
+        events::branches::preview_route(id.into(), json!({"reading":{"mode":"trial"},"trail":[]}))
+            .unwrap();
+    assert_eq!(
+        trial["board"]["anchorTimes"][key.as_str().unwrap()][line]["slot"]["start"],
+        "1"
+    );
+    let mut scoped = mark(key, "visible");
     scoped["attrs"] = json!({"storyScope":{"kind":"event","id":key}});
     body.content = json!({"type":"doc","content":[scoped]}).to_string();
     store::save_document(id.into(), body.clone()).unwrap();
-    for (route,visible) in [("refuse",false),("welcome",true)] {
-        let view = execute("get_branches",&json!({"projectId":id,"routeId":route,
-            "reading":{"mode":"preview","documentId":body.id}})).unwrap();
-        assert_eq!(view["visible"],visible);
+    for (route, visible) in [("refuse", false), ("welcome", true)] {
+        let view = execute(
+            "get_branches",
+            &json!({"projectId":id,"routeId":route,
+            "reading":{"mode":"preview","documentId":body.id}}),
+        )
+        .unwrap();
+        assert_eq!(view["visible"], visible);
     }
     store::delete_document(id.into(), body.id).unwrap();
 }
@@ -325,7 +379,7 @@ pub(crate) fn exercise(id: &str) {
             {"title":"收到钥匙","timelineId":clock,"start":"1","changes":[fact]},
             {"title":"发现线索","timelineId":clock,"start":"2","changes":[{"id":"hidden-clue",
                 "kind":"knowledge","target":"guest-identity","subject":subject,"value":"知情"}]},
-            {"title":"暴风雪来临","schedules":[{"timelineId":clock,"start":"3","at":"20:00"}]}
+            {"title":"暴风雪来临","requirement":{"kind":"fact","factId":"has-key","op":"eq","value":"是"},"schedules":[{"timelineId":clock,"start":"3","at":"20:00"}]}
         ]}),
     );
     let saved = events["items"].as_array().unwrap();
@@ -376,6 +430,63 @@ pub(crate) fn exercise(id: &str) {
     let preview = |route: &str| read("get_branches", json!({"routeId":route,"maxTokens":6000}));
     let welcome = preview("welcome");
     let refuse = preview("refuse");
+    let solution = read(
+        "get_branches",
+        json!({"findNodeId":"lights","maxTokens":500}),
+    );
+    assert_eq!(solution["status"], "found");
+    assert_eq!(solution["choices"]["guest"], "yes");
+    let deep = read(
+        "get_branches",
+        json!({"explore":true,"maxPaths":1,"maxTokens":500}),
+    );
+    assert_eq!(deep["truncated"], true);
+    assert!(!deep.to_string().contains("unreachable"));
+    let problems = read(
+        "get_review_context",
+        json!({"inspection":"issues","maxTokens":6000}),
+    );
+    let hits = problems["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "requirement" && i["eventId"] == *storm)
+        .collect::<Vec<_>>();
+    assert_eq!(hits.len(), 1, "{problems}");
+    assert_eq!(hits[0]["routeId"], "refuse");
+    let item = read(
+        "get_review_context",
+        json!({"issueId":hits[0]["issueId"],"routeId":"refuse"}),
+    );
+    assert_eq!(item["items"][0]["requirement"]["factId"], "has-key");
+    let key = &saved[0]["eventId"];
+    let mut at_key = json!({"eventId":key,"compareRoutes":["welcome"],"maxTokens":6000});
+    let after = read("get_relations", at_key.clone());
+    at_key["phase"] = json!("after");
+    assert_eq!(after, read("get_relations", at_key.clone()));
+    let held = |result: &Value| result["items"].as_array().unwrap().iter()
+        .find(|v| v["id"] == "has-key").unwrap()["value"].clone();
+    let one = read("get_relations", json!({"routeId":"welcome","eventId":key,"maxTokens":6000}));
+    assert_eq!(held(&after), held(&one));
+    assert_eq!(held(&after),"是");
+    at_key["phase"] = json!("before");
+    assert_eq!(held(&read("get_relations", at_key)), "否");
+    let diff = read(
+        "get_relations",
+        json!({"eventId":storm,"phase":"before","compareRoutes":["welcome","refuse"],"maxTokens":6000}),
+    );
+    assert!(!diff.to_string().contains("hidden-clue"));
+    assert!(diff["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["routeId"] == "welcome" && v["id"] == "has-key" && v["value"] == "是"));
+    let compact = read(
+        "get_relations",
+        json!({"eventId":storm,"phase":"before","compareRoutes":["welcome","refuse"],"maxTokens":500}),
+    );
+    assert_eq!(diff["resultDigest"], compact["resultDigest"]);
+    assert!(fits(&compact, 500));
     assert!(!welcome.to_string().contains("hidden-clue"));
     assert_eq!(node(&welcome, "secret")["status"], "unknown");
     let author = read(

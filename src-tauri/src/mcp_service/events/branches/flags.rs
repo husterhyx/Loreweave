@@ -8,7 +8,7 @@ pub(super) mod hover;
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct Hit {
     document_id: String,
-    target_id: String,
+    pub(super) target_id: String,
     token_id: String,
     phase: String,
     plan_id: String,
@@ -219,7 +219,7 @@ struct Binding {
     issue: Option<&'static str>,
 }
 
-fn evaluate(tree: &Value, hits: &[&Hit], route: &str, incomplete: bool, author: bool) -> Value {
+pub(super) fn evaluate(tree: &Value, hits: &[&Hit], route: &str, incomplete: bool, author: bool) -> Value {
     let mut defs = BTreeMap::new();
     let mut duplicates = BTreeSet::new();
     for p in plans(tree) {
@@ -480,15 +480,8 @@ fn reports(c: &Connection, b: &Board, a: &Value, purpose: Purpose) -> Result<Val
         )
     } else {
         let (run, route, r) = reading::project(c, b, &args, author)?;
-        (
-            route,
-            r.flags,
-            run.unanswered > 0
-                || r.prompt.is_some()
-                || r.problem.is_some()
-                || !r.warnings.is_empty()
-                || r.uncertain_flags,
-        )
+        let partial = r.incomplete(&run) || run.incomplete(&b.branches);
+        (route, r.flags, partial)
     };
     let selected = a["documentId"].as_str();
     let mut stmt=c.prepare("SELECT id,content FROM documents WHERE kind='flag' AND (?1 IS NULL OR id=?1) ORDER BY id").map_err(err)?;

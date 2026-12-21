@@ -175,12 +175,13 @@ it("retains the chosen fact, scroll and filters per project, reusing a current r
   fireEvent.click(screen.getByText("筛选"));
   fireEvent.change(screen.getByLabelText("资料类型"), { target: { value: "attribute" } });
   const scroll = screen.getByRole("table").parentElement!;
+  await waitFor(() => expect(scroll.getAttribute("aria-busy")).toBe("false"));
   fireEvent.scroll(scroll, { target: { scrollLeft: 97 } });
   first.unmount();
   const second = show("one");
   await screen.findByText(/查看事件/);
   expect((screen.getByLabelText("资料类型") as HTMLSelectElement).value).toBe("attribute");
-  expect(screen.getByRole("table").parentElement!.scrollLeft).toBe(97);
+  await waitFor(() => expect(screen.getByRole("table").parentElement!.scrollLeft).toBe(97));
   expect(invoke).toHaveBeenCalledTimes(1);
   second.unmount();
   show("two");

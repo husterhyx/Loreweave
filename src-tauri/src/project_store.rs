@@ -51,6 +51,7 @@ const MAX_AUTO_BACKUP_COUNT: usize = 30;
 const INITIALIZATION_RECORD_FILE: &str = "initialization.json";
 mod bundled_help;
 pub(crate) mod health;
+pub(crate) mod scenes;
 pub(crate) mod mutations;
 pub(crate) mod recovery;
 #[cfg(test)]
@@ -284,7 +285,8 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/009_timeline.sql")).map_err(|e| e.to_string())?;
     connection.execute_batch("CREATE INDEX IF NOT EXISTS idx_documents_kind_title ON documents(kind,title)").map_err(|e| e.to_string())?;
     connection.execute_batch(include_str!("../migrations/010_setting_profiles.sql")).map_err(|e| e.to_string())?;
-    connection.execute_batch(include_str!("../migrations/011_recovery_drafts.sql")).map_err(|e| e.to_string())
+    connection.execute_batch(include_str!("../migrations/011_recovery_drafts.sql")).map_err(|e| e.to_string())?;
+    connection.execute_batch(include_str!("../migrations/012_scene_plans.sql")).map_err(|e| e.to_string())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
@@ -325,7 +327,13 @@ pub fn create_project(name: String) -> Result<Project, String> {
 
 #[tauri::command]
 pub fn create_typed_project(name: String, profile: Option<crate::mcp_service::memory::Profile>) -> Result<Project, String> {
-    let profile = profile.unwrap_or_default().validated()?;
+    let profile = profile.unwrap_or_else(crate::mcp_service::memory::Profile::for_new_project).validated()?;
+    create_project_store(name, Some(profile))
+}
+
+// Restored copies take their collaboration settings from the snapshot, even
+// when an older snapshot predates some of the switches.
+pub(crate) fn create_project_store(name: String, profile: Option<crate::mcp_service::memory::Profile>) -> Result<Project, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let trimmed = name.trim();
     if trimmed.is_empty() { return Err("Project name is required".into()); }
@@ -333,9 +341,14 @@ pub fn create_typed_project(name: String, profile: Option<crate::mcp_service::me
     let path = project_path(&id)?;
     fs::create_dir_all(path.join("assets")).map_err(|error| error.to_string())?;
     fs::write(path.join("project.json"), trimmed).map_err(|error| error.to_string())?;
-    let connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
+    let mut connection = Connection::open(database_path(&id)?).map_err(|error| error.to_string())?;
     migrate(&connection)?;
-    profile.save(&connection)?;
+    if let Some(profile) = profile {
+        let tx = connection.transaction().map_err(|e| e.to_string())?;
+        profile.save(&tx)?;
+        crate::mcp_service::events::initialize_new_project(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     crate::cloud_sync::record_project(&id, trimmed, false)?;
     Ok(Project { id, name: trimmed.to_string() })
 }

@@ -457,6 +457,94 @@ pub fn mcp_clear_history() -> Result<(), String> {
 }
 
 #[cfg(test)]
+async fn check_project_creation(
+    tools: &[Value],
+    call: impl Fn(&str, Value) -> reqwest::RequestBuilder,
+) {
+    use crate::project_store;
+    let schema = &tools.iter().find(|t| t["name"] == "create_project").unwrap()["inputSchema"];
+    let fields = &schema["properties"];
+    assert_eq!(fields["projectType"]["default"], "general");
+    assert_eq!(fields["projectType"]["enum"].as_array().unwrap().len(), 7);
+    assert_eq!(fields["customName"]["maxLength"], 32);
+    assert_eq!(fields["brief"]["maxLength"], 500);
+    let invoke = |request: reqwest::RequestBuilder| async move {
+        let response: Value = request.send().await.unwrap().json().await.unwrap();
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if result["isError"] == true {
+            Err(text.to_owned())
+        } else {
+            Ok(serde_json::from_str::<Value>(text).unwrap())
+        }
+    };
+    let count = || project_store::list_projects().unwrap().len();
+    let before = count();
+    let history = crate::mcp_service::history(None).unwrap();
+    let base = json!({"name":"试写","operationId":uuid::Uuid::new_v4().to_string()});
+    runtime().lock().settings.allow_create = false;
+    let denied = invoke(call("create_project", base.clone())).await.unwrap_err();
+    assert!(denied.starts_with("PERMISSION_DENIED"));
+    runtime().lock().settings.allow_create = true;
+    for mut request in [
+        json!({"projectType":"unknown"}), json!({"projectType":"custom"}),
+        json!({"projectType":"custom","customName":"  "}),
+        json!({"projectType":"novel","customName":"广播剧"}),
+        json!({"brief":false}), json!({"brief":"文".repeat(501)}),
+        json!({"autoAccept":[]}), json!({"modules":{"workbench":{}}}),
+    ] {
+        request.as_object_mut().unwrap().extend(base.as_object().unwrap().clone());
+        let error = invoke(call("create_project", request)).await.unwrap_err();
+        assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+    }
+    assert_eq!(count(), before);
+    assert_eq!(crate::mcp_service::history(None).unwrap(), history);
+    for (kind, first) in [
+        ("general", "memory"), ("novel", "scenes"), ("game", "branches"),
+        ("animation", "scenes"), ("screen", "scenes"), ("comic", "scenes"), ("custom", "memory"),
+    ] {
+        let mut args = base.clone();
+        if kind != "general" {
+            args = json!({"name":kind, "operationId":uuid::Uuid::new_v4().to_string(),
+                "projectType":kind, "brief":"  只用声音交代动作  "});
+        }
+        if kind == "custom" {
+            args["customName"] = json!(" 广播剧 ");
+        }
+        let created = invoke(call("create_project", args.clone())).await.unwrap();
+        assert_eq!(invoke(call("create_project", args.clone())).await.unwrap(), created);
+        args["projectType"] = json!(if kind == "novel" { "game" } else { "novel" });
+        assert!(invoke(call("create_project", args)).await.unwrap_err().contains("operationId"));
+        let id = created["project"]["id"].as_str().unwrap();
+        let project = invoke(call("get_project", json!({"projectId":id}))).await.unwrap();
+        let context = invoke(call("get_context", json!({"projectId":id}))).await.unwrap();
+        assert_eq!(project["revision"], created["projectRevision"]);
+        assert_eq!(runtime().lock().settings.projects[id], "write");
+        for result in [&created, &project, &context] {
+            assert_eq!(result["projectType"], kind);
+            if kind == "custom" {
+                assert_eq!(result["customName"], "广播剧");
+            } else {
+                assert!(result.get("customName").is_none());
+            }
+        }
+        if kind != "general" {
+            assert_eq!(context["guidance"], json!(["只用声音交代动作"]));
+        }
+        let desktop = project_store::scenes::project_workbench(id.into()).unwrap();
+        let profile = &desktop["profile"];
+        assert_eq!(profile["projectType"], kind);
+        assert_eq!(profile["modules"]["workbench"]["order"][0], first);
+        assert_eq!(profile["autoAccept"], json!(["event", "question", "summary"]));
+        let board = &crate::mcp_service::snapshot(id).unwrap()["timeline"];
+        assert_eq!(board["direct"], true);
+        assert_eq!(board["directAnchors"], true);
+        assert_eq!(board["world"]["direct"], true);
+    }
+    assert_eq!(count(), before + 7);
+}
+
+#[cfg(test)]
 pub fn exercise_http(project_id: &str) {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -491,9 +579,11 @@ pub fn exercise_http(project_id: &str) {
         let did=created["result"]["content"][0]["text"].as_str().unwrap();
         let created_doc:Value=serde_json::from_str(did).unwrap();
         let call=|name:&str,arguments:Value| send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        check_project_creation(advertised, call).await;
         for name in ["create_document", "edit_document"] {
             let tool = advertised.iter().find(|t| t["name"] == name).unwrap();
             assert_eq!(tool["inputSchema"]["properties"]["passages"]["type"], "array");
+            assert_eq!(tool["inputSchema"]["properties"]["scenes"]["type"], "array");
         }
         let setup: Value = call("manage_branches", json!({
             "projectId":project_id, "operationId":uuid::Uuid::new_v4().to_string(),
@@ -516,10 +606,12 @@ pub fn exercise_http(project_id: &str) {
                 {"quote":"请回。","scope":{"kind":"node","id":"guest","optionId":"no"}},
                 {"blockIndex":0,"offset":9,"choice":"guest","jumps":{"yes":{"pointId":"daybreak"}}},
                 {"blockIndex":0,"offset":12,"point":"清晨","cueId":"daybreak"}
-            ]
+            ],
+            "scenes":[{"op":"create","blockIndex":0,"scene":{"title":"夜半敲门"}}]
         })).send().await.unwrap().json().await.unwrap();
         assert_ne!(updated["result"]["isError"],true,"{updated}");
-        let updated_doc:Value=serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let marked_doc:Value=serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let updated_doc;
         // Check a real Streamable HTTP round trip, including a later-page edit.
         {
             macro_rules! read_tool {
@@ -529,6 +621,20 @@ pub fn exercise_http(project_id: &str) {
                     serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
                 }};
             }
+            let sid = &marked_doc["sceneIds"]["0"];
+            assert!(sid.is_string());
+            let raw=read_tool!("read_document",json!({"projectId":project_id,"documentId":created_doc["documentId"]}));
+            let mut opening=raw["items"][0].clone();
+            assert_eq!(opening["attrs"]["sceneBoundary"]["id"], *sid);
+            opening["content"][0]["text"]=json!("轻叩门。");
+            updated_doc=read_tool!("edit_document",json!({
+                "projectId":project_id,"documentId":created_doc["documentId"],"expectedRevision":raw["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),
+                "edits":[{"index":0,"deleteCount":1,"blocks":[opening]}],
+                "scenes":[{"op":"update","sceneId":sid,"scene":{"stage":"revision"}}]
+            }));
+            assert_ne!(updated_doc["document"]["revision"], marked_doc["document"]["revision"]);
+            assert_eq!(updated_doc["sceneIds"]["0"], *sid);
             let flag=read_tool!("create_document",json!({
                 "projectId":project_id,"kind":"flag","title":"旧钥匙","expectedRevision":updated_doc["projectRevision"],
                 "operationId":uuid::Uuid::new_v4().to_string(),"content":{"type":"doc","content":[
@@ -621,6 +727,7 @@ pub fn exercise_http(project_id: &str) {
             })).send().await.unwrap().json().await.unwrap();
             let data:Value=serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
             let text=data["text"].as_str().unwrap();
+            assert!(text.contains("轻叩门。") && !text.contains("夜半敲门"), "{page}");
             assert!(text.contains(visible) && !text.contains(hidden),"{page}");
             assert_eq!(text.contains("道别。"), answer == "no", "{page}");
             assert!(text.contains("天亮。"), "{page}");
@@ -648,6 +755,8 @@ pub fn exercise_http(project_id: &str) {
         let res:Value=call("read_documents",batch.clone()).send().await.unwrap().json().await.unwrap();
         let data:Value=serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(data["items"][0]["title"],"HTTP正文");
+        assert_eq!(data["items"][0]["scenes"][0]["id"],updated_doc["sceneIds"]["0"]);
+        assert_eq!(data["items"][0]["scenes"][0]["stage"],"revision");
         let res:Value=call("get_changes",json!({"projectId":project_id})).send().await.unwrap().json().await.unwrap();
         let data:Value=serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(data["baseline"],true);

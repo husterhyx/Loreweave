@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
-import { cleanup, fireEvent, render, screen, within, waitFor, act } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, within, waitFor, act } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { TimeAnchor } from "../src/components/TimeAnchor";
 import { StoryRoute } from "../src/components/RouteScope";
+import { SceneBoundary } from "../src/components/SceneBoundary";
+import { ScenePanel } from "../src/components/ScenePanel";
 import { TimeChip, TimePanel, useStoryTime } from "../src/components/StoryTime";
 import { timelineApi, blank, type Board } from "../src/lib/timeline";
 import * as branches from "../src/lib/branches";
@@ -25,7 +27,7 @@ const board: Board = {
 };
 const status = vi.fn();
 let editor: Editor;
-function Fixture({ previous }: { previous?: ProjectDocument }) {
+function Fixture({ previous, scene = false }: { previous?: ProjectDocument; scene?: boolean }) {
   const [content, update] = useState(() => JSON.stringify(editor.getJSON()));
   const docs = useMemo(
     () =>
@@ -51,6 +53,10 @@ function Fixture({ previous }: { previous?: ProjectDocument }) {
   return (
     <>
       <TimeChip model={m} />
+      {scene && (
+        <ScenePanel story={m} docs={docs} doc={docs[docs.length - 1]} preview={false} threads={[]}
+          open={vi.fn()} event={vi.fn()} review={vi.fn()} ask={vi.fn()} link={vi.fn()} />
+      )}
       <button onClick={() => m.openAnchor("shared")}>打开行内锚点</button>
       <TimePanel model={m} />
       {m.dialog}
@@ -80,6 +86,125 @@ async function start() {
 }
 const value = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } });
 const parsed = () => parseTime(JSON.stringify(editor.getJSON()));
+function postalRoutes() {
+  const routes = ["send", "keep"].map((id) => ({ id, name: id, choices: {} }));
+  const branched: Board = {
+    ...board,
+    branches: { ...branches.emptyStory, routes },
+    clocks: [{ id: "a", name: "旅店", mode: "free" }],
+    events: [{ ...blank("a"), id: "post", title: "蓝筒收信", start: "23:59" }],
+  };
+  vi.mocked(timelineApi.load).mockResolvedValue(branched);
+  vi.spyOn(branches, "previewRoute").mockImplementation(async (_, route) => ({
+    board: route === "keep" ? { ...branched, events: [], excludedEvents: ["post"] } : branched,
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  }));
+  return (value: string) => ({
+    type: "timeAnchor", attrs: { stamp: { id: value, timelineId: "a", mode: "free", value,
+      eventId: value === "23:59" ? "post" : undefined } },
+  });
+}
+it.each([false, true])("resumes the scene route in a different chapter route (hidden clock %s)", async (hidden) => {
+  const anchor = postalRoutes();
+  const previous = { id: "p1", kind: "body", title: "寄出回信", content: JSON.stringify({
+    type: "doc", attrs: { routeId: "send" },
+    content: [{ type: "paragraph", content: [anchor("23:59")] }],
+  }) } as ProjectDocument;
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute, SceneBoundary],
+    content: { type: "doc", attrs: { routeId: "keep" }, content: [
+      { type: "paragraph", content: [...(hidden ? [anchor("00:12")] : []), { type: "text", text: "留信" }] },
+      { type: "paragraph", attrs: { sceneBoundary: {
+        id: "s", title: "寄信", stage: "draft", storyScope: { kind: "routes", ids: ["send"] },
+      } }, content: [{ type: "text", text: "他走过邮筒。" }] },
+    ] },
+  });
+  const { container } = render(<Fixture scene previous={previous} />);
+  const time = () => container.querySelector(".story-chip")?.textContent;
+  await waitFor(() => expect(time()).toContain(hidden ? "00:12" : "未指定时间"));
+  act(() => { editor.commands.setTextSelection(editor.state.doc.content.size - 2); });
+  fireEvent.click(await screen.findByText("本场资料"));
+  await waitFor(() => expect(time()).toContain("23:59 · 蓝筒收信"));
+  expect(await screen.findByText(/开场 · 23:59 · 蓝筒收信/)).toBeTruthy();
+  expect(screen.getByText("指定开场时间")).toBeTruthy();
+  expect(container.querySelector(".story-panel")?.textContent).toContain("继承自「寄出回信」");
+  act(() => { editor.commands.setTextSelection(2); });
+  await waitFor(() => expect(time()).toContain(hidden ? "00:12" : "未指定时间"));
+});
+it.each([
+  ["00:12", "23:16", "00:12"],
+  ["", "23:17", "23:17"],
+  ["", "23:16", "时间因路线而异"],
+  ["", "", "时间待确定"],
+])("resolves shared opening %s with route clocks 23:17 and %s as %s", async (own, keep, expected) => {
+  const anchor = postalRoutes();
+  const scene = (id: string, ids: string[], value: string) => {
+    const start = anchor(value);
+    start.attrs.stamp.id = id;
+    return {
+      type: "paragraph",
+      attrs: { sceneBoundary: { id, title: id, stage: "draft", storyScope: { kind: "routes", ids } } },
+      content: [...(value ? [start] : []), { type: "text", text: "夜色渐深。" }],
+    };
+  };
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute, SceneBoundary],
+    content: { type: "doc", content: [
+      { type: "paragraph", content: keep ? [anchor("23:58")] : [] },
+      scene("mail", ["send"], "23:17"),
+      scene("fire", ["keep"], keep),
+      scene("shared", ["keep", "send"], own),
+    ] },
+  });
+  editor.commands.setTextSelection(editor.state.doc.content.size - 2);
+  const { container } = render(<Fixture scene />);
+  fireEvent.click(await screen.findByText("本场资料"));
+  await waitFor(() => expect(container.querySelector(".story-line b")?.textContent).toBe(expected));
+  expect(container.querySelector(".story-chip strong")?.textContent).toBe(expected);
+  expect(screen.getByText("开场 · " + expected)).toBeTruthy();
+  if (own) {
+    expect(container.querySelector(".story-line .story-end")?.textContent).toContain("按各路线恢复");
+    fireEvent.click(screen.getByText("编辑开场时间"));
+    expect(within(await screen.findByRole("dialog")).getByDisplayValue("00:12")).toBeTruthy();
+  } else {
+    expect(container.querySelector(".story-line .story-end")).toBeNull();
+    expect(container.querySelector(".story-line .story-source")).toBeNull();
+    expect(screen.getByText("指定开场时间")).toBeTruthy();
+  }
+});
+it("keeps the scene opening on its own route while the caret follows inline exceptions", async () => {
+  const anchor = postalRoutes();
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute, SceneBoundary],
+    content: { type: "doc", content: [
+      { type: "paragraph", content: [anchor("23:58")] },
+      { type: "paragraph", attrs: { sceneBoundary: { id: "post", title: "寄信", stage: "draft",
+        storyScope: { kind: "routes", ids: ["send"] } } },
+        content: [anchor("23:59"), { type: "text", text: "他把信投入蓝色邮筒。" },
+          { type: "text", text: "炉里还留着火。", marks: [{ type: "storyRoute", attrs: { routeId: "keep" } }] }] },
+    ] },
+  });
+  editor.commands.setTextSelection(6);
+  const { container } = render(<Fixture scene />);
+  fireEvent.click(await screen.findByText("本场资料"));
+  await waitFor(() => expect(container.querySelector(".story-chip")?.textContent).toContain("23:59"));
+  expect(await screen.findByText(/开场 · 23:59 · 蓝筒收信/)).toBeTruthy();
+  act(() => { editor.commands.setTextSelection(editor.state.doc.content.size - 3); });
+  await waitFor(() => expect(container.querySelector(".story-chip")?.textContent).toContain("23:58"));
+  expect(screen.getByText(/开场 · 23:59 · 蓝筒收信/)).toBeTruthy();
+  expect(screen.getByText("编辑开场时间")).toBeTruthy();
+  for (const wrap of ["toggleBlockquote", "toggleBulletList"] as const) {
+    act(() => { editor.commands[wrap](); });
+    await waitFor(() => expect(screen.getByText(/开场 · 23:59 · 蓝筒收信/)).toBeTruthy());
+    expect(screen.getByText("编辑开场时间")).toBeTruthy();
+  }
+  fireEvent.click(screen.getByText("编辑开场时间"));
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  expect(screen.queryByText("指定开场时间")).toBeNull();
+});
 it("shows only the previous time on the current route in both the toolbar and sidebar", async () => {
   const routes = ["stay", "buy", "rush"].map((id) => ({ id, name: id, choices: {} }));
   vi.mocked(timelineApi.load).mockResolvedValue({ ...board, branches: { ...branches.emptyStory, routes } });
@@ -117,6 +242,42 @@ it("shows only the previous time on the current route in both the toolbar and si
   rerender(<Panel activeId="共用" />);
   expect(screen.getByText("未指定时间")).toBeTruthy();
   expect(container.textContent).toContain("只承接通用章节的时间");
+});
+
+it("reuses only verified preference changes and reloads a newer story when revisions diverge", async () => {
+  const anchor = postalRoutes();
+  const docs = [{ id: "d", title: "回信", kind: "body", content: JSON.stringify({
+    type: "doc", attrs: { routeId: "send" },
+    content: [{ type: "paragraph", content: [anchor("23:59")] }],
+  }) }] as ProjectDocument[];
+  const { result, rerender } = renderHook((projectId: string) => useStoryTime({
+    projectId, activeId: "d", docs, status, navigate: vi.fn(), backup: vi.fn(), prepare: async () => {},
+  }), { initialProps: "p" });
+  await waitFor(() => expect(result.current.routeStatus).toBe("ready"));
+  await waitFor(() => expect(result.current.board?.revision).toBe("v"));
+  const current = result.current.board!;
+  const views = result.current.chapters;
+  const calls = vi.mocked(branches.previewRoute).mock.calls.length;
+  const saved = { ...current, direct: true, revision: "v2" };
+  act(() => result.current.applyPreferences({ previousRevision: "v", board: saved }));
+  expect(result.current.board?.revision).toBe("v2");
+  expect(result.current.chapters).toBe(views);
+  expect(branches.previewRoute).toHaveBeenCalledTimes(calls);
+
+  const latest = { ...saved, revision: "v4", events: [{ ...saved.events[0], start: "00:12" }] };
+  vi.mocked(timelineApi.load).mockResolvedValue(latest);
+  vi.mocked(branches.previewRoute).mockResolvedValue({
+    board: latest, run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  await act(async () => result.current.applyPreferences({ previousRevision: "v3", board: latest }));
+  expect(result.current.board?.revision).toBe("v4");
+  expect(result.current.chapter?.points[0].label).toContain("00:12");
+  expect(vi.mocked(branches.previewRoute).mock.calls.length).toBeGreaterThan(calls);
+  const late = result.current.applyPreferences;
+  rerender("another");
+  await waitFor(() => expect(result.current.board?.revision).toBe("v4"));
+  act(() => late({ previousRevision: "v4", board: saved }));
+  expect(result.current.board?.revision).toBe("v4");
 });
 
 it("switches between shared and named chapters without flashing warnings or stale times", async () => {

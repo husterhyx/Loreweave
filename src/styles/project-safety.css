@@ -192,7 +192,8 @@ article:has(.lw-recovery-banner) .rich-editor:not(.is-preview) .story-stamp.is-i
   content-visibility: auto;
   contain-intrinsic-size: auto 112px;
 }
-.br-node {
+/* Keep the add button outside the paint containment of the node's content. */
+.br-node > .br-pick {
   content-visibility: auto;
 }
 .rw-record,

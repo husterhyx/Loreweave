@@ -58,6 +58,171 @@ fn crossing(choices: Value) -> Connection {
 }
 
 #[test]
+fn scene_review_uses_only_visible_references_for_evidence_and_incremental_checks() {
+    let c = crossing(json!({"buy":"yes"}));
+    let body = json!({"type":"doc","content":[
+        {"type":"paragraph","attrs":{"sceneBoundary":{"id":"s","storyScope":{"kind":"routes","ids":["ship"]}}},
+         "content":[{"type":"text","text":"寄信"},
+            {"type":"flagToken","attrs":{"targetId":"f","phase":"setup","tokenId":"post","title":"海鸥邮戳"}},
+            {"type":"text","text":"留下", "marks":[{"type":"storyRoute","attrs":{"routeId":"stay"}},
+                {"type":"documentReference","attrs":{"targetId":"b"}}]}]},
+        {"type":"paragraph","attrs":{"sceneBoundary":{"end":true}},"content":[{"type":"text","text":"天亮了"}]}
+    ]});
+    c.execute("UPDATE documents SET content=?1 WHERE id='a'", [body.to_string()]).unwrap();
+    c.execute("INSERT INTO documents(id,title,kind,content) VALUES('f','海鸥邮戳','flag','原说明')", []).unwrap();
+    let query = |route:&str, changed:bool| queue(&c,json!({"routeId":route,"documentId":"a","changedOnly":changed}));
+    for (route, key) in [("ship","f"),("stay","b")] {
+        let view=query(route,false);
+        assert_eq!(view["evidence"].as_array().unwrap().len(),1, "{view}");
+        assert_eq!(view["evidence"][0]["documentId"],key);
+        submit(&c,&json!({"items":[{"documentId":"a","routeId":route,
+            "sourceRevision":view["documents"][0]["revision"],"completed":true}]})).unwrap();
+        assert_eq!(query(route,true)["total"],0);
+    }
+    let stay = query("stay",false);
+    let write = |doc: &Value| {
+        c.execute("UPDATE documents SET content=?1 WHERE id='a'", [doc.to_string()]).unwrap();
+    };
+    let mut sent = body.clone();
+    sent["content"][0]["content"][0]["text"] = json!("他把信投入蓝色邮筒。");
+    write(&sent);
+    assert_eq!(query("ship",true)["documents"][0]["state"], "recheck");
+    assert_eq!(query("stay",true)["total"], 0);
+    assert_eq!(query("stay",false)["resultDigest"], stay["resultDigest"]);
+    assert!(submit(&c,&json!({"items":[{"documentId":"a","routeId":"stay",
+        "sourceRevision":stay["documents"][0]["revision"],"completed":true}]})).is_err());
+    let mut kept = body.clone();
+    kept["content"][0]["content"][2]["text"] = json!("炉里还留着火。");
+    write(&kept);
+    assert_eq!(query("stay",true)["documents"][0]["state"], "recheck");
+    assert_eq!(query("ship",true)["total"], 0);
+    let mut common = body.clone();
+    common["content"][1]["content"][0]["text"] = json!("天还没亮。");
+    write(&common);
+    for route in ["stay", "ship"] {
+        assert_eq!(query(route,true)["documents"][0]["state"], "recheck");
+    }
+    write(&body);
+    c.execute("UPDATE documents SET content='新说明' WHERE id='f'", []).unwrap();
+    assert_eq!(query("ship",true)["documents"][0]["state"],"recheck");
+    assert_eq!(query("stay",true)["total"],0);
+    assert_eq!(query("stay",false)["resultDigest"],stay["resultDigest"]);
+}
+
+#[test]
+fn routed_reviews_position_anchors_in_the_visible_text_even_without_references() {
+    let c = crossing(json!({"buy":"yes"}));
+    let write = |hidden: &str, at: &str| {
+        let body = json!({"type":"doc","attrs":{"routeId":"stay"},"content":[
+            {"type":"paragraph","attrs":{"sceneBoundary":{"id":"s","storyScope":{"kind":"routes","ids":["ship"]}}},
+             "content":[{"type":"text","text":hidden},
+                {"type":"timeAnchor","attrs":{"stamp":{"id":"clock","timelineId":"main","mode":"free","value":at}},
+                 "marks":[{"type":"storyRoute","attrs":{"routeId":"stay"}}]},
+                {"type":"text","text":"留下", "marks":[{"type":"storyRoute","attrs":{"routeId":"stay"}}]}]}
+        ]});
+        c.execute("UPDATE documents SET content=?1 WHERE id='a'", [body.to_string()]).unwrap();
+    };
+    let review = || queue(&c, json!({"documentId":"a"}));
+    write("投信", "23:59");
+    submit(&c,&json!({"items":[{"documentId":"a","sourceRevision":review()["documents"][0]["revision"],
+        "completed":true}]})).unwrap();
+    write("他走到邮筒旁投信。", "23:59");
+    assert_eq!(review()["documents"][0]["state"], "current");
+    write("他走到邮筒旁投信。", "00:12");
+    assert_eq!(review()["documents"][0]["state"], "recheck");
+}
+#[test]
+fn inherited_scene_clocks_invalidate_only_dependent_reviews_and_change_digests() {
+    let c = crossing(json!({"buy":"yes"}));
+    let scope = |id: &str| json!({"kind":"routes","ids":[id]});
+    let scene = |id: &str| json!({"id":id,"storyScope":scope(id)});
+    let mark = |id: &str| {
+        json!({"type":"timeAnchor","attrs":{"stamp":{
+        "timelineId":"main","id":id,"mode":"free","value":id}}})
+    };
+    let write = |id: &str, blocks: Value| {
+        let body = json!({"type":"doc","content":blocks});
+        c.execute(
+            "UPDATE documents SET content=?1 WHERE id=?2",
+            params![body.to_string(), id],
+        )
+        .unwrap();
+    };
+    let switch = |shared: bool| {
+        let ids = if shared {
+            json!(["ship", "stay"])
+        } else {
+            json!(["stay"])
+        };
+        write(
+            "a",
+            json!([
+                {"type":"paragraph","content":[mark("23:58")]},
+                {"type":"paragraph","attrs":{"sceneBoundary":scene("ship")},"content":[mark("23:59")]},
+                {"type":"paragraph","attrs":{"sceneBoundary":{"id":"late","storyScope":{"kind":"routes","ids":ids}}},
+                 "content":[mark("00:12")]}
+            ]),
+        );
+    };
+    switch(false);
+    write(
+        "skip",
+        json!([{"type":"paragraph","attrs":{"sceneBoundary":scene("ship")},
+        "content":[{"type":"text","text":"邮筒"}]}]),
+    );
+    write(
+        "stay",
+        json!([{"type":"paragraph","content":[{"type":"text","text":"寄信",
+        "marks":[{"type":"storyRoute","attrs":{"routeId":"ship"}}]}]}]),
+    );
+    let digest = |id: &str| {
+        let b = super::super::events::Board::load(&c).unwrap();
+        super::super::events::time::Index::dependencies(&c, &b)
+            .unwrap()
+            .document_digest(id)
+    };
+    let docs = ["skip", "hall", "stay"];
+    let original = docs.map(digest);
+    let status = |id: &str, route: &str, only: bool| {
+        let mut args = json!({"documentId":id,"changedOnly":only});
+        if !route.is_empty() {
+            args["routeId"] = json!(route);
+        }
+        queue(&c, args)
+    };
+    for id in ["skip", "stay"] {
+        for route in ["", "ship", "stay"] {
+            let view = status(id, route, false);
+            let mut done = json!({"documentId":id,"sourceRevision":view["documents"][0]["revision"],"completed":true});
+            if !route.is_empty() {
+                done["routeId"] = json!(route);
+            }
+            submit(&c, &json!({"items":[done]})).unwrap();
+        }
+    }
+    for shared in [false, true, false] {
+        switch(shared);
+        for (id, before) in docs.iter().zip(&original) {
+            assert_eq!(&digest(id) != before, shared, "{id}");
+        }
+        for id in ["skip", "stay"] {
+            for route in ["", "ship", "stay"] {
+                let changed = shared && route != "stay";
+                assert_eq!(
+                    status(id, route, true)["total"],
+                    usize::from(changed),
+                    "{id} {route}"
+                );
+                assert_eq!(
+                    status(id, route, false)["documents"][0]["state"],
+                    if changed { "recheck" } else { "current" }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn inherited_unanswered_route_rejects_completion_and_reopens_legacy_checks() {
     let c = crossing(json!({}));
     let req = json!({"documentId":"hall"});

@@ -603,6 +603,15 @@ impl Board {
         Ok(out)
     }
 }
+pub(crate) fn initialize_new_project(c: &Connection) -> Result<()> {
+    let mut board = Board {
+        direct: true,
+        direct_anchors: true,
+        ..Board::default()
+    };
+    board.world.direct = true;
+    board.save(c)
+}
 pub(super) fn snapshot(c: &Connection) -> Result<Value> {
     Ok(json!(Board::load(c)?))
 }

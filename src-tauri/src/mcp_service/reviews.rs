@@ -282,6 +282,7 @@ struct Index<'a> {
     scoped: BTreeMap<String, Index<'a>>,
     flag_selector: Value,
     flag_hashes: Option<Value>,
+    visible_links: Option<BTreeMap<String, super::events::branches::ReviewLinks>>,
     c: &'a Connection,
     sources: BTreeMap<String, Option<Source>>,
     memories: BTreeMap<String, Vec<Value>>,
@@ -325,7 +326,11 @@ impl<'a> Index<'a> {
             }
             memories.entry(key.into()).or_default().push(m.clone());
         }
-        let times = super::events::time::Index::load(c, &board)?;
+        let times = if route.is_some() {
+            super::events::time::Index::load(c, &board)?
+        } else {
+            super::events::time::Index::dependencies(c, &board)?
+        };
         let mut flag_selector = json!({});
         for field in ["routeId", "choices"] {
             if let Some(value) = a.get(field) {
@@ -335,6 +340,7 @@ impl<'a> Index<'a> {
         Ok(Self {
             flag_selector,
             flag_hashes: None,
+            visible_links: None,
             c,
             sources: BTreeMap::new(),
             events: board.dependencies(c, &times)?,
@@ -352,7 +358,16 @@ impl<'a> Index<'a> {
     }
     fn get(&mut self, id: &str) -> Result<Option<&Source>> {
         if !self.sources.contains_key(id) {
-            self.sources.insert(id.into(), Source::load(self.c, id)?);
+            let mut source = Source::load(self.c, id)?;
+            if let Some(s) = source.as_mut().filter(|s| s.body && self.route.is_some()) {
+                if self.visible_links.is_none() {
+                    self.visible_links = Some(super::events::branches::review_links(self.c, &self.flag_selector)?);
+                }
+                let visible = self.visible_links.as_ref().and_then(|map| map.get(id));
+                s.links.retain(|key| visible.is_some_and(|v| v.links.contains(key)));
+                s.flag_ids.retain(|key| visible.is_some_and(|v| v.flags.contains(key)));
+            }
+            self.sources.insert(id.into(), source);
         }
         Ok(self.sources[id].as_ref())
     }
@@ -425,11 +440,17 @@ impl<'a> Index<'a> {
         if let Some(flags) = self.flag_dependency(id)? {
             deps.push(json!(flags));
         }
+        // Only the reviewed chapter is projected. Explicit excerpts, evidence
+        // and optimistic write guards continue to use the original source.
+        let page = self.visible_links.as_ref().and_then(|map| map.get(id))
+            .filter(|_| excerpt.is_empty());
+        let projected = page.map(|p| p.fingerprint.clone());
         if let Some(time) = self.times.fingerprint(
             self.c,
             id,
             &self.sources[id].as_ref().unwrap().text,
             excerpt,
+            page.map(|p| &p.anchors),
         )? {
             deps.push(json!(time))
         }
@@ -449,7 +470,10 @@ impl<'a> Index<'a> {
             }
         }
         for key in links {
-            let hash = self.get(&key)?.map(|s| s.fingerprint.clone());
+            let hash = match &projected {
+                Some(hash) if key == id => Some(hash.clone()),
+                _ => self.get(&key)?.map(|s| s.fingerprint.clone()),
+            };
             if let Some(hash) = self.relation_hashes.get(&key) {
                 deps.push(json!(hash))
             }
@@ -834,6 +858,7 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
     let mut seen_events = BTreeSet::new();
     let mut count = 0;
     for (id, state) in queue.iter().skip(offset).take(20) {
+        let index = index.for_document(id)?;
         let s = index.source(id)?;
         let mut item = json!({"documentId":id,"revision":s.revision,"title":s.title,"state":state});
         if let Some(entry) = checks.get(id) {
@@ -847,8 +872,9 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         out = next;
         count += 1;
         let mut links = s.links.clone();
+        let scoped_route = index.flag_selector["routeId"].clone();
         for t in b.threads.iter().rev().filter(|t| {
-            t.document_id == *id && (t.route_id.is_empty() || request["routeId"] == t.route_id)
+            t.document_id == *id && (t.route_id.is_empty() || scoped_route == t.route_id)
         }) {
             if let Some(e) = &t.evidence_id {
                 links.insert(e.clone());
@@ -1149,6 +1175,7 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
         route: None,
         flag_selector: Value::Null,
         flag_hashes: None,
+        visible_links: None,
         scoped: BTreeMap::new(),
         c,
         sources: BTreeMap::new(),

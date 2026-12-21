@@ -5,6 +5,7 @@ import { Flag, Plus, X, Pencil, ArrowUpRight, GitBranch, ChevronRight } from "lu
 import type { ProjectDocument as Doc } from "../lib/project-api";
 import type { Board } from "../lib/timeline";
 import { scopeTitle } from "./PassageTools";
+import { sceneAt } from "../lib/scenes";
 import {
   flagReport,
   replaceMarker,
@@ -525,12 +526,14 @@ function BodyPicker({
   const options = setupOptions(plans, hits, docs);
   const [error, fail] = useState("");
   const sel = editor.state.selection.$from;
+  const scope = sceneAt(editor.state.doc, sel.pos)?.scene.storyScope;
+  const inherited = scope ? "沿用本场 · " + scopeTitle(scope, board) : "沿用整篇";
   function mark(side: "left" | "right") {
     return (side === "left" ? sel.nodeBefore : sel.nodeAfter)?.marks.find((m) => m.type.name === "storyRoute")
       ?.attrs;
   }
   function title(a: ReturnType<typeof mark>) {
-    if (!a) return "沿用整篇";
+    if (!a) return inherited;
     if (a.storyScope) return scopeTitle(a.storyScope, board);
     return board?.branches?.routes.find((r) => r.id === a.routeId)?.name ?? (a.routeId ? "待核对" : "通用");
   }
@@ -615,7 +618,7 @@ function BodyPicker({
                 <select value={side} onChange={(e) => pick(e.target.value as typeof side)}>
                   {left && <option value="left">随前文 · {title(left)}</option>}
                   {right && <option value="right">随后文 · {title(right)}</option>}
-                  <option value="chapter">沿用整篇</option>
+                  <option value="chapter">{inherited}</option>
                 </select>
               </label>
             )}

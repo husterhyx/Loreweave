@@ -3,20 +3,24 @@
 use super::*;
 
 fn marker_scope(body: &Value, fid: &str, token: &str) -> Option<Value> {
-    let mut nodes_in_body = vec![];
-    nodes(body, &mut nodes_in_body);
-    let mut found = nodes_in_body
-        .into_iter()
-        .filter(|n| n["type"] == "flagToken" && n["attrs"]["tokenId"] == token);
-    let marker = found.next()?;
+    let mut found = crate::mcp_service::events::time::scene_blocks(body)
+        .flat_map(|(block, scene)| {
+            let mut list = vec![];
+            nodes(block, &mut list);
+            list.into_iter().map(move |node| (node, scene))
+        })
+        .filter(|(n, _)| n["type"] == "flagToken" && n["attrs"]["tokenId"] == token);
+    let (marker, scene) = found.next()?;
     if found.next().is_some() || marker["attrs"]["targetId"] != fid {
         return None;
     }
     let owner = array(&marker["marks"])
         .iter()
         .find(|mark| mark["type"] == "storyRoute")
-        .unwrap_or(body);
-    Some(reading::scope(&owner["attrs"]))
+        .map(|mark| &mark["attrs"])
+        .or(scene)
+        .unwrap_or(&body["attrs"]);
+    Some(reading::scope(owner))
 }
 
 fn summarize(tree: &Value, hits: &[&Hit], at: usize, route: &str, incomplete: bool) -> Value {

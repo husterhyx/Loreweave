@@ -16,6 +16,7 @@ import type { ProjectDocument } from "../src/lib/project-api";
 import Relations from "../src/components/Relations";
 import { ChangesEditor, FactForm } from "../src/components/FactEditor";
 import { useState } from "react";
+import * as branches from "../src/lib/branches";
 
 const docs = ["阿禾", "沈砚", "白鸥队"].map((title, i) => ({
   id: "p" + i,
@@ -153,6 +154,105 @@ it("checks simultaneous contradictions, duplicates and multi-clock disagreements
   ]);
   expect(state.conflicts.has("x")).toBe(true);
   expect(state.rows).toHaveLength(0);
+});
+it("opens at the supplied scene phase or the last scheduled event on the projected route", async () => {
+  const b = board();
+  b.branches = { ...branches.emptyStory, routes: [{ id: "send", name: "寄信", choices: {} }] };
+  const last = { ...b.events[0], id: "post", title: "投信", start: "10", changes: [] };
+  b.events.splice(1, 0, last);
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: { ...b, events: [b.events[0], last] },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  const props = { projectId: "p", initial: b, docs, saved: vi.fn(), close: vi.fn(), onEvent: vi.fn() };
+  const view = render(<Relations {...props} request={{ routeId: "send" }} />);
+  await screen.findByText(/正在查看路线状态/);
+  expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe("post");
+  expect(screen.queryByText(/此路线未经过/)).toBeNull();
+  view.unmount();
+  const stamp = { id: "s", name: "天数", timelineId: "main", eventId: "e", phase: "during" as const, mode: "day" as const, value: "9" };
+  render(<Relations {...props} request={{ routeId: "send", stamp }} />);
+  await screen.findByText(/正在查看路线状态/);
+  expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe("e");
+  expect((screen.getByLabelText("查看阶段") as HTMLSelectElement).value).toBe("during");
+});
+it("makes route previews read-only even on an empty list and drops the restriction on all routes", async () => {
+  const b = board();
+  b.events = [];
+  b.world!.initial = [];
+  b.branches = { ...branches.emptyStory, routes: [{ id: "send", name: "寄信", choices: {} }] };
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: b, run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  render(<Relations projectId="p" initial={b} docs={docs} request={{ routeId: "send" }}
+    saved={vi.fn()} close={vi.fn()} onEvent={vi.fn()} />);
+  await screen.findByText(/正在查看路线状态/);
+  const select = screen.getByLabelText("按剧情路线查看");
+  const buttons = ["管理", "初始资料", "记录变化", "添加关系", /添加初始资料/].map(name =>
+    screen.getByRole<HTMLButtonElement>("button", { name }));
+  for (const button of buttons) {
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+  }
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(select, { target: { value: "" } });
+  expect(screen.queryByText(/全部路线.*编辑|修改资料请切回/)).toBeNull();
+  for (const button of buttons) expect(button.disabled).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: /添加初始资料/ }));
+  expect(screen.getByText("添加初始资料")).toBeTruthy();
+});
+it("keeps route history, secrets and event links readable while blocking all shared edits", async () => {
+  const b = board();
+  b.branches = { ...branches.emptyStory, routes: [{ id: "send", name: "寄信", choices: {} }] };
+  b.world!.secrets = [{ id: "s", title: "暗号", content: "秘密", settingIds: [], eventIds: ["e"] }];
+  b.world!.pending = [{ id: "candidate", items: [f] }];
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: b, run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  const onEvent = vi.fn();
+  render(<Relations projectId="p" initial={b} docs={docs} request={{ routeId: "send", tab: "graph" }}
+    saved={vi.fn()} close={vi.fn()} onEvent={onEvent} />);
+  await screen.findByText(/正在查看路线状态/);
+  const locked = (name: string | RegExp) => {
+    for (const button of screen.getAllByRole<HTMLButtonElement>("button", { name })) expect(button.disabled).toBe(true);
+  };
+  locked("保存视图");
+  locked("编辑变化");
+  fireEvent.click(screen.getByText("列表"));
+  fireEvent.click(screen.getByRole("button", { name: /阿禾.*朋友.*沈砚/ }));
+  locked("记录一次变化");
+  fireEvent.click(screen.getByText("变化历史"));
+  locked("修改初始资料");
+  locked("修改本次变化");
+  fireEvent.click(screen.getByText("秘密与信息"));
+  locked(/新建秘密/);
+  locked("编辑秘密");
+  locked(/记录知情变化/);
+  fireEvent.click(screen.getByText("背叛 ↗"));
+  expect(onEvent).toHaveBeenCalledWith("e");
+  fireEvent.click(screen.getByText("待确认 1"));
+  locked("确认这组资料");
+  locked("拒绝");
+});
+it("distinguishes a hidden secret event from a deleted one", async () => {
+  const b = board();
+  b.branches = { ...branches.emptyStory, routes: [{ id: "stay", name: "留信", choices: {} }] };
+  b.world!.secrets = [
+    { id: "s", title: "半枚邮戳", content: "隐藏事件", settingIds: [], eventIds: ["reveal", "e"] },
+    { id: "lost", title: "旧信", content: "缺少事件", settingIds: [], eventIds: ["deleted"] },
+  ];
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: { ...b, events: [b.events[0]] },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  render(<Relations projectId="p" initial={b} docs={docs} request={{ routeId: "stay", tab: "secrets" }}
+    saved={vi.fn()} close={vi.fn()} onEvent={vi.fn()} />);
+  await screen.findByText(/正在查看路线状态/);
+  expect(screen.queryByText("秘密关联已失效 · 半枚邮戳")).toBeNull();
+  expect(screen.getByText("秘密关联已失效 · 旧信")).toBeTruthy();
+  expect(screen.queryByText("真相 ↗")).toBeNull();
+  expect(screen.getByText("背叛 ↗")).toBeTruthy();
+  expect(screen.getAllByText("事件已删除")).toHaveLength(1);
 });
 it("compares moments, follows an edge and keeps a draft until confirmed", async () => {
   const b = board(),

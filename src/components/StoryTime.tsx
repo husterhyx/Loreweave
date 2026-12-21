@@ -1,4 +1,4 @@
-import {atRoute, useBodyRoutes} from "./RouteScope";
+import { timeKeyAt, useBodyRoutes } from "./RouteScope";
 import { cardState } from "../lib/relations";
 import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
 import { Clock3, Eye, EyeOff, Plus, ArrowUpRight, X } from "lucide-react";
@@ -15,6 +15,7 @@ import {
   modes,
   timelineApi,
   type Board,
+  type CollaborationSave,
   type Clock,
 } from "../lib/timeline";
 import {
@@ -26,6 +27,9 @@ import {
   eventTime,
   validValue,
   storyTime,
+  sharedChapter,
+  isSharedTimeKey,
+  timeScopeKey,
   timeInputs,
   timesAt,
   timeIndex,
@@ -39,6 +43,7 @@ import SearchSelect from "./SearchSelect";
 import "../styles/storyTime.css";
 
 type Options = {
+  scenes?: boolean;
   projectId?: string;
   activeId?: string | null;
   docs: ProjectDocument[];
@@ -59,6 +64,7 @@ type Draft = {
 };
 const setting = "loreweave.show-story-time";
 export function useStoryTime({
+  scenes,
   projectId,
   activeId,
   docs,
@@ -69,7 +75,7 @@ export function useStoryTime({
   backup,
   prepare,
 }: Options) {
-  const [data, setData] = useState<{ id: string; board: Board }>();
+  const [data, setData] = useState<{ id: string; board: Board; preferences?: CollaborationSave }>();
   const board = data?.id === projectId ? data?.board : undefined;
   const [binding, bind] = useState<{ id: typeof activeId; editor: Editor }>();
   const attach = useCallback(
@@ -83,18 +89,43 @@ export function useStoryTime({
   const [draft, edit] = useState<Draft>();
   const [focus, jump] = useState<Point>();
   const seq = useRef(0);
+  const currentProject = useRef(projectId);
+  useLayoutEffect(() => {
+    currentProject.current = projectId;
+  }, [projectId]);
   const refresh = useCallback(() => {
-    if (!projectId) return;
+    if (!projectId || currentProject.current !== projectId) return;
     const n = ++seq.current;
     timelineApi
       .load(projectId)
       .then((board) => {
-        if (seq.current === n) setData({ id: projectId, board });
+        if (seq.current === n) setData(current => {
+          if (current?.id === projectId && current.board.revision === board.revision && current.board.storyRevision) {
+            return { id: projectId, board: { ...board, storyRevision: current.board.storyRevision } };
+          }
+          return { id: projectId, board };
+        });
       })
       .catch(() => {
         if (seq.current === n) status("时间线暂时不可用，已保留正文时间标记");
       });
   }, [projectId, status]);
+  function applyPreferences(preferences: CollaborationSave) {
+    const { previousRevision, board: next } = preferences;
+    if (!projectId || currentProject.current !== projectId) return;
+    // A dialog can have a newer base than the editor after another client
+    // changed the story. Only carry projections over a verified single write.
+    if (board?.revision !== previousRevision) return refresh();
+    ++seq.current;
+    setData(current => {
+      if (current?.id !== projectId || current.board.revision !== previousRevision) return current;
+      return {
+        id: projectId,
+        board: { ...next, storyRevision: current.board.storyRevision ?? previousRevision },
+        preferences,
+      };
+    });
+  }
   useEffect(() => {
     setData(undefined);
     pick("");
@@ -120,19 +151,35 @@ export function useStoryTime({
     editor.on("transaction", notify);
     return () => { editor.off("transaction", notify); };
   }, [editor]);
-  const routeId = useSyncExternalStore(subscribe, () => {
-    if (editor && !editor.isDestroyed) return atRoute(editor);
-    return active ? bodyTime(active).routeId : "";
+  const routeKey = useSyncExternalStore(subscribe, () => {
+    if (editor && !editor.isDestroyed) return timeKeyAt(editor);
+    return active ? timeScopeKey(bodyTime(active).scope) : "";
   });
-  const projected = routes.get(routeId);
-  const unresolved = !!board && !projected && (!!routeId || !!board.branches?.nodes.length || !!board.branches?.overrides.length);
-  const routeStatus: RouteStatus = !unresolved ? "ready" : loading(routeId) ? "loading" : "unresolved";
+  const shared = isSharedTimeKey(routeKey);
+  const routeId = shared ? "" : routeKey;
+  const projected = routes.get(routeKey);
+  const unresolved = !!board && !projected && (!!routeKey || !!board.branches?.nodes.length || !!board.branches?.overrides.length);
+  const routeStatus: RouteStatus = !unresolved ? "ready" : loading(routeKey) ? "loading" : "unresolved";
   const chapters = useMemo(() => {
     if (projected) return projected.chapters;
+    if (shared && activeId) {
+      const base = baseChapters.get(activeId);
+      if (base) return new Map(baseChapters).set(activeId, sharedChapter(base, []));
+    }
     if (routeStatus === "ready" || !board) return baseChapters;
     return storyTime(timelineDocs, { ...board, projectedRoute: routeId }, routeStatus);
-  }, [projected, routeStatus, routeId, timelineDocs, board, baseChapters]);
+  }, [projected, routeStatus, routeId, timelineDocs, board, baseChapters, shared, activeId]);
   const chapter = activeId ? chapters.get(activeId) : undefined;
+  // Opening/closing a scene uses its own route even on an inline exception.
+  function chapterForRoute(id: string) {
+    if (!activeId) return undefined;
+    if (id === routeKey) return chapter;
+    const view = routes.get(id);
+    if (view) return view.chapters.get(activeId);
+    if (board && (id || board.branches?.nodes.length || board.branches?.overrides.length))
+      return undefined;
+    return baseChapters.get(activeId);
+  }
   const used = useMemo(() => [...chapters.values()].some((c) => c.points.length), [chapters]);
   const impact = useRef(new Map<string, string>());
   useEffect(() => {
@@ -284,7 +331,7 @@ export function useStoryTime({
     let last: { times: Times; id: string; history: ReturnType<typeof settingHistory> } | undefined;
     return (pos: number, id: string) => {
       if (!board || !chapter || (!used && !board.world?.initial.length)) return undefined;
-      const routeKey = atRoute(editor, pos);
+      const routeKey = timeKeyAt(editor, pos);
       const route = routes.get(routeKey);
       if (!route && (routeKey || board.branches?.nodes.length || board.branches?.overrides.length)) return undefined;
       const visible = route?.board ?? board;
@@ -294,7 +341,7 @@ export function useStoryTime({
       // A shared scene can have a definite time even when its facts depend
       // on the route. Keep each clock's own label or warning from the anchor.
       const history = settingHistory(visible, times, id, primary);
-      const needsRoute = !routeKey && visible.uncertainEvents?.length;
+      const needsRoute = (!routeKey || isSharedTimeKey(routeKey)) && visible.uncertainEvents?.length;
       if (!needsRoute && ![...times.values()].some(({ point }) => point.warning)) {
         history.state = cardState(visible, times, id, settings || []);
       }
@@ -304,9 +351,15 @@ export function useStoryTime({
   }, [board, chapter, used, primary, settings, editor, routes, activeId]);
   return {
     attach,
+    scenes,
+    visibleBoard: projected?.board ?? board,
+    routeStatus,
+    shared,
+    emptyTime: shared ? (loading(routeKey) ? "正在读取时间" : "时间待确定") : "未指定时间",
     routeId,
     chapters,
     chapter,
+    chapterForRoute,
     editor,
     hidden,
     hide,
@@ -328,6 +381,8 @@ export function useStoryTime({
     hover,
     openRelations,
     refresh,
+    applyPreferences,
+    preferences: data?.id === projectId ? data?.preferences : undefined,
     dialog:
       draft && board && activeId === draft.docId ? (
         <TimeDialog
@@ -353,12 +408,12 @@ export function TimeChip({ model: m }: { model: StoryModel }) {
     <button
       className="story-chip"
       data-type-color={m.color(p?.stamp.timelineId ?? "")}
-      title={(p ? p.name + " · " + p.label : "未指定时间") + " · 插入时间节点"}
+      title={(p ? p.name + " · " + p.label : m.emptyTime) + " · 插入时间节点"}
       onClick={() => m.open()}
     >
       <Clock3 size={14} />
       {p && <em>{p.name} · </em>}
-      <strong>{p ? (p.warning && p.warning !== p.label ? "待核对 · " : "") + p.label : "未指定时间"}</strong>
+      <strong>{p ? (p.warning && p.warning !== p.label ? "待核对 · " : "") + p.label : m.emptyTime}</strong>
       {m.current.size > 1 && <b>+{m.current.size - 1}</b>}
     </button>
   );
@@ -408,7 +463,7 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
       </label>
       {ch.mode === "continuous" && !!m.board?.branches?.routes.length && (
         <small>
-          {m.routeId && m.routeId !== "?"
+          {m.shared ? "分别承接所选路线的时间，时间不一致时提示核对" : m.routeId && m.routeId !== "?"
             ? "沿当前路线承接时间，包含通用章节"
             : "未指定单条路线时，只承接通用章节的时间"}
         </small>
@@ -419,7 +474,7 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
       {m.used && (
         <>
           <div className="story-now">当前故事时间</div>
-          {!m.current.size && <small>未指定</small>}
+          {!m.current.size && <small>{m.shared ? m.emptyTime : "未指定"}</small>}
           {lines.map(([id, { point: p, previous }]) => (
             <div
               className="story-line"
@@ -440,20 +495,22 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
                 {p.warning && p.warning !== p.label ? "待核对 · " : ""}
                 {p.label}
               </b>
-              <button className="story-source" onClick={() => m.locate(p)}>
+              {p.multipleSources ? (
+                !p.warning && <small>各路线时间一致，来源不同</small>
+              ) : <button className="story-source" onClick={() => m.locate(p)}>
                 {ch.points.includes(p) ? "定位开始节点" : "继承自「" + p.title + "」"}{" "}
                 <ArrowUpRight size={12} />
-              </button>
-              {m.openRelations && !p.warning && (
+              </button>}
+              {m.openRelations && !p.warning && !p.multipleSources && (
                 <button className="story-source" onClick={() => m.openRelations?.(p)}>
                   {p.stamp.eventId ? "本事件的设定变化" : "在此时添加变化"} ↗
                 </button>
               )}
-              {p.closedBy ? (
+              {p.multipleSources ? null : p.closedBy ? (
                 <button onClick={() => m.locate(p.closedBy!)}>定位结束节点 ↗</button>
               ) : (
                 <button className="story-end" onClick={() => m.open(undefined, p)}>
-                  结束「{p.name}」 · {previous ? "恢复" + previous.label : "回到未指定"}
+                  结束「{p.name}」 · {previous?.warning && previous.multipleSources ? "按各路线恢复" : previous ? "恢复" + previous.label : "回到未指定"}
                 </button>
               )}
             </div>
@@ -538,7 +595,8 @@ function TimeDialog({
   const [inline, display] = useState(!!(old ?? end?.stamp)?.inline);
   const dirty = useRef({inputs,inline}).current;
   const [endOf, setEndOf] = useState(old?.endOf);
-  const repair = old?.endOf && point?.warning ? current.get(old.timelineId) : undefined;
+  const match = old?.endOf && point?.warning ? current.get(old.timelineId) : undefined;
+  const repair = match?.point.multipleSources ? undefined : match;
   const [error, fail] = useState("");
   const [busy, wait] = useState(false);
   const [removing, remove] = useState(false);
@@ -660,8 +718,9 @@ function TimeDialog({
                       end.name +
                       "」的 " +
                       end.label +
-                      "，回到 " +
-                      (current.get(end.stamp.timelineId)?.previous?.label ?? "未指定") +
+                      (current.get(end.stamp.timelineId)?.previous?.multipleSources
+                        ? "，各路线恢复各自此前的时间"
+                        : "，回到 " + (current.get(end.stamp.timelineId)?.previous?.label ?? "未指定")) +
                       "。其他时间线保持当前时间。"
                     : point?.name + " · " + point?.label}
                 </p>

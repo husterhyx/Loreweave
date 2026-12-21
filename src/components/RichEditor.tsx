@@ -12,6 +12,7 @@ import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
 import type {StoryModel} from "./StoryTime";
 import SettingCard, { SettingHistoryDialog } from "./SettingCard";
+import { SceneBoundary, sceneHeaders, dispatchScene, sceneKey, crossesSceneBoundary } from "./SceneBoundary";
 import type { SettingHistory } from "../lib/storyTime";
 import { reviewKey, reviewPlugin, textMap } from "./reviewMarks";
 import type { Review } from "../lib/reviews";
@@ -52,7 +53,7 @@ export function readingExtensions(projectId?: string) {
   const image = projectId ? StoryImage.configure({
     allowBase64: true, HTMLAttributes: { "data-loreweave-project": projectId },
   }) : StoryImage;
-  return [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, FlagPlan, TimeAnchor, StoryRoute, StoryCue, image];
+  return [StarterKit.configure({ underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), Callout, Spoiler, DocumentReference, IgnoreReference, ManualLink, FlagReference, FlagToken, FlagPlan, TimeAnchor, StoryRoute, StoryCue, SceneBoundary, image];
 }
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
@@ -299,6 +300,12 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     return () => attachStory(null);
   }, [editor, attachStory]);
   const routeBoard = story?.board;
+  const sceneTools = !!story && story.scenes !== false;
+  useLayoutEffect(()=>{
+    if(!editor || editor.isDestroyed || !sceneTools)return;
+    editor.registerPlugin(sceneHeaders(routeBoard,preview));
+    return ()=>{if(!editor.isDestroyed)editor.unregisterPlugin(sceneKey)}
+  },[editor,routeBoard,sceneTools,preview]);
   // Editing and full-text preview both show every branch. ReadingRoom uses
   // its own filtered editor without this plugin.
   useLayoutEffect(() => {
@@ -500,6 +507,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
   if (!editor) return null;
   const keepSelection = (event: MouseEvent<HTMLButtonElement>) => event.preventDefault();
   const command = (action: () => void) => () => action();
+  const mixedScenes = menu.visible && crossesSceneBoundary(editor);
   const openLinkPicker = () => { const { from, to } = editor.state.selection; if (from === to) return; savedLinkSelectionRef.current = { from, to }; linkPickerOpenRef.current = true; setLinkMode(linkTargets.length ? "document" : "url"); setLinkTargetPickerOpen(false); setLinkError(""); setLinkPickerOpen(true); };
   const chooseSetting = () => {
     setSettingQuery("");
@@ -586,6 +594,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
         const selection=editor.state.doc.textBetween(from,to,"\n",n=>n.type.name==="timeAnchor"?"":n.type.name==="flagToken"?n.attrs.title:n.type.name==="image"?"[图片]":"\n").trim();
         hideMenu(); if(selection)onReview(selection);
       }}>评</button>}
+      {sceneTools&&<button title="将选中段落设为场景" onMouseDown={keepSelection} onClick={()=>{hideMenu();dispatchScene(editor)}}>场</button>}
       {story&&<button title="为选区设置故事时间" onMouseDown={keepSelection} onClick={()=>{hideMenu();story.open()}}>时</button>}
       {onEvent && <button title="创建或关联时间线事件" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;
@@ -599,7 +608,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
         if (selection) onRemember(selection);
       }}>记</button>}
       <button className={editor.isActive("bold") ? "active" : ""} title="粗体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBold().run())}><b>B</b></button><button className={editor.isActive("italic") ? "active" : ""} title="斜体" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleItalic().run())}><em>I</em></button><button className={editor.isActive("strike") ? "active" : ""} title="删除线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleStrike().run())}><s>S</s></button><button className={editor.isActive("underline") ? "active" : ""} title="下划线" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleUnderline().run())}><u>U</u></button><button className={editor.isActive("manualLink") ? "active" : ""} title="添加链接" onMouseDown={keepSelection} onClick={openLinkPicker}>↗</button><button title="关联设定或修改此次关联" className={editor.isActive("documentReference")?"active":""} onMouseDown={keepSelection} onClick={()=>{openLinkPicker();chooseSetting()}}>设</button><i />
-      <button title="一级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 1 }).run())}>H1</button><button title="二级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 2 }).run())}>H2</button><button className={editor.isActive("callout") ? "active callout-button" : "callout-button"} title="标注块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleNode("callout", "paragraph").run())}>▣</button><button className={editor.isActive("blockquote") ? "active quote-button" : "quote-button"} title="引用块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBlockquote().run())}>❝</button><i />
+      <button title="一级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 1 }).run())}>H1</button><button title="二级标题" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHeading({ level: 2 }).run())}>H2</button><button className={editor.isActive("callout") ? "active callout-button" : "callout-button"} title="标注块" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleNode("callout", "paragraph").run())}>▣</button><button className={editor.isActive("blockquote") ? "active quote-button" : "quote-button"} title={mixedScenes ? "选区跨越场景边界，请分段设置引用" : "引用块"} disabled={mixedScenes} onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleBlockquote().run())}>❝</button><i />
       <button className={editor.isActive("spoiler") ? "active spoiler-button" : "spoiler-button"} title="文字遮罩（鼠标悬浮显示）" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleMark("spoiler").run())}>遮</button><i />
       {colors.map((color) => <button key={color.label} className={`color-swatch ${color.value === null ? "reset" : ""}`} title={color.label} style={color.value ? { "--swatch": color.value } as CSSProperties : undefined} onMouseDown={keepSelection} onClick={command(() => { const chain = editor.chain().focus(); color.value ? chain.setColor(color.value).run() : chain.unsetColor().run(); })} />)}<i />
       {highlights.map((highlight) => <button key={highlight.label} className="highlight-button" title={highlight.label} style={{ "--highlight-swatch": highlight.swatch } as CSSProperties} onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().toggleHighlight({ color: highlight.value }).run())}>▰</button>)}<button className="clear-highlight" title="清除高亮" onMouseDown={keepSelection} onClick={command(() => editor.chain().focus().unsetHighlight().run())}>×</button>

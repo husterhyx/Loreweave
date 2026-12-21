@@ -1,7 +1,8 @@
 import { Mark, type Editor } from "@tiptap/core";
 import { useEffect, useMemo, useState } from "react";
-import { previewRoute, type Projection } from "../lib/branches";
-import { bodyTime, storyTime } from "../lib/storyTime";
+import { previewRoute, type Projection, scopeFromAttrs } from "../lib/branches";
+import { sceneAt, singleRoute } from "../lib/scenes";
+import { bodyTime, sharedChapter, storyTime, timeScopeKey } from "../lib/storyTime";
 import type { ProjectDocument } from "../lib/project-api";
 import type { Board } from "../lib/timeline";
 import { applyScope, openPassage, scopeTitle, type Scope } from "./PassageTools";
@@ -50,11 +51,20 @@ export const StoryRoute = Mark.create({
     ];
   },
 });
-export function atRoute(editor?: Editor, pos?: number) {
-  if (!editor || editor.isDestroyed) return "";
+function scopeAt(editor?: Editor, pos?: number): Scope {
+  if (!editor || editor.isDestroyed) return { kind: "common" };
   const { doc, selection } = editor.state;
-  const node = doc.nodeAt(Math.max(0, Math.min(pos ?? selection.from, doc.content.size)));
-  return node?.marks.find((m) => m.type.name === "storyRoute")?.attrs.routeId ?? doc.attrs.routeId ?? "";
+  const at=Math.max(0, Math.min(pos ?? selection.from, doc.content.size));
+  const node = doc.nodeAt(at);
+  const mark = node?.marks.find((m) => m.type.name === "storyRoute");
+  if (mark) return scopeFromAttrs(mark.attrs);
+  return node?.attrs.storyScope ?? sceneAt(doc,at)?.scene.storyScope ?? scopeFromAttrs(doc.attrs);
+}
+export function atRoute(editor?: Editor, pos?: number) {
+  return singleRoute(scopeAt(editor, pos));
+}
+export function timeKeyAt(editor?: Editor, pos?: number) {
+  return timeScopeKey(scopeAt(editor, pos));
 }
 export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board }) {
   const [, tick] = useState(0);
@@ -101,7 +111,7 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
     <details className="body-route">
       <summary>
         剧情路线 ·{" "}
-        {scopeTitle(selectedScope ?? (mark == null ? wholeScope : undefined), board) || label(current)}
+        {scopeTitle(selectedScope ?? (mark == null ? sceneAt(doc,selection.from)?.scene.storyScope??wholeScope : undefined), board) || label(current)}
       </summary>
       <label>
         整篇正文
@@ -231,7 +241,7 @@ export function useBodyRoutes(
     const branch = board?.branches;
     if (i < 0 || !branch || (!branch.nodes.length && !branch.overrides.length && !branch.routes.length))
       return "";
-    const { routeId, localRoutes } = bodyTime(docs[i]);
+    const { routeId, localRoutes, groups } = bodyTime(docs[i]);
     const active = new Set([routeId, ...localRoutes]);
     active.delete("?");
     const load = new Set(active);
@@ -239,12 +249,14 @@ export function useBodyRoutes(
       if (neighbor) load.add(bodyTime(neighbor).routeId);
     }
     load.delete("?");
-    return JSON.stringify({ active: [...active], load: [...load] });
+    return JSON.stringify({ active: [...active], load: [...load], groups: [...groups] });
   }, [board, docs, activeId]);
 
-  // Requests can finish out of order on fast switches. Share in-flight work
-  // and never reuse a result from another project or timeline revision.
-  const pool = useMemo(() => new Map<string, Promise<Board | null>>(), [projectId, revision]);
+  // Only a confirmed change to AI write preferences can keep this key
+  // across revisions. New previews still check the full server revision.
+  const storyRevision = board?.storyRevision ?? revision;
+  type Preview = { revision: string; request: Promise<Board | null>; ready: boolean };
+  const pool = useMemo(() => new Map<string, Preview>(), [projectId, storyRevision]);
   const [cache, update] = useState({ pool, boards: new Map<string, Board | null>() });
   const boards = cache.pool === pool ? cache.boards : undefined;
   useEffect(() => {
@@ -252,19 +264,22 @@ export function useBodyRoutes(
     const { load }: { load: string[] } = JSON.parse(plan);
     let valid = true;
     for (const id of load) {
-      let request = pool.get(id);
-      if (!request) {
-        request = previewRoute(projectId, id)
+      let entry = pool.get(id);
+      // An unfinished request might already see the newly saved revision.
+      if (!entry || (!entry.ready && entry.revision !== revision)) {
+        const request = previewRoute(projectId, id)
           .then(({ board, run }) =>
             board.revision === revision ? { ...board, projectedRoute: id, projectedNodes: run } : null,
           )
           .catch(() => null);
+        entry = { revision, request, ready: false };
       }
       pool.delete(id);
-      pool.set(id, request);
-      request.then((result) => {
+      pool.set(id, entry);
+      entry.request.then((result) => {
         if (!valid) return;
-        if (!result) pool.delete(id);
+        if (result) entry.ready = true;
+        else pool.delete(id);
         update((previous) => {
           if (previous.pool === pool && previous.boards.get(id) === result) return previous;
           const next = new Map(previous.pool === pool ? previous.boards : []);
@@ -294,6 +309,7 @@ export function useBodyRoutes(
       return chapters;
     };
   }, [docs]);
+  const groups = useMemo(() => new Map<string, string[]>(plan ? JSON.parse(plan).groups : []), [plan]);
   const routes = useMemo(() => {
     const routes = new Map<string, { board: Board; chapters: ReturnType<typeof storyTime> }>();
     if (!plan || !boards) return routes;
@@ -302,7 +318,22 @@ export function useBodyRoutes(
       const projected = boards.get(id);
       if (projected) routes.set(id, { board: projected, chapters: indexed(projected) });
     }
+    const common = routes.get("");
+    if (activeId && common) {
+      const base = common.chapters.get(activeId);
+      for (const [key, ids] of groups) {
+        const paths = ids.flatMap(id => routes.get(id)?.chapters.get(activeId) ?? []);
+        if (!base || paths.length !== ids.length) continue;
+        const chapters = new Map(common.chapters);
+        chapters.set(activeId, sharedChapter(base, paths));
+        routes.set(key, { board: common.board, chapters });
+      }
+    }
     return routes;
-  }, [boards, indexed, plan]);
-  return { routes, loading: (id: string) => !!plan && id !== "?" && !boards?.has(id) };
+  }, [boards, indexed, plan, groups, activeId]);
+  function loading(id: string) {
+    const ids = groups.get(id);
+    return !!plan && id !== "?" && (ids ? ["", ...ids] : [id]).some(key => !boards?.has(key));
+  }
+  return { routes, loading };
 }

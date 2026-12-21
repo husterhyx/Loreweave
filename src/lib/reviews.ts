@@ -271,7 +271,8 @@ export function checkPassages(
         | (Cue & {
             routeId?: string;
             eventId?: string;
-            storyScope?: { kind: string; id: string; ids?: string[] };
+            storyScope?: import("./branches").Scope;
+            sceneBoundary?: { storyScope?: import("./branches").Scope };
           });
       if (a) {
         if (n.type === "storyCue") links.cues.push(a);
@@ -280,8 +281,10 @@ export function checkPassages(
           if (id) links.events.add(id);
         }
         if (a.routeId && a.routeId !== "?") links.routes.add(a.routeId);
-        if (a.storyScope?.kind === "routes") a.storyScope.ids?.forEach((id) => links.routes.add(id));
-        if (a.storyScope?.kind === "event") links.events.add(a.storyScope.id);
+        for (const scope of [a.storyScope, a.sceneBoundary?.storyScope]) {
+          if (scope?.kind === "routes") scope.ids?.forEach((id) => links.routes.add(id));
+          if (scope?.kind === "event") links.events.add(scope.id);
+        }
       }
       n.content?.forEach(visit);
       n.marks?.forEach(visit);
@@ -333,6 +336,7 @@ export function useReviews(
   busy: () => boolean,
   chapters?: ProjectDocument[],
   timeline?: import("./timeline").Board | null,
+  checkVisible = true,
 ) {
   const [board, setBoard] = useState<Board>({ threads: [], checked: 0 });
   const [lastInspection, rememberInspection] = useState<{ key: string; result: Inspection }>();
@@ -396,7 +400,7 @@ export function useReviews(
             : null;
         const [data, stale] = await Promise.all([
           reviewApi.load(projectId),
-          enabled
+          enabled && checkVisible
             ? changed?.length === 0
               ? []
               : invoke<StaleMemory[]>("stale_memories", { projectId, documentIds: changed })
@@ -446,7 +450,7 @@ export function useReviews(
       seq.current++;
       window.clearTimeout(timer);
     };
-  }, [projectId, docs.length, saved, enabled, generation, timeline?.revision]);
+  }, [projectId, docs.length, saved, enabled, generation, timeline?.revision, checkVisible]);
   const inspectionKey = useMemo(
     () =>
       enabled && lastInspection && timeline && projectId

@@ -782,7 +782,7 @@ pub(in crate::mcp_service) fn rows(
         return Err("INVALID_ARGUMENT: phase requires eventId".into());
     }
     let at = points(b, args, time)?;
-    if at.iter().any(|p| p.get("reason").is_some()) {
+    if time["segments"][0].get("reason").is_some() || at.iter().any(|p| p.get("reason").is_some()) {
         // An unresolved explicit marker supersedes the previous time. There
         // is no valid event position from which to derive character state.
         return Ok(vec![]);
@@ -882,16 +882,8 @@ pub(in crate::mcp_service) fn rows(
 }
 pub(in crate::mcp_service) fn read(c: &Connection, a: &Value) -> Result<Value> {
     if a.get("compareRoutes").is_some(){return super::branches::audit::query(c,a)}
-    let position = time::context_position(a)?;
-    let dynamic =
-        position.is_some() || a.get("eventId").is_some() || a.get("compareEventId").is_some();
-    let (b, route) = Board::for_query(c, a, dynamic)?;
-    let mut time = Value::Null;
-    if let Some(t) = position {
-        let id = string(t, "documentId")?;
-        let d = crate::mcp_service::reads::lookup(c, id)?.ok_or("INVALID_ARGUMENT: documentId")?;
-        time = time::Index::load(c, &b)?.query(id, &doc::parse(&d.content), t)?;
-    }
+    let dynamic = a.get("eventId").is_some() || a.get("compareEventId").is_some();
+    let (b, route, time) = time::context(c, a, dynamic)?;
     let data = if route.as_ref().is_some_and(|r| r["routeRequired"] == true) {
         // Validate selectors even if the path is ambiguous. Use the complete
         // board only for validation, never return its merged values.

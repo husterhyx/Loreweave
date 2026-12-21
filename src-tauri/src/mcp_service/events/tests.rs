@@ -224,6 +224,9 @@ pub(crate) fn exercise(id: &str, hidden: &str) {
     assert!(execute("propose_events", &bad).is_err());
     let board = project_timeline(id.into()).unwrap();
     assert_eq!(board["pending"], json!([]));
+    assert_eq!(board["direct"], true);
+    assert_eq!(board["directAnchors"], true);
+    assert_eq!(board["world"]["direct"], true);
     let save = |board: &Value, action: Value| {
         save_timeline(id.into(), string(board, "revision").unwrap().into(), action).unwrap()
     };
@@ -761,6 +764,14 @@ fn cross_chapter_time_follows_the_bound_route_and_common_passages() {
     assert_eq!(times("2", &hall), json!([]));
     assert_eq!(times("3", &deck)[0]["anchorId"], "18:59");
     assert_eq!(times("4", &common), json!([]));
+    update("1",json!({"type":"doc","content":[
+        {"type":"paragraph","attrs":{"sceneBoundary":{"id":"boat","storyScope":boats["storyScope"]}}},
+        {"type":"paragraph","content":[mark("19:01")]}
+    ]}));
+    assert_eq!(times("2",&hall),json!([]));
+    assert_eq!(times("3",&deck)[0]["anchorId"],"19:01");
+    assert_eq!(times("4",&common),json!([]));
+    update("1", body(boats.clone(),vec![mark("18:59")]));
     update("0", body(json!({}), vec![mark("18:00")]));
     assert_eq!(times("2", &hall)[0]["sourceDocumentId"], "0");
     assert_eq!(times("3", &deck)[0]["sourceDocumentId"], "1");
@@ -779,6 +790,42 @@ fn cross_chapter_time_follows_the_bound_route_and_common_passages() {
     assert_eq!(times("2", &hall)[0]["anchorId"], "19:00");
     assert_eq!(times("3", &deck)[0]["anchorId"], "18:30");
     assert_eq!(times("4", &common)[0]["anchorId"], "18:30");
+
+    update("0", body(json!({}), vec![mark("23:58")]));
+    update("1", body(json!({"routeId":"buy"}), vec![mark("23:59")]));
+    update("2", body(json!({"routeId":"stay"}), vec![mark("00:01")]));
+    for intro in [vec![], vec![mark("00:12")]] {
+        let mut host = body(json!({"routeId":"stay"}), intro);
+        host["content"].as_array_mut().unwrap().push(json!({
+            "type":"paragraph","attrs":{"sceneBoundary":{"id":"post","storyScope":{"kind":"routes","ids":["buy"]}}},
+            "content":[{"type":"text","text":"寄信"},
+                {"type":"text","text":"留下","marks":[{"type":"storyRoute","attrs":{"routeId":"stay"}}]}]
+        }));
+        update("3", host.clone());
+        let at = |offset| time::query(&c, "3", &host, &json!({"blockIndex":1,"offset":offset}))
+            .unwrap()["segments"][0]["times"][0].clone();
+        assert_eq!(at(0)["anchorId"], "23:59");
+        assert_eq!(at(0)["sourceDocumentId"], "1");
+        assert_eq!(at(2)["anchorId"], times("3", &host)[0]["anchorId"]);
+        let mut shared = host.clone();
+        shared["content"][1]["attrs"]["sceneBoundary"]["storyScope"] = json!({"kind":"common"});
+        update("3", shared.clone());
+        let view = time::query(&c, "3", &shared, &json!({"blockIndex":1,"offset":0})).unwrap();
+        assert_eq!(view["segments"][0]["times"][0]["anchorId"], "23:58");
+        assert_eq!(times("4", &common)[0]["anchorId"], "23:58");
+    }
+
+    // An inline scope overrides its host. Only the named routes matter;
+    // a third route at another time cannot affect the answer.
+    let mut host = body(json!({"routeId":"stay"}), vec![]);
+    host["content"][0]["content"][0]["marks"] = json!([{
+        "type":"storyRoute","attrs":{"storyScope":{"kind":"routes","ids":["rush","buy"]}}
+    }]);
+    update("3", host.clone());
+    assert_eq!(times("3", &host)[0]["label"], "时间因路线而异");
+    update("1", body(json!({"storyScope":{"kind":"routes","ids":["buy","rush"]}}), vec![mark("23:59")]));
+    assert_eq!(times("3", &host)[0]["anchorId"], "23:59");
+    assert_eq!(times("4", &common)[0]["anchorId"], "23:58");
 }
 
 #[test]
@@ -935,6 +982,8 @@ pub(crate) fn exercise_time(id: &str) {
         .clone();
     let req = || json!({"projectId":id,"documentId":d.id,"operationId":uuid(),"expectedRevision":saved().revision,"items":[{"timelineId":"main","eventId":event,"blockIndex":0,"offset":1,"endOffset":5,"phase":"after","detail":"08:30"}]});
     let tool = "propose_time_anchors";
+    // An author can still choose to review anchor insertions on a new project.
+    save(json!({"type":"directAnchors","enabled":false})).unwrap();
     set("read");
     assert!(execute(tool, &req())
         .unwrap_err()

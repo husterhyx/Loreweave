@@ -18,6 +18,7 @@ import {
 import { type ProjectDocument } from "../lib/project-api";
 import {
   type Board,
+  type CollaborationSave,
   type StoryEvent,
   blank,
   unscheduled,
@@ -68,7 +69,7 @@ type Props = {
   initial: Board;
   request: Request;
   close: () => void;
-  saved: () => void;
+  saved: (preferences?: CollaborationSave) => void;
   onEvent: (id: string) => void;
 };
 type Panel = "initial" | "event" | "secret" | "types" | "view";
@@ -180,13 +181,10 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const [tab, setTab] = useState<Request["tab"]>(
     r.tab || (!initial.events.some((e) => e.changes) && !w.initial.length ? "list" : "graph"),
   );
-  const [moment, go] = useState(
-    origin?.id ??
-      (stamp || r.initial || r.line
-        ? ""
-        : eventsFor(initial, initialLine)
-            .filter((e) => e.changes?.length)
-            .at(-1)?.id || ""),
+  // Undefined defers the default until the requested route has been projected.
+  // An explicit empty selection still means the author's initial state.
+  const [selectedMoment, go] = useState<string | undefined>(
+    origin?.id ?? (stamp || r.initial || r.line ? "" : undefined),
   );
   const [phase, setPhase] = useState<Phase>(stamp?.phase ?? "after");
   const [compare, setCompare] = useState(false),
@@ -208,7 +206,11 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     [stale, mark] = useState(false);
   const [discard, ask] = useState(false),
     [removing, remove] = useState(false);
-  const [panel, setPanel] = useState<Panel | undefined>(r.initial ? "initial" : r.edit ? "event" : undefined);
+  const readOnly = !!route.id;
+  const [panel, setPanel] = useState<Panel | undefined>(
+    readOnly ? undefined : r.initial ? "initial" : r.edit ? "event" : undefined,
+  );
+  const editDisabled = readOnly || !!panel || busy;
   const [fact, editFact] = useState(() => newFact(r.focus));
   const [typeName, type] = useState(""),
     [reverse, reverseType] = useState(""),
@@ -261,6 +263,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const clock = b.clocks.find((c) => c.id === line) || b.clocks[0];
   const local = activeEvents(b, line),
     scheduled = local.filter((e) => !unscheduled(e));
+  const moment = selectedMoment ?? ((route.id ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id || "");
   const events = scheduled.filter((e) => showAll || !!e.changes?.length || [moment, other].includes(e.id));
   const current = scheduled.find((e) => e.id === moment);
   const event = b.events.find((e) => e.id === eventId);
@@ -371,9 +374,11 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         (simultaneousConflicts.has(f.id) ? "同时变化冲突" : "时间待核对") + " · " + conflictTitle(f),
       );
   }
+  const projectEvents = useMemo(() => new Set(canonical.events.map(e => e.id)), [canonical.events]);
+  const routeEvents = useMemo(() => new Map(b.events.map(e => [e.id, e])), [b.events]);
   for (const s of w.secrets)
     if (
-      s.eventIds.some((id) => !b.events.some((e) => e.id === id)) ||
+      s.eventIds.some((id) => !projectEvents.has(id)) ||
       s.settingIds.some((id) => !names.has(id))
     )
       problems.push("秘密关联已失效 · " + s.title);
@@ -385,7 +390,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   );
   const pending = pendingChanges(b);
   function panelFor(k?: Panel) {
-    if(k&&route.id){fail("请选择「全部路线」再编辑共享资料。");return}
+    if (k && readOnly) return;
     eventDrafts.current.clear();
     seed.current = undefined;
     requestSwitch(undefined);
@@ -454,8 +459,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     setCompare(false);
   }
   async function save(action: Record<string, unknown>, keep = false) {
-    if (busy) return;
-    if(route.id){fail("路线预演为只读，请切回全部路线后编辑");return}
+    if (busy || readOnly) return;
     wait(true);
     fail("");
     try {
@@ -473,7 +477,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         }
       }
       inform("已保存");
-      saved();
+      if (action.type === "world" && typeof action.direct === "boolean" && Object.keys(action).length === 2) {
+        saved({ previousRevision: b.revision, board });
+      } else saved();
       mark(false);
     } catch (e) {
       fail(String(e));
@@ -621,19 +627,24 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         <Network size={19} />
         <strong>关系中心</strong>
         <span>{notice}</span>
-        <RouteSelector board={canonical} id={route.id} set={id=>{route.set(id);setCompare(false);pick("")}} disabled={!!panel||busy}/>
+        <RouteSelector
+          board={canonical}
+          id={route.id}
+          set={id => { route.set(id); setCompare(false); pick(""); inform(""); }}
+          disabled={!!panel || busy}
+        />
         <button title="刷新" disabled={busy || !!panel} onClick={reload}>
           <RefreshCw size={15} />
         </button>
-        <button disabled={!!panel || !!route.id} onClick={() => panelFor("types")}>
+        <button disabled={editDisabled} onClick={() => panelFor("types")}>
           <SlidersHorizontal size={14} />
           管理
         </button>
-        <button disabled={!!panel || !!route.id} className="rw-outline" onClick={() => openInitial()}>
+        <button disabled={editDisabled} className="rw-outline" onClick={() => openInitial()}>
           <Plus size={14} />
           初始资料
         </button>
-        <button disabled={!!panel || !!route.id} className="memory-primary" onClick={() => transition(current?.id || "")}>
+        <button disabled={editDisabled} className="memory-primary" onClick={() => transition(current?.id || "")}>
           <Plus size={14} />
           记录变化
         </button>
@@ -641,7 +652,16 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           <X size={18} />
         </button>
       </header>
-      {route.id&&<div className="br-info">{route.error||(route.result?moment&&!current?"此路线未经过所选事件，当前显示初始资料。":"正在查看路线状态 · 修改资料请切回全部路线":"正在计算路线…")}</div>}
+      {readOnly && (
+        <div className="br-info">
+          {route.error || (!route.result ? "正在计算路线…" : (
+            <>
+              {moment && !current ? "此路线未经过所选事件，当前显示初始资料。" : "正在查看路线状态 · "}
+              修改资料请切回全部路线
+            </>
+          ))}
+        </div>
+      )}
       {!route.id&&canonical.branches?.nodes.some(n=>n.kind==="event")&&<div className="br-info">汇合后的状态可能因路线而异。选择路线可单独核对。</div>}
       {(error || stale) && (
         <div className="rw-alert" role="alert">
@@ -826,7 +846,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
               )}
               {tab === "graph" && (
                 <button
-                  disabled={!!panel}
+                  disabled={editDisabled}
                   onClick={() => {
                     nameView("");
                     panelFor("view");
@@ -896,7 +916,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       <Network />
                       <h3>{records.length ? "没有匹配的资料" : "从初始资料开始"}</h3>
                       <p>先建立两个设定之间的关系，或为单个设定填写初始属性。</p>
-                      <button className="memory-primary" disabled={!!panel} onClick={() => openInitial()}>
+                      <button className="memory-primary" disabled={editDisabled} onClick={() => openInitial()}>
                         ＋ 添加初始资料
                       </button>
                     </div>
@@ -950,7 +970,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       {prior && <small>原为 {prior.value}</small>}
                       {f.note && <p>{f.note}</p>}
                       {warning && <em>{warning}</em>}
-                      <button disabled={!!panel} onClick={() => (e ? transition(e.id) : openInitial(f))}>
+                      <button disabled={editDisabled} onClick={() => (e ? transition(e.id) : openInitial(f))}>
                         {e ? "修改本次变化" : "修改初始资料"}
                       </button>
                     </div>
@@ -974,7 +994,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <b>秘密与信息 · {w.secrets.length}</b>
                     <button
                       className="memory-primary"
-                      disabled={!!panel}
+                      disabled={editDisabled}
                       onClick={() => secretForm(emptySecret())}
                     >
                       ＋ 新建秘密
@@ -985,7 +1005,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <article className="rw-block" key={s.id}>
                       <div className="rw-line">
                         <strong>{s.title}</strong>
-                        <button disabled={!!panel} onClick={() => secretForm(s)}>
+                        <button disabled={editDisabled} onClick={() => secretForm(s)}>
                           编辑秘密
                         </button>
                       </div>
@@ -1004,13 +1024,17 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                         </div>
                       ))}
                       <small>{s.settingIds.map((id) => names.get(id)).join(" · ")}</small>
-                      {s.eventIds.map((id) => (
-                        <button disabled={!!panel} key={id} onClick={() => onEvent(id)}>
-                          {b.events.find((e) => e.id === id)?.title || "事件已删除"} ↗
-                        </button>
-                      ))}
+                      {s.eventIds.map((id) => {
+                        const linked = routeEvents.get(id);
+                        if (!linked) return projectEvents.has(id) ? null : <small key={id}>事件已删除</small>;
+                        return (
+                          <button disabled={!!panel} key={id} onClick={() => onEvent(id)}>
+                            {linked.title} ↗
+                          </button>
+                        );
+                      })}
                       <button
-                        disabled={!!panel}
+                        disabled={editDisabled}
                         onClick={() => {
                           transition(current?.id || "");
                           update([
@@ -1033,13 +1057,13 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                       <ChangeList board={b} docs={docs} items={s.items} />
                       <div className="rw-line">
                         <button
-                          disabled={!!panel || busy}
+                          disabled={editDisabled}
                           onClick={() => world({ proposalId: s.id, accept: false })}
                         >
                           拒绝
                         </button>
                         <button
-                          disabled={!!panel || busy}
+                          disabled={editDisabled}
                           className="memory-primary"
                           onClick={() => world({ proposalId: s.id, accept: true })}
                         >
@@ -1389,7 +1413,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 {showInitial ? (
                   <div className="rw-line">
                     <strong>初始关系 · {initialRelations.length}</strong>
-                    <button onClick={() => openInitial()}>
+                    <button disabled={editDisabled} onClick={() => openInitial()}>
                       <Plus size={14} />
                       添加关系
                     </button>
@@ -1449,7 +1473,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                           .map((r) => [r.event!.id, r.event!]),
                       ).values(),
                     ].map((e) => (
-                      <button key={e.id} onClick={() => transition(e.id)}>
+                      <button key={e.id} disabled={editDisabled} onClick={() => transition(e.id)}>
                         核对 · {e.title} ↗
                       </button>
                     ))}
@@ -1472,9 +1496,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                           依据 · {details.event.title} ↗
                         </button>
                       ) : (
-                        <button onClick={() => openInitial(details.fact)}>修改初始资料</button>
+                        <button disabled={editDisabled} onClick={() => openInitial(details.fact)}>修改初始资料</button>
                       )}
-                      <button className="memory-primary" onClick={() => transition("", details.fact)}>
+                      <button className="memory-primary" disabled={editDisabled} onClick={() => transition("", details.fact)}>
                         记录一次变化
                       </button>
                     </div>
@@ -1484,7 +1508,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                   <>
                     <div className="rw-line">
                       <b>本次变化 · {current.changes?.length || 0}</b>
-                      <button onClick={() => transition(current.id)}>编辑变化</button>
+                      <button disabled={editDisabled} onClick={() => transition(current.id)}>编辑变化</button>
                     </div>
                     <ChangeList board={b} docs={docs} items={current.changes || []} />
                   </>

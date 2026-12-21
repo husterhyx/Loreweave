@@ -14,6 +14,9 @@ pub(super) fn rekey(tree: &mut Value, source: &str, new_id: &str) -> Result<()> 
     let (mut setups, mut times, mut cues) = (Ids::new(), Ids::new(), Ids::new());
     let mut duplicate = false;
     visit(tree, &mut |n| {
+        if n["attrs"]["sceneBoundary"]["id"].is_string() {
+            n["attrs"]["sceneBoundary"]["id"] = json!(uuid());
+        }
         let (field, map) = match n["type"].as_str() {
             Some("flagToken") => (&mut n["attrs"]["tokenId"], &mut setups),
             Some("flagPlan") => (&mut n["attrs"]["id"], &mut setups),
@@ -68,7 +71,7 @@ pub(super) fn rekey(tree: &mut Value, source: &str, new_id: &str) -> Result<()> 
 fn strip_links(tree: &mut Value, files: &HashMap<String, PathBuf>) {
     visit(tree, &mut |n| {
         if let Some(attrs) = n.get_mut("attrs").and_then(Value::as_object_mut) {
-            for field in ["routeId", "storyScope", "timeMode"] {
+            for field in ["routeId", "storyScope", "timeMode", "sceneBoundary"] {
                 attrs.remove(field);
             }
         }

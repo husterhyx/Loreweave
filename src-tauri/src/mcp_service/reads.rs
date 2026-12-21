@@ -443,6 +443,10 @@ fn project(d: &store::Document, content: &Value, mode: &str, start: usize, limit
         }
     }
     if mode == "semantic" {
+        let scenes = super::scenes::semantic(all, start, end);
+        if !scenes.is_empty() {
+            out["scenes"] = json!(scenes);
+        }
         if content["attrs"]["storyScope"].is_object() {
             out["storyScope"] = content["attrs"]["storyScope"].clone()
         }
@@ -560,7 +564,8 @@ fn batch_item(
     let scope = match request.get("time").zip(time) {
         Some((a, (idx, schema))) => {
             match super::validate_arguments(schema, a).and_then(|_| {
-                if content["attrs"]["routeId"].is_string() || d.content.contains("\"storyRoute\"") {
+                if content["attrs"]["routeId"].is_string() || d.content.contains("\"storyRoute\"")
+                    || d.content.contains("\"storyScope\"") {
                     super::events::time::query(c, id, &content, a)
                 } else {
                     idx.query(id, &content, a)

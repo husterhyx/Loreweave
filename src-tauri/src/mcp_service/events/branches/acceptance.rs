@@ -108,6 +108,17 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
     }
     let mixed = json!({"projectId":id,"time":{"documentId":body.id,"offset":0,"endOffset":6}});
     assert!(execute("get_context", &mixed).unwrap_err().contains("跨越"));
+    // This independent chapter has no previous clock for the opposite
+    // route. Only a shared marker can provide both versions of the storm.
+    let hidden = execute("get_relations", &json!({"projectId":id,"settingId":subject,
+        "time":{"documentId":body.id,"offset":2,"timelineId":clock}})).unwrap();
+    assert_eq!(hidden["timeResolved"], false);
+    assert_eq!(hidden["items"], json!([]));
+    let mut marked = store::read_project_document(id.into(), body.id.clone()).unwrap().unwrap();
+    let mut shared: Value = serde_json::from_str(&marked.content).unwrap();
+    shared["content"][0]["content"][0]["marks"] = json!([{"type":"storyRoute","attrs":{"routeId":""}}]);
+    marked.content = shared.to_string();
+    store::save_document(id.into(), marked).unwrap();
     for (offset, route, key, at) in [
         (0, "welcome", "是", "20:00"),
         (2, "refuse", "否", "21:30"),
@@ -318,6 +329,146 @@ fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
         .unwrap();
         assert_eq!(view["visible"], visible);
     }
+    // A scene on an otherwise hidden page resumes the same route's last
+    // event, including when an intervening paragraph has a different clock.
+    let mut blue = mark(key, "blue");
+    blue["content"][0]["attrs"]["stamp"]["phase"] = json!("after");
+    blue["attrs"] = json!({"sceneBoundary":{"id":"post","storyScope":{"kind":"routes","ids":["welcome"]}}});
+    let mut fire = mark(storm, "fire");
+    fire["attrs"] = json!({"sceneBoundary":{"end":true}});
+    body.content = json!({"type":"doc","attrs":{"routeId":"refuse"},"content":[blue,fire,
+        {"type":"paragraph","attrs":{"sceneBoundary":{"id":"mail","storyScope":{"kind":"routes","ids":["welcome"]}}},
+         "content":[{"type":"text","text":"投信"}]}
+    ]}).to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    for route in [None, Some("welcome")] {
+        assert_eq!(point(2, route)["anchorId"], "blue");
+        assert_eq!(point(2, route)["eventId"], *key);
+        let state = query("get_relations", 2, route);
+        assert_eq!(state["timeResolved"], true);
+        assert!(state["items"].as_array().unwrap().iter().any(|f|
+            f["id"] == "has-key" && f["value"] == "是" && f["eventId"] == *key
+        ), "{state}");
+    }
+    assert_eq!(point(1, None)["anchorId"], "fire");
+    // In a common chapter the only route hint may be on the scene itself.
+    body.content = json!({"type":"doc","content":[blue]}).to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let batch = execute("read_documents", &json!({"projectId":id,"mode":"semantic",
+        "documents":[{"documentId":body.id,"time":{"blockIndex":0,"offset":0}}]})).unwrap();
+    let first = &batch["items"][0]["time"];
+    assert_eq!(first["route"]["routeId"], "welcome", "{batch}");
+    assert_eq!(first["segments"][0]["times"][0]["anchorId"], "blue");
+
+    // A common clock is older than both route-specific ones. The scene must
+    // compare its actual routes, including the time of day within a single day.
+    let scene = |name: &str, ids: Value, detail: &str| {
+        let mut block = json!({"type":"paragraph","attrs":{"sceneBoundary":{
+            "id":name,"storyScope":{"kind":"routes","ids":ids}}},
+            "content":[{"type":"text","text":"回信"}]});
+        if !detail.is_empty() {
+            block["content"].as_array_mut().unwrap().insert(0, json!({"type":"timeAnchor",
+                "attrs":{"stamp":{"id":name,"timelineId":clock,"mode":"day","value":"1","detail":detail}}}));
+        }
+        block
+    };
+    let both = json!(["welcome", "refuse"]);
+    let mut common = scene("earlier", both.clone(), "23:58");
+    common["attrs"] = json!({});
+    let mut tree = json!({"type":"doc","attrs":{"timeMode":"reset"},"content":[common,
+        scene("mail",json!(["welcome"]),"23:59"),scene("stove",json!(["refuse"]),"00:12"),
+        scene("together",both.clone(),"")]});
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    assert_eq!(point(3, Some("welcome"))["detail"], "23:59");
+    assert_eq!(point(3, Some("refuse"))["detail"], "00:12");
+    assert_eq!(point(3, None)["label"], "时间因路线而异");
+    let state = query("get_relations", 3, None);
+    assert_eq!(state["timeResolved"], false);
+    assert_eq!(state["items"], json!([]));
+    tree["content"][3] = scene("together", both.clone(), "00:12");
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    assert_eq!(point(3, None)["anchorId"], "together");
+    assert_eq!(query("get_relations", 3, None)["timeResolved"], true);
+    let read = execute(
+        "read_document",
+        &json!({"projectId":id,"documentId":body.id,
+        "time":{"blockIndex":3,"offset":0}}),
+    )
+    .unwrap();
+    assert_eq!(
+        read["time"]["segments"][0]["times"][0]["detail"], "00:12",
+        "{read}"
+    );
+    tree["content"][3] = scene("together", both.clone(), "");
+    tree["content"][1] = scene("mail", json!(["welcome"]), "00:12");
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let same = point(3, None);
+    assert_eq!(same["detail"], "00:12");
+    assert!(same.get("anchorId").is_none());
+    tree["content"][0] = json!({"type":"paragraph"});
+    tree["content"][1] = scene("mail", json!(["welcome"]), "");
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    assert_eq!(point(3, None)["label"], "时间待确定");
+    assert_eq!(query("get_relations", 3, None)["timeResolved"], false);
+    tree["content"][2] = scene("stove", json!(["refuse"]), "");
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let empty = query("get_context", 3, None);
+    assert_eq!(empty["time"]["segments"][0]["reason"], "时间待确定");
+    assert_eq!(query("get_relations", 3, None)["items"], json!([]));
+
+    // A single physical event can have different schedules on the two routes.
+    tree["content"][3]["content"] = mark(storm, "wind")["content"].clone();
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let varies = point(3, None);
+    assert_eq!(varies["label"], "时间因路线而异");
+    assert_eq!(varies["anchorId"], "wind");
+    assert_eq!(query("get_relations", 3, None)["timeResolved"], false);
+    let batch = execute(
+        "read_documents",
+        &json!({"projectId":id,"mode":"semantic",
+        "documents":[{"documentId":body.id,"time":{"blockIndex":3,"offset":0}}]}),
+    )
+    .unwrap();
+    assert_eq!(batch["items"][0]["time"]["segments"][0]["times"][0], varies);
+
+    // The next chapter has no marker and no whole-document route. Only
+    // the scope of the upstream scene changes, then changes back.
+    tree["content"][1] = scene("mail", json!(["welcome"]), "23:59");
+    tree["content"][2] = scene("stove", json!(["refuse"]), "00:12");
+    tree["content"][3] = scene("together", both.clone(), "");
+    body.content = tree.to_string();
+    store::save_document(id.into(), body.clone()).unwrap();
+    let mut next =
+        store::create_document(id.into(), "寄信回访".into(), "body".into(), None).unwrap();
+    next.content =
+        json!({"type":"doc","content":[scene("reply",json!(["welcome"]),"")]}).to_string();
+    store::save_document(id.into(), next.clone()).unwrap();
+    let mut cursor = execute("get_changes", &json!({"projectId":id})).unwrap()["cursor"].clone();
+    for routes in [both, json!(["refuse"])] {
+        tree["content"][2] = scene("stove", routes, "00:12");
+        body.content = tree.to_string();
+        store::save_document(id.into(), body.clone()).unwrap();
+        let delta = execute("get_changes", &json!({"projectId":id,"cursor":cursor})).unwrap();
+        assert!(
+            delta["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == next.id && row["changes"] == json!(["timeContextChanged"])),
+            "{delta}"
+        );
+        cursor = delta["cursor"].clone();
+    }
+    let latest = store::read_project_document(id.into(), next.id)
+        .unwrap()
+        .unwrap();
+    store::delete_document(id.into(), latest.id, latest.revision).unwrap();
     let latest = store::read_project_document(id.into(), body.id).unwrap().unwrap();
     store::delete_document(id.into(), latest.id, latest.revision).unwrap();
 }
@@ -337,6 +488,9 @@ pub(crate) fn exercise(id: &str) {
     let revision = || read("get_project", json!({}))["revision"].clone();
     let request = |patch: Value| json!({"projectId":id,"operationId":events::uuid(),"expectedRevision":revision(),"patch":patch});
     let initial = revision();
+    let initial_direct = events::project_timeline(id.into()).unwrap()["world"]["direct"]
+        .as_bool()
+        .unwrap();
     let toggle = |enabled: bool| {
         let b = events::project_timeline(id.into()).unwrap();
         events::save_timeline(
@@ -345,13 +499,12 @@ pub(crate) fn exercise(id: &str) {
             if enabled {
                 json!({"type":"world","direct":true,"secret":{"id":"guest-identity","title":"旅客身份","content":"故乡的来客"}})
             } else {
-                json!({"type":"world","direct":false,"removeSecret":"guest-identity"})
+                json!({"type":"world","direct":initial_direct,"removeSecret":"guest-identity"})
             },
         )
         .unwrap();
     };
-    // exercise() has already enabled direct event writes, but changes to
-    // dynamic attributes need a separate author opt-in.
+    // Dynamic attributes use a separate switch from direct event writes.
     toggle(true);
     let line = read(
         "manage_timeline",

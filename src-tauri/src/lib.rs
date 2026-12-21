@@ -27,6 +27,8 @@ pub fn run() {
             project_store::list_projects,
             project_store::create_project,
             project_store::create_typed_project,
+            project_store::scenes::project_workbench,
+            project_store::scenes::save_scene_changes,
             mcp_service::memory::project_library,
             mcp_service::memory::stale_memories,
             mcp_service::memory::save_library,

@@ -1,13 +1,14 @@
 {
   "name": "loreweave",
   "private": true,
-  "version": "1.14.0",
+  "version": "2.0.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
+    "test:scenes": "npm run build && node scripts/test-scenes.mjs",
     "bench:mcp": "node scripts/bench-mcp.mjs",
     "bench:workspace": "node scripts/bench-workspace.mjs",
     "bench:editor": "node scripts/bench-editor.mjs",

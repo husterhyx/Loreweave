@@ -1,0 +1,9 @@
+{
+  "general":   { "order": ["memory", "branches", "timeline", "relations", "review", "check", "scenes", "flags"], "hidden": [], "compact": false },
+  "novel":     { "order": ["scenes", "memory", "branches", "timeline", "relations", "review", "check", "flags"], "hidden": ["branches"], "compact": false },
+  "game":      { "order": ["branches", "scenes", "memory", "timeline", "relations", "review", "check", "flags"], "hidden": [], "compact": false },
+  "animation": { "order": ["scenes", "timeline", "memory", "branches", "relations", "review", "check", "flags"], "hidden": ["branches"], "compact": false },
+  "screen":    { "order": ["scenes", "timeline", "memory", "branches", "relations", "review", "check", "flags"], "hidden": ["branches"], "compact": false },
+  "comic":     { "order": ["scenes", "timeline", "memory", "branches", "relations", "review", "check", "flags"], "hidden": ["branches"], "compact": false },
+  "custom":    { "order": ["memory", "branches", "timeline", "relations", "review", "check", "scenes", "flags"], "hidden": [], "compact": false }
+}

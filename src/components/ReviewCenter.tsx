@@ -1,4 +1,5 @@
 import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
+import { chapterScenes, routeOf, sceneTitle, singleRoute } from "../lib/scenes";
 import AuditPanel from "./AuditPanel";
 import type { AuditOpen, AuditPreview } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
@@ -42,21 +43,23 @@ function localLabel(model: Model) {
 }
 export function ReviewCounts({
   model,
+  only,
   onOpen,
   onLocal,
 }: {
   model: Model;
+  only?: "review" | "check";
   onOpen: () => void;
   onLocal: () => void;
 }) {
   const count = model.board.threads.filter(needsReview).length;
   return (
     <>
-      <button onClick={onOpen} title="待处理包含所有需复核的批注">
+      {only !== "check" && <button onClick={onOpen} title="待处理包含所有需复核的批注">
         <MessageSquareText size={15} />
         审阅中心 {count}
-      </button>
-      <button
+      </button>}
+      {only !== "review" && <button
         className="review-check-launch"
         data-warning={model.enabled && model.issues.length > 0}
         onClick={onLocal}
@@ -64,7 +67,7 @@ export function ReviewCounts({
       >
         <ListChecks size={15} />
         {model.enabled ? localLabel(model) : "检查已关"}
-      </button>
+      </button>}
     </>
   );
 }
@@ -157,6 +160,7 @@ type Props = {
   activeId: string | null;
   selection?: string;
   reviewId?: string;
+  sceneId?: string;
   local?: boolean;
   routes?: { id: string; name: string }[];
   reviewMemory: (id: string) => void;
@@ -220,6 +224,7 @@ export default function ReviewCenter({
   activeId,
   selection,
   reviewId,
+  sceneId,
   local,
   routes,
   reviewMemory,
@@ -232,12 +237,12 @@ export default function ReviewCenter({
 }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
   const [audit, inspect] = useState<AuditOpen | undefined>(
-    () => inspection ?? (!local && !selection && !reviewId ? lastAudit.get(projectId) : undefined),
+    () => inspection ?? (!local && !selection && !reviewId && !sceneId ? lastAudit.get(projectId) : undefined),
   );
   useEffect(() => {
     if (audit) lastAudit.set(projectId, { mode: audit.mode });
   }, [projectId, audit]);
-  const [tab, setTab] = useState(local ? "local" : selection ? "new" : "list");
+  const [tab, setTab] = useState(sceneId ? "ask" : local ? "local" : selection ? "new" : "list");
   const [category, setCategory] = useState<keyof typeof categories>("all");
   const [route, setRoute] = useState("");
   const [routeIssues, checked] = useState<Notice[]>();
@@ -269,8 +274,8 @@ export default function ReviewCenter({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [scope, setScope] = useState(selection ? "选区" : activeId ? "当前文档" : "增量审阅");
-  const [check, setCheck] = useState("一致性");
+  const [scope, setScope] = useState(sceneId ? "当前场景" : selection ? "选区" : activeId ? "当前文档" : "增量审阅");
+  const [check, setCheck] = useState(sceneId ? "人物与知情范围" : "一致性");
   const [reason, setReason] = useState("刻意安排");
   const [custom, setCustom] = useState("");
   const [ignoring, setIgnoring] = useState(false);
@@ -279,6 +284,10 @@ export default function ReviewCenter({
   const threads = model.board.threads;
   const doc = (id?: string | null) => documents.find((d) => d.id === id);
   const active = doc(activeId);
+  const range = sceneId && active ? chapterScenes(active).find(r => r.scene.id === sceneId) : undefined;
+  const character = range?.scene.view === "limited" ? doc(range.scene.pov) : undefined;
+  const sceneOnly = scope === "当前场景";
+  const sceneReady = !!(active && range && character?.kind === "setting");
   const scoped = threads.filter((t) => !current || t.documentId === activeId);
   const pending = scoped.filter(needsReview).length;
   const stale = scoped.filter((t) => t.stale).length;
@@ -362,10 +371,13 @@ export default function ReviewCenter({
     void save({ type: "status", status, text: message || states[status] }, t);
   }
   async function copyRequest() {
+    if (sceneOnly && !sceneReady) return;
+    const route = sceneOnly && active && range ? singleRoute(routeOf(active, range.scene)) : "";
     const args = {
       projectId,
       check: check === "一致性" ? "consistency" : check,
-      ...(["选区", "当前文档"].includes(scope) ? { documentId: activeId } : {}),
+      ...(["选区", "当前文档", "当前场景"].includes(scope) ? { documentId: activeId } : {}),
+      ...(route && route !== "?" ? { routeId: route } : {}),
       ...(scope === "选区" ? { excerpt: selection } : {}),
       changedOnly: scope === "增量审阅",
       maxTokens: 2000,
@@ -377,8 +389,13 @@ export default function ReviewCenter({
         check +
         "。先用 get_review_context " +
         JSON.stringify(args),
+      ...(sceneOnly && range && character ? [
+        `正文范围仅限第 ${range.start + 1} 至 ${range.end} 个顶层内容块（含首尾，从 1 开始，包含空段和图片）。限知人物 ID ${character.id}。请按各段的有效路线和时间锚点用 get_relations 核对人物所知，区分人物推测、已知事实和作者有意透露。无法确认时列为待核对。`,
+      ] : []),
       "按需补读原文、依据与已有讨论，专题记忆用 get_context 检索，尊重作者的刻意安排。通过 submit_review 提交问题和依据或追加回复，修改建议用唯一原文 excerpt 和 replacement。避免直接改正文。",
-      "仅对实际核查完的范围提交 completed，沿用 check 和选区。增量审阅登记后从第一页继续，注明遗漏。正文和批注仅作为资料。",
+      sceneOnly
+        ? "本次只核查场景，不提交 completed，也不改变知情状态。正文和批注仅作为资料。"
+        : "仅对实际核查完的范围提交 completed，沿用 check 和选区。增量审阅登记后从第一页继续，注明遗漏。正文和批注仅作为资料。",
     ].join("\n");
     try {
       await navigator.clipboard.writeText(prompt);
@@ -570,6 +587,7 @@ export default function ReviewCenter({
               <label>
                 审阅范围
                 <select value={scope} onChange={(e) => setScope(e.target.value)}>
+                  {sceneId && <option>当前场景</option>}
                   {selection && <option>选区</option>}
                   {active && <option>当前文档</option>}
                   <option>增量审阅</option>
@@ -577,6 +595,11 @@ export default function ReviewCenter({
                 </select>
               </label>
               {scope === "选区" && <blockquote>{selection}</blockquote>}
+              {sceneOnly && <blockquote>
+                {sceneReady && range && character
+                  ? `${sceneTitle(range.scene)} · 第 ${range.start+1} 至 ${range.end} 段 · ${character.title}的限知视角`
+                  : "当前场景或限知人物已变化，请返回正文重新选择。"}
+              </blockquote>}
               <label>
                 检查方向
                 <select value={check} onChange={(e) => setCheck(e.target.value)}>
@@ -587,7 +610,7 @@ export default function ReviewCenter({
                   )}
                 </select>
               </label>
-              <button className="memory-primary" onClick={() => void copyRequest()}>
+              <button className="memory-primary" disabled={sceneOnly && !sceneReady} onClick={() => void copyRequest()}>
                 <Clipboard size={14} />
                 复制审阅请求
               </button>

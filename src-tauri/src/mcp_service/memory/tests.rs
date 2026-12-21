@@ -1,12 +1,58 @@
 use super::*;
 
 #[test]
+fn typed_creation_checks_custom_names_and_briefs() {
+    let mut args = json!({"projectType":"custom"});
+    assert!(Profile::from_mcp(&args).is_err());
+    for name in ["", "  ", &"字".repeat(33)] {
+        args["customName"] = json!(name);
+        assert!(Profile::from_mcp(&args).is_err());
+    }
+    args["customName"] = json!("字".repeat(32));
+    args["brief"] = json!("文".repeat(500));
+    assert!(Profile::from_mcp(&args).is_ok());
+    args["brief"] = json!("文".repeat(501));
+    assert!(Profile::from_mcp(&args).is_err());
+}
+
+#[test]
 fn local_schema_is_repeatable() {
     let c = Connection::open_in_memory().unwrap();
     store::migrate_documents(&c).unwrap();
     Profile::default().save(&c).unwrap();
     store::migrate_documents(&c).unwrap();
     assert_eq!(snapshot(&c).unwrap()["profile"]["projectType"], "general");
+}
+
+#[test]
+fn new_collaboration_defaults_are_project_local_and_suggestions_stay_pending() {
+    use crate::mcp_service::events;
+    let c = Connection::open_in_memory().unwrap();
+    store::migrate_documents(&c).unwrap();
+    // Legacy projects can have neither row, even after migration.
+    assert!(Profile::load(&c).unwrap().auto_accept.is_empty());
+    let legacy = events::snapshot(&c).unwrap();
+    assert_eq!(legacy["direct"], false);
+    assert_ne!(legacy["directAnchors"], true);
+    assert_ne!(legacy["world"]["direct"], true);
+
+    Profile::for_new_project().validated().unwrap().save(&c).unwrap();
+    events::initialize_new_project(&c).unwrap();
+    let profile = Profile::load(&c).unwrap();
+    assert_eq!(json!(profile.auto_accept), json!(["event","question","summary"]));
+    let board = events::snapshot(&c).unwrap();
+    assert_eq!(board["direct"], true);
+    assert_eq!(board["directAnchors"], true);
+    assert_eq!(board["world"]["direct"], true);
+    let request = |text: &str| json!({"items":[{"kind":"question","text":text}]});
+    assert_eq!(propose(&c, &request("候选问题"), true).unwrap()[0]["status"], "candidate");
+    assert_eq!(propose(&c, &request("已知问题"), false).unwrap()[0]["status"], "confirmed");
+
+    Profile::default().save(&c).unwrap();
+    events::restore(&c, &legacy).unwrap();
+    store::migrate_documents(&c).unwrap();
+    assert!(Profile::load(&c).unwrap().auto_accept.is_empty());
+    assert_eq!(events::snapshot(&c).unwrap(), legacy);
 }
 
 fn fixture() -> Connection {
@@ -172,6 +218,7 @@ pub(crate) fn exercise(id: &str, did: &str, hidden: &str) {
         save_library(id.into(), library()["revision"].as_str().unwrap().into(), a).unwrap()
     };
     let old = library();
+    assert_eq!(old["profile"]["autoAccept"], json!(["event", "question", "summary"]));
     save(
         json!({"type":"profile","profile":{"projectType":"custom","customName":"广播剧","brief":"用声音交代动作","autoAccept":["summary"]}}),
     );

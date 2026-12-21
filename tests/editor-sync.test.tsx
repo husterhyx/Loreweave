@@ -552,10 +552,13 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
   props.content = JSON.stringify({
     type: "doc",
     attrs: { routeId: local ? "east" : null },
-    content: ["during", "after", "during"].map((phase, i) => ({
+    // In the local case the shared scope includes the clock as well as
+    // the words. The last (east-only) clock must not leak into shared text.
+    content: ["during", "after", "during", "after"].map((phase, i) => ({
       type: "paragraph",
       content: [
-        { type: "timeAnchor", attrs: { stamp: {
+        { type: "timeAnchor", marks: local && i !== 3 ? [{ type: "storyRoute", attrs: { routeId: "" } }] : [],
+          attrs: { stamp: {
           id: "s" + i, timelineId: "a", name: "故事时间", mode: "day", value: "旧时间",
           eventId: i === 2 ? "storm" : "pine", phase,
         } } },
@@ -577,7 +580,7 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
   }
   try {
     render(<Fixture />);
-    const [first, second, third] = await screen.findAllByText("石桥旅店");
+    const [first, second, third, fourth] = await screen.findAllByText("石桥旅店");
     await waitFor(() => expect(preview).toHaveBeenCalledWith("p", ""));
     const tooltip = () => screen.getByRole("tooltip").textContent;
     fireEvent.mouseMove(first);
@@ -600,6 +603,8 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
     fireEvent.mouseMove(third);
     expect(tooltip()).toContain("故事时间 · 时间因路线而异");
     expect(tooltip()).not.toContain("16:20");
+    fireEvent.mouseMove(fourth);
+    expect(tooltip()).toContain(local ? "故事时间 · 时间因路线而异" : time + "发生后");
     fireEvent.click(first, { altKey: true });
     expect(screen.getByRole("dialog").textContent).toContain(time + "进行中");
     expect(preview).toHaveBeenCalledTimes(local ? 2 : 1);

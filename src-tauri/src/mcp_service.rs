@@ -6,6 +6,7 @@ pub(crate) mod review_cache;
 pub(crate) mod memory;
 
 use crate::{document_service as doc, project_store as store};
+use events::branches::passages::scenes;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -154,24 +155,24 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
         ("get_context","Writing context with confirmed memories and sources. Use time or eventId, never both. Default ~2000 tokens. Reuse knownDigest.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
-        ("get_project","Project revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
+        ("get_project","Project type, revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
-        ("read_document","setting for profile only, text to read, semantic for refs, outline for headings. Default full TipTap. semantic includes authored Flag bindings. includeSecrets reveals protected plans. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
+        ("read_document","setting for profile only, text to read, semantic for refs, Flag bindings and scenes (blockIndex to exclusive endBlockIndex), outline for headings. Default full TipTap. includeSecrets reveals protected plans. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
         ("read_documents","1-10 docs, semantic by default. Per-item time errors. Resume nextOffset with revision, unread docs at nextIndex. 64 KiB.",vec!["projectId","documents"]),
         ("get_changes","No cursor: baseline. Pass cursor for net changes incl. timeContextChanged; pageToken alone to continue. Save final cursor. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
         ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
         ("get_references","Links and Flag tokens. Flag: flagReport=true checks one path or compareRoutes summarizes several. Optional includePlans (preview), includeExcerpts, routeId or choices, reading.mode=preview|trial.",vec!["projectId","documentId"]),
-        ("create_project","Create project if separately authorized. Grants read/write to the new project.",vec!["name","operationId"]),
+        ("create_project","Create a project with an optional projectType and brief. Requires separate permission. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
         ("delete_project","Delete project and preserve recovery data. Requires project revision.",vec!["projectId","expectedRevision","operationId"]),
         ("create_directory","Create directory. Requires project revision.",vec!["projectId","title","kind","expectedRevision","operationId"]),
         ("rename_directory","Rename directory. Requires project revision.",vec!["projectId","directoryId","title","expectedRevision","operationId"]),
         ("delete_directory","Project revision. Nonempty: cascade=true deletes contents and unlinks their references and Flag tokens atomically.",vec!["projectId","directoryId","expectedRevision","operationId"]),
         ("reorder_directories","Reorder all directories of one kind. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
-        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON. Body passages as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
+        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON. Body passages and scenes as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
         ("update_document","Document revision. Patch metadata; Flag renames update token titles. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
-        ("edit_document","Document revision. Apply TipTap block edits then body passages atomically. Supply either or both. Use read_document semantic positions.",vec!["projectId","documentId","expectedRevision","operationId"]),
+        ("edit_document","Document revision. Apply edits, passages, scenes in order atomically. Supply one or more. Use semantic block positions. A 1:1 replacement preserves a scene boundary. For protected scene openings read full and change only text leaves.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("move_document","Move document to same-kind directory, or null for root. Requires document revision.",vec!["projectId","documentId","directoryId","expectedRevision","operationId"]),
         ("delete_document","Delete document and unlink it in other documents atomically. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("reorder_documents","Reorder all documents in a kind/directory. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
@@ -198,6 +199,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         properties.insert("edits".into(),json!({"type":"array","minItems":1,"items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
         if matches!(name,"create_document"|"edit_document"){
             properties.insert("passages".into(),events::branches::passages::schema(name));
+            properties.insert("scenes".into(),scenes::schema());
         }
         if matches!(name,"read_document"|"read_documents") {
             let modes = if name=="read_documents" {json!(["text","semantic","outline"])} else {json!(["full","text","semantic","outline","setting"])};
@@ -276,6 +278,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "get_context"=> &["time","includeRelations","settingId","viewerId","includeSecrets","eventId","task","focusDocumentIds","query","maxTokens","knownDigest"],
             "list_memories"=> &["kind","query","status","documentId","memoryId","limit","offset"],
             "list_projects" => &["offset","limit","view"],
+            "create_project" => &["projectType","customName","brief"],
             "get_project" => &["includeSettingTypes"],
             "list_directories" => &["offset","limit"],
             "list_documents"|"search_documents"=> &["offset","limit","kind","view","settingType","includeSummary"],
@@ -283,8 +286,8 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "read_document"=> &["includeSecrets","eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode","includeSecrets"],
             "get_changes"=> &["cursor","pageToken","limit"],
-            "create_document"=> &["directoryId","content","setting","passages"],
-            "edit_document"=> &["edits","passages"],
+            "create_document"=> &["directoryId","content","setting","passages","scenes"],
+            "edit_document"=> &["edits","passages","scenes"],
             "update_document"=> &["title","icon","iconColor","setting"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
             "insert_flag"|"update_flag"=> &["phase","targetId","planId","setupIds","stage"], "restore_operation"=> &["asCopy"], _=>&[]
@@ -328,6 +331,13 @@ pub fn snapshot(id: &str) -> Result<Value> {
     let types=crate::setting::types(&c)?;
     if !types.is_empty(){value["settingTypes"]=json!(types);}
     Ok(value)
+}
+fn describe_project_type(result: &mut Value, snapshot: &Value) {
+    let profile = &snapshot["library"]["profile"];
+    result["projectType"] = profile["projectType"].clone();
+    if profile["projectType"] == "custom" {
+        result["customName"] = profile["customName"].clone();
+    }
 }
 fn snapshot_revision(s: &Value) -> String {
     let mut v = s.clone();
@@ -486,6 +496,7 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
             let mut result = json!({"project":s["project"],"revision":snapshot_revision(&s),
                 "documentCount":s["documents"].as_array().unwrap().len(),
                 "directoryCount":s["directories"].as_array().unwrap().len()});
+            describe_project_type(&mut result, &s);
             if args["includeSettingTypes"] == true {
                 result["settingTypes"] = s.get("settingTypes").cloned().unwrap_or_else(|| json!({}));
             }
@@ -576,17 +587,27 @@ fn write(name: &str, args: &Value) -> Result<Value> {
             return Err("PERMISSION_DENIED".into());
         }
     }
+    // Reject bad project metadata before recording a potentially interrupted file operation.
+    let creation = if name == "create_project" {
+        let project_name = string(args, "name")?.trim();
+        if project_name.is_empty() {
+            return Err("INVALID_ARGUMENT: name is required".into());
+        }
+        Some((project_name, memory::Profile::from_mcp(args)?))
+    } else {
+        None
+    };
     // Durable prepare precedes file-backed project changes. An interrupted request is never replayed.
     j.execute("INSERT INTO operations(id,project_id,name,request_hash,before_json,state) VALUES(?1,?2,?3,?4,?5,'prepared')",params![op,id,name,request_hash,before.to_string()]).map_err(err)?;
     let result = (|| -> Result<Value> {
+        if let Some((project_name, profile)) = creation {
+            let p = store::create_project_store(project_name.into(), Some(profile))?;
+            let mut s = crate::mcp::runtime().lock().settings.clone();
+            s.projects.insert(p.id.clone(), "write".into());
+            crate::mcp::save_settings(s)?;
+            return Ok(json!({"project":p}));
+        }
         match name {
-            "create_project" => {
-                let p = store::create_project(string(args, "name")?.into())?;
-                let mut s = crate::mcp::runtime().lock().settings.clone();
-                s.projects.insert(p.id.clone(), "write".into());
-                crate::mcp::save_settings(s)?;
-                Ok(json!({"project":p}))
-            }
             "rename_project" => {
                 Ok(json!({"project":store::rename_project(id.into(),string(args,"name")?.into())?}))
             }
@@ -614,6 +635,9 @@ fn write(name: &str, args: &Value) -> Result<Value> {
         Ok(mut v) => {
             let result_id = v["project"]["id"].as_str().unwrap_or(id).to_string();
             let after = snapshot(&result_id)?;
+            if name == "create_project" {
+                describe_project_type(&mut v, &after);
+            }
             v["operationId"] = json!(op);
             v["projectRevision"] = json!(snapshot_revision(&after));
             if let Some(did) = v["documentId"].as_str().or(args["documentId"].as_str()) {
@@ -841,8 +865,8 @@ fn mutate_database(
                     }
                 }
                 "edit_document" => {
-                    if a.get("edits").is_none() && a.get("passages").is_none() {
-                        return Err("INVALID_ARGUMENT: supply edits or passages".into());
+                    if a.get("edits").is_none() && a.get("passages").is_none() && a.get("scenes").is_none() {
+                        return Err("INVALID_ARGUMENT: supply edits, passages or scenes".into());
                     }
                     for edit in a["edits"].as_array().into_iter().flatten() {
                         let index =
@@ -860,20 +884,30 @@ fn mutate_database(
                         if index > blocks.len() || count > blocks.len() - index {
                             return Err("INVALID_ARGUMENT: block range".into());
                         }
-                        for b in replacements {
+                        let previous = &blocks[index..index + count];
+                        let one_to_one = count == replacements.len();
+                        if !one_to_one {
+                            if previous.iter().any(events::branches::marked) {
+                                return Err("INVALID_ARGUMENT: protected story markup; edit marked blocks one-for-one".into());
+                            }
+                            if previous.iter().any(events::time::contains) {
+                                return Err("INVALID_ARGUMENT: protected time anchor".into());
+                            }
+                        }
+                        let mut next = replacements.clone();
+                        for (i, b) in next.iter_mut().enumerate() {
+                            let old = one_to_one.then(|| &previous[i]);
+                            if scenes::prepare_block(old, b)? { continue; }
+                            if old.is_some_and(events::time::contains) || events::time::contains(b) {
+                                return Err("INVALID_ARGUMENT: protected time anchor; edit other blocks or ask the author".into());
+                            }
                             doc::validate(
                                 &json!({"type":"doc","content":[b]}),
                                 &documents,
                                 &assets,
                             )?;
                         }
-                        if blocks[index..index+count].iter().chain(replacements).any(events::branches::marked){
-                            return Err("INVALID_ARGUMENT: protected story markup; use passages to edit scopes or cues".into());
-                        }
-                        if blocks[index..index+count].iter().any(events::time::contains)||replacements.iter().any(events::time::contains){
-                            return Err("INVALID_ARGUMENT: protected time anchor; edit other blocks or ask the author".into())
-                        }
-                        blocks.splice(index..index + count, replacements.clone());
+                        blocks.splice(index..index + count, next);
                     }
                     if let Some(ops) = a.get("passages") {
                         events::branches::passages::apply(&tx, did, &d.kind, &mut content, ops, &mut result)?;
@@ -957,6 +991,11 @@ fn mutate_database(
                 store::mutations::rename_flag_links(&tx, &d.id, &d.title)?;
             }
         }
+    }
+    if let Some(ops) = a.get("scenes") {
+        let did = result["documentId"].as_str().or_else(|| a["documentId"].as_str())
+            .ok_or("INVALID_ARGUMENT: scenes require a document")?.to_owned();
+        scenes::apply(&tx, &did, ops, &mut result)?;
     }
     if let Some(ops) = a.get("passages") {
         let did = result["documentId"].as_str().or_else(|| a["documentId"].as_str())
@@ -1088,10 +1127,10 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
         }
     }
     let destination = if as_copy {
-        store::create_project(format!(
-            "{}（恢复副本）",
-            before["project"]["name"].as_str().unwrap_or("项目")
-        ))?
+        store::create_project_store(
+            format!("{}（恢复副本）", before["project"]["name"].as_str().unwrap_or("项目")),
+            None,
+        )?
         .id
     } else {
         id.clone()
@@ -1137,7 +1176,15 @@ pub fn restore(op: &str, as_copy: bool) -> Result<Value> {
         .as_array()
         .ok_or("Invalid recovery snapshot")?
     {
-        tx.execute("INSERT INTO documents(id,title,kind,icon,icon_color,content,directory_id,sort_order) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![d["id"].as_str(),d["title"].as_str(),d["kind"].as_str(),d["icon"].as_str(),d["iconColor"].as_str(),d["content"].as_str(),d["directoryId"].as_str(),d["sortOrder"].as_i64()]).map_err(err)?;
+        tx.execute(
+            "INSERT INTO documents(id,title,kind,icon,icon_color,content,directory_id,sort_order,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,COALESCE(?9,CURRENT_TIMESTAMP))",
+            params![
+                d["id"].as_str(), d["title"].as_str(), d["kind"].as_str(), d["icon"].as_str(),
+                d["iconColor"].as_str(), d["content"].as_str(), d["directoryId"].as_str(),
+                d["sortOrder"].as_i64(), d["updatedAt"].as_str(),
+            ],
+        ).map_err(err)?;
     }
     for d in before["documents"].as_array().unwrap() {
         if let Some(p)=d.get("setting").filter(|v|v.is_object()){

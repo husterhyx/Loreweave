@@ -6,7 +6,7 @@ mod engine;
 pub(crate) mod audit;
 pub(in crate::mcp_service) mod passages;
 mod reading;
-pub(in crate::mcp_service) use reading::visible_chapters;
+pub(in crate::mcp_service) use reading::{review_links, visible_chapters, ReviewLinks};
 pub(crate) mod flags;
 pub(crate) use passages::validate_recovered;
 use engine::{Graph, Run};
@@ -109,7 +109,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
     serde_json::from_value(v.clone()).map_err(|e| format!("INVALID_ARGUMENT: {e}"))
 }
 pub(in crate::mcp_service) fn marked(n: &Value) -> bool {
-    n["type"] == "storyCue" || n["attrs"]["storyScope"].is_object() || n["marks"]
+    n["type"] == "storyCue" || n["attrs"]["storyScope"].is_object() || !n["attrs"]["sceneBoundary"].is_null() || n["marks"]
         .as_array()
         .is_some_and(|ms| ms.iter().any(|m| m["type"] == "storyRoute"))
         || n["content"]
@@ -479,38 +479,26 @@ impl Board {
         a: &Value,
         dynamic: bool,
     ) -> Result<(Self, Option<Value>)> {
-        let mut b = Self::load(c)?;
-        if b.branches.empty() && a.get("routeId").is_none() && a.get("choices").is_none() {
+        Self::load(c)?.select(a, dynamic)
+    }
+    pub(super) fn select(self, request: &Value, dynamic: bool) -> Result<(Self, Option<Value>)> {
+        let mut b = self;
+        let implicit = request.get("routeId").is_none() && request.get("choices").is_none();
+        if implicit && b.branches.empty() {
             return Ok((b, None));
         }
-        let mut request = a.clone();
-        if let Some(pos) = a.get("time") {
-            let id = string(pos, "documentId")?;
-            let d =
-                crate::mcp_service::reads::lookup(c, id)?.ok_or("INVALID_ARGUMENT: documentId")?;
-            if let Some(route) = time::route_at(&doc::parse(&d.content), pos)? {
-                if route == "?" {
-                    return invalid("正文路线待确定，请先标明适用路线");
-                }
-                if a.get("routeId").is_some_and(|x| x != &route) || a.get("choices").is_some() {
-                    return invalid("正文路线与查询路线不一致");
-                }
-                request["routeId"] = json!(route)
-            }
-        }
-        let implicit = request.get("routeId").is_none() && request.get("choices").is_none();
         if implicit && request.get("time").is_none() && !dynamic {
             return Ok((b, None));
         }
         if implicit && b.branches.nodes.is_empty() && b.branches.overrides.is_empty() {
             return Ok((b, None));
         }
-        if a["status"] == "candidate" {
+        if request["status"] == "candidate" {
             return invalid("路线预演仅使用正式事件");
         }
-        let author = a["includeSecrets"] == true && a.get("viewerId").is_none();
-        let run = b.simulate(&request, author)?;
-        if implicit && a.get("time").is_some() {
+        let author = request["includeSecrets"] == true && request.get("viewerId").is_none();
+        let run = b.simulate(request, author)?;
+        if implicit && request.get("time").is_some() {
             b.anchor_times = b.shared_anchor_times(&run, author)?;
         }
         let id = request["routeId"].as_str();
@@ -522,9 +510,9 @@ impl Board {
             info["routeRequired"] = json!(true);
         }
         for k in ["eventId", "compareEventId"] {
-            if a[k].as_str().is_some_and(|k| !run.includes(k)) {
+            if request[k].as_str().is_some_and(|k| !run.includes(k)) {
                 if info["routeRequired"] == true
-                    && b.route_uncertain.contains(a[k].as_str().unwrap())
+                    && b.route_uncertain.contains(request[k].as_str().unwrap())
                 {
                     continue;
                 }

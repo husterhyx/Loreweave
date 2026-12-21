@@ -16,7 +16,14 @@ import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
 import { useReviews } from "../lib/reviews";
 import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
-import { initialProfile, validProfile } from "../lib/memory";
+import { newProjectProfile, validProfile } from "../lib/memory";
+import { NewLayout, WorkbenchSettings, useWorkbench, withLayout, layoutFor } from "../components/Workbench";
+import { ScenePanel, SceneEditor, SceneList } from "../components/ScenePanel";
+import { goToScene } from "../components/SceneBoundary";
+import SceneBoard from "../components/SceneBoard";
+import type { SceneMutation } from "../lib/scenes";
+import { invoke as invokeProject } from "../lib/project-api";
+import { PanelsTopLeft, PanelLeftClose, PanelLeftOpen, SlidersHorizontal as WorkbenchIcon } from "lucide-react";
 import { mcpApi } from "../lib/mcp-api";
 import { waitForMcpEditor, type EditorBusyReason } from "../lib/mcp-editor-ready";
 import { listen } from "@tauri-apps/api/event";
@@ -403,17 +410,19 @@ function placedDocuments(items: ProjectDocument[], placement: Placement) {
 }
 
 type RowActions = {
+  scene: (docId:string,id:string)=>void;
   hover: (event: React.MouseEvent, item: ProjectDocument) => void;
   leave: () => void;
   select: (id: string) => void;
   menu: (event: React.MouseEvent, id: string) => void;
   drag: (event: React.PointerEvent, item: ProjectDocument) => void;
 };
-const SidebarRow = memo(function SidebarRow({ item, actions, detailed, draggable, className }: {
+const SidebarRow = memo(function SidebarRow({ item, actions, detailed, draggable, className, scenes }: {
+  scenes:boolean;
   item: ProjectDocument; actions: React.RefObject<RowActions>; detailed: boolean;
   draggable: boolean; className: string;
 }) {
-  return <div role="button" tabIndex={0} data-document-id={item.id} data-document-kind={item.kind}
+  return <><div role="button" tabIndex={0} data-document-id={item.id} data-document-kind={item.kind}
     className={className}
     onMouseEnter={event => actions.current.hover(event, item)}
     onMouseLeave={() => actions.current.leave()}
@@ -425,19 +434,21 @@ const SidebarRow = memo(function SidebarRow({ item, actions, detailed, draggable
     <DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} />
     {detailed ? <span className="lw-subtitle">{item.title}<small>{item.setting?.summary || "待补充介绍"}</small></span> : <span>{item.title}</span>}
     {draggable && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={event => actions.current.drag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
-  </div>;
+  </div>{scenes&&item.kind==="body"&&<SceneList doc={item} jump={id=>actions.current.scene(item.id,id)}/>}</>;
 });
 
 // Reconcile only the groups containing a changed, selected or dragged item.
 // Keep the DOM order used for keyboard focus and drop targets. Schedule
 // off-screen layout once per group instead of once per document.
 type RowGroup = {
+  scenes:boolean;
   items: ProjectDocument[]; actions: React.RefObject<RowActions>;
   detailed: boolean; draggable: boolean; large: boolean;
   active: string | null; dragging: string | null; over: string | null;
 };
-const SidebarGroup = memo(function SidebarGroup({items, actions, detailed, draggable, large, active, dragging, over}: RowGroup) {
+const SidebarGroup = memo(function SidebarGroup({items, actions, detailed, draggable, large, active, dragging, over, scenes}: RowGroup) {
   const rows = items.map(item => <SidebarRow key={item.id} actions={actions} item={item} detailed={detailed}
+    scenes={scenes}
     draggable={draggable}
     className={`${item.id === active ? "active " : ""}document-item ${dragging === item.id ? "is-dragging" : ""} ${over === item.id ? "is-drag-over" : ""}`} />);
   if (!large) return rows;
@@ -445,7 +456,7 @@ const SidebarGroup = memo(function SidebarGroup({items, actions, detailed, dragg
     contentVisibility: items.some(item => item.id === active) ? "visible" : "auto",
     containIntrinsicHeight: `auto ${items.length * (detailed ? 48 : 30)}px`,
   }}>{rows}</div>;
-}, (a, b) => a.actions === b.actions && a.large === b.large && a.detailed === b.detailed &&
+}, (a, b) => a.actions === b.actions && a.large === b.large && a.detailed === b.detailed && a.scenes === b.scenes &&
   a.draggable === b.draggable && a.items.length === b.items.length &&
   a.items.every((item, i) => item === b.items[i] &&
     (item.id === a.active) === (item.id === b.active) &&
@@ -514,10 +525,9 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState(
     () => localStorage.getItem("loreweave.inspector-open") !== "false",
   );
-  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [projectPopup, setProjectPopup] = useState<"picker" | "menu" | null>(null);
   const [projectPickerQuery, setProjectPickerQuery] = useState("");
   const [welcomeProjectQuery, setWelcomeProjectQuery] = useState("");
-  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [flagEditor,attachFlag]=useState<import("@tiptap/core").Editor|null>(null);
   const [imagePickerOpen, setImagePickerOpen] = useState(false);
   const [imageMode, setImageMode] = useState<"local" | "url">("local");
@@ -544,7 +554,23 @@ export default function App() {
   const sidebarNavRef = useRef<HTMLElement | null>(null);
   const sidebarNavigationRequestRef = useRef(false);
   const [activeOutlineIndex, setActiveOutlineIndex] = useState<number | null>(null);
-  const [newProfile, setNewProfile] = useState(initialProfile);
+  const [newProfile, setNewProfile] = useState(newProjectProfile);
+  const bench=useWorkbench(project?.id);
+  const [configuring,configure]=useState(false);
+  const [focused,focusWriting]=useState(false);
+  const [boardOpen,openScenes]=useState(false);
+  const [sceneEpoch,resetSceneEditor]=useState(0);
+  const [sceneTarget,targetScene]=useState<{projectId:string;docId:string;id:string}>();
+  const sceneWrite=useRef(false);
+  useEffect(()=>{configure(false);focusWriting(false);openScenes(false)},[project?.id]);
+  useEffect(()=>{
+    if(!focused)return;
+    const leave=(e:KeyboardEvent)=>{
+      if(e.key==="Escape"&&!e.isComposing&&!document.querySelector(".overlay,[role=dialog]"))focusWriting(false)
+    };
+    window.addEventListener("keydown",leave);
+    return ()=>window.removeEventListener("keydown",leave)
+  },[focused]);
   const [branchView,setBranchView]=useState<{projectId:string;active:boolean;seed?:import("../lib/audit").AuditPreview}>();
   const [readingProject,readProject]=useState<string>();
   const [resumeTrial,offerResume]=useState(false);
@@ -580,7 +606,7 @@ export default function App() {
   useEffect(() => {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
   }, [project?.id]);
-  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean; inspection?:import("../lib/audit").AuditOpen} | null>(null);
+  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean; inspection?:import("../lib/audit").AuditOpen; sceneId?:string} | null>(null);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
@@ -740,7 +766,7 @@ export default function App() {
   const mcpBusyRef = useRef<() => EditorBusyReason | null>(() => "local_write");
   mcpBusyRef.current = () => saveConflict || draft ? "save_conflict"
     : pendingSaveRef.current ? "pending_save"
-    : dialog==="setting" || placementWrite.current || hasLocalWrites() ? "local_write"
+    : dialog==="setting" || placementWrite.current || sceneWrite.current || hasLocalWrites() ? "local_write"
     : cloudBusyRef.current ? "cloud_sync" : null;
   useEffect(() => {
     let disposed = false;
@@ -804,6 +830,7 @@ export default function App() {
       setProjects(orderProjectsByRecency(items));
       if (project) {
         setProject(current ?? null);
+        void bench.refresh();
         setTypeColors(new Map(Object.entries(data?.colors ?? {})));
         const docs = data ? hydrateProject(data.rawItems, data.imageAssets) : [];
         setDocuments(docs);
@@ -915,11 +942,51 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
-  const story=useStoryTime({projectId:project?.id,activeId:active?.recovery ? null : activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
+  const story=useStoryTime({scenes:bench.shown("scenes"),projectId:project?.id,activeId:active?.recovery ? null : activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
-  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board);
+  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board,bench.shown("check")||!!reviewRequest);
+  const sceneTools = bench.shown("scenes");
+  function jumpScene(docId:string,id:string){
+    if(!project)return;
+    openScenes(false);
+    if(activeId!==docId)navigateToDocument(docId);
+    pendingScrollRestoreRef.current=null;
+    targetScene({projectId:project.id,docId,id});
+  }
+  useEffect(()=>{
+    if(!sceneTarget||!story.editor||story.editor.isDestroyed||activeId!==sceneTarget.docId||project?.id!==sceneTarget.projectId)return;
+    const editor=story.editor;
+    const frame=requestAnimationFrame(()=>{
+      if(editor.isDestroyed)return;
+      if(!goToScene(editor,sceneTarget.id))setStatus("场景已变化，请重新选择");
+      targetScene(undefined);
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[sceneTarget,story.editor,activeId,project?.id,boardOpen]);
+  function showScenes(){
+    void withSavedProject(()=>{void bench.refresh();openScenes(true)});
+  }
+  async function saveScenes(edit:SceneMutation){
+    if(!project||sceneWrite.current||mcpBusyRef.current())throw Error("请等待当前操作完成");
+    const request=selecting.current;
+    if(!isActiveProject(request)||activeProjectId.current!==project.id)throw Error("项目已切换");
+    sceneWrite.current=true;
+    try{
+      const saved=await invokeProject<ProjectDocument[]>("save_scene_changes",{projectId:project.id,...edit});
+      if(!isActiveProject(request))return;
+      if(saved.length){
+        const next=new Map(hydrateDocumentImageSources(saved,sources).map(d=>[d.id,d]));
+        setDocuments(items=>items.map(d=>pendingSaveRef.latest(project.id,d.id)?.document??next.get(d.id)??d));
+        if(activeId&&next.has(activeId))resetSceneEditor(v=>v+1);
+        setReferenceRevision(n=>n+1);
+        story.refresh();
+      }
+      await bench.refresh();
+      void createAutomaticBackup(project.id);
+    }finally{sceneWrite.current=false}
+  }
   const activeBodyReadingIndex = active?.kind === "body" ? readingBodyDocuments.findIndex((document) => document.id === active.id) : -1;
   const previousBodyDocument = activeBodyReadingIndex > 0 ? readingBodyDocuments[activeBodyReadingIndex - 1] : null;
   const nextBodyDocument = activeBodyReadingIndex >= 0 && activeBodyReadingIndex < readingBodyDocuments.length - 1 ? readingBodyDocuments[activeBodyReadingIndex + 1] : null;
@@ -1004,7 +1071,7 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPickerOpen(false); setProjectMenuOpen(false); setPreferencesOpen(false); setImagePickerOpen(false); };
+    const closeContextMenu = () => { setContextMenu(null); setKindContextMenu(null); setDirectoryContextMenu(null); setProjectPopup(null); setPreferencesOpen(false); setImagePickerOpen(false); };
     document.addEventListener("click", closeContextMenu);
     return () => document.removeEventListener("click", closeContextMenu);
   }, []);
@@ -1044,7 +1111,7 @@ export default function App() {
     setImageError("");
     setActiveOutlineIndex(null);
   }, [activeId, preview]);
-  const editorReadOnly = preview || !!promotion;
+  const editorReadOnly = preview || !!promotion || boardOpen;
   useEffect(() => {
     // The cancelled session's callbacks can no longer clear their progress.
     // Leave any newer save or conflict message intact.
@@ -1502,8 +1569,12 @@ export default function App() {
     return () => { window.removeEventListener("loreweave-timeline-changed",timelineChanged); window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
   });
   const relationPending=relationCount(story.board)
-  async function openRelations(request: RelationRequest = {}) {
+  async function openRelations(request?: RelationRequest) {
     if (!project) return;
+    const point = active?.kind === "body" ? story.main?.point : undefined;
+    request ??= point?.stamp.eventId && !point.warning
+      ? { stamp: { ...point.stamp, phase: point.stamp.phase ?? "during" } }
+      : {};
     const editor = story.editor;
     const excerpt = editor && !editor.isDestroyed
       ? editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to, "\n") : "";
@@ -1529,15 +1600,15 @@ export default function App() {
       setTimelineSession(current => openTimelineSession(current, project.id, request));
     });
   }
-  async function openReviews(selection?: string, reviewId?: string, local = false, inspection?: import("../lib/audit").AuditOpen) {
+  async function openReviews(selection?: string, reviewId?: string, local = false, inspection?: import("../lib/audit").AuditOpen, sceneId?:string) {
     if (!project) return;
     await withSavedProject(() => {
       reviews.reload();
-      setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection });
+      setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection, sceneId });
     });
   }
   async function openMemory(request: LibraryRequest) {
-    setProjectMenuOpen(false);
+    setProjectPopup(null);
     if (project) await withSavedProject(() => setMemoryRequest({ ...request, projectId: project.id }), false);
   }
   async function createProject() {
@@ -1545,10 +1616,10 @@ export default function App() {
     const request = selecting.current;
     try { await flushPendingSave(); } catch { return; }
     if (!isActiveProject(request)) return;
-    const created = await projectApi.createProject(projectName.trim(), newProfile);
+    const created = await projectApi.createProject(projectName.trim(), withLayout(newProfile,newProfile.modules.workbench?layoutFor(newProfile):undefined));
     setProjects((items) => orderProjectsByRecency([...items, created]));
     if (!isActiveProject(request)) return;
-    setNewProfile(initialProfile);
+    setNewProfile(newProjectProfile);
     setProjectName("");
     setDialog(null);
     await selectProject(created);
@@ -1579,7 +1650,7 @@ export default function App() {
     delete workspaces[deletedId];
     cacheWorkspace(PROJECT_WORKSPACES_KEY, workspaces);
     setDeleteProjectOpen(false);
-    setProjectMenuOpen(false);
+    setProjectPopup(null);
     setDocuments([]);
     setDirectories([]);
     setActiveId(null);
@@ -1654,7 +1725,7 @@ export default function App() {
         return;
       }
       setSettingsOpen(false);
-      setProjectMenuOpen(false);
+      setProjectPopup(null);
       const opening = selectProject(restored);
       const navigation = selecting.current;
       try {
@@ -1680,8 +1751,7 @@ export default function App() {
     await flushPendingSave();
     if (!isActiveProject(request)) return;
     persistCurrentWorkspace();
-    setProjectMenuOpen(false);
-    setProjectPickerOpen(false);
+    setProjectPopup(null);
     setProject(null);
     setDocuments([]);
     setDirectories([]);
@@ -2693,6 +2763,7 @@ export default function App() {
     }
   }
   const actions: RowActions = {
+    scene:jumpScene,
     hover: (event, item) => {
       if (item.kind === "setting" && !draggedId && !contextMenu)
         showDocumentPreview(event as React.MouseEvent<HTMLElement>, item);
@@ -2714,6 +2785,7 @@ export default function App() {
     const groups = [];
     for (let offset = 0; offset < items.length; offset += 80) {
       groups.push(<SidebarGroup key={offset} items={items.slice(offset, offset + 80)} actions={rowActions}
+        scenes={sceneTools}
         detailed={detailed} draggable={!preview && !query && !detailed} large={documents.length > 300}
         active={activeId} dragging={draggedId} over={dragOverId} />);
     }
@@ -2740,7 +2812,7 @@ export default function App() {
           <div className="welcome-actions">
             <button
               className="primary-action"
-              onClick={() => { setNewProfile(initialProfile); setDialog("project"); }}
+              onClick={() => { setNewProfile(newProjectProfile); setDialog("project"); }}
             >
               ＋ 创建项目
             </button>
@@ -2756,7 +2828,8 @@ export default function App() {
               onChange={(event) => setProjectName(event.target.value)}
               placeholder="项目名称"
             />
-            <ProfileFields value={newProfile} change={setNewProfile}/>
+            <ProfileFields value={newProfile} change={p=>setNewProfile(p.projectType===newProfile.projectType?p:withLayout(p))}/>
+            <NewLayout profile={newProfile} change={setNewProfile}/>
             <button
               className="primary-action" disabled={!projectName.trim() || !validProfile(newProfile)}
               onClick={() => void createProject()}
@@ -2780,7 +2853,7 @@ export default function App() {
   </>;
   return (
     <main
-      className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
+      className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""} ${focused?"lw-focus":""}`}
     >
       {inspectorPreview?.card && <SettingCard card={inspectorPreview.card} x={inspectorPreview.x} right={inspectorPreview.right} y={inspectorPreview.y} />}
       {inspectorPreview && !inspectorPreview.card && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
@@ -2802,41 +2875,44 @@ export default function App() {
             <b>Loreweave</b>
             <small>故事工作台</small>
           </div>
-          <button className="project-menu-trigger" title="项目管理" onClick={(event) => { event.stopPropagation(); setProjectMenuOpen((open) => !open); }}>⋯</button>
-          {projectMenuOpen && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
-            <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setNewProfile(initialProfile); setDialog("project"); }}>＋　新建项目</button>
+          <button className="lw-configure" title="工作台设置" aria-label="工作台设置" onClick={()=>{void bench.refresh();configure(true)}}><WorkbenchIcon size={16}/></button>
+          <button className="project-menu-trigger" title="项目管理" aria-expanded={projectPopup === "menu"} onClick={(event) => { event.stopPropagation(); setProjectPopup(open => open === "menu" ? null : "menu"); }}>⋯</button>
+          {projectPopup === "menu" && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
+            <button onClick={() => { setProjectPopup(null); setProjectName(""); setNewProfile(newProjectProfile); setDialog("project"); }}>＋　新建项目</button>
             <button onClick={() => void openMemory({ tab: "profile" })}>⚙　项目设置</button>
-            <button onClick={() => { setProjectMenuOpen(false); void flushPendingSave().then(()=>openHealth(true)).catch(()=>{}); }}>✓　项目健康检查</button>
+            <button onClick={() => { setProjectPopup(null); void flushPendingSave().then(()=>openHealth(true)).catch(()=>{}); }}>✓　项目健康检查</button>
             <button onClick={() => void exportCurrentProject()}>⇧　导出项目备份</button>
             <button disabled={importing} onClick={() => void importProjectBackup()}>⇩　导入项目备份</button>
-            <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
+            <button onClick={() => { setProjectPopup(null); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
             <button onClick={() => void returnToWelcome()}>⌂　返回欢迎页</button>
-            <button onClick={() => { setProjectMenuOpen(false); setSettingsTab("appearance"); setSettingsOpen(true); }}>⚙　应用设置</button>
+            <button onClick={() => { setProjectPopup(null); setSettingsTab("appearance"); setSettingsOpen(true); }}>⚙　应用设置</button>
             <i />
-            <button className="danger" onClick={() => { setProjectMenuOpen(false); setDeleteProjectOpen(true); }}>♲　删除项目</button>
+            <button className="danger" onClick={() => { setProjectPopup(null); setDeleteProjectOpen(true); }}>♲　删除项目</button>
           </div>}
         </header>
         <div className="project-switcher">
-          <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => { if (!open) setProjectPickerQuery(""); return !open; }); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
-          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); openFromPicker(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
+          <button className="project-select" aria-expanded={projectPopup === "picker"} onClick={(event) => {
+            event.stopPropagation();
+            setProjectPickerQuery("");
+            setProjectPopup(open => open === "picker" ? null : "picker");
+          }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
+          {projectPopup === "picker" && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPopup(null); setProjectPickerQuery(""); openFromPicker(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
-        <div className="sidebar-actions">
+        <div className={"sidebar-actions"+(bench.layout.compact?" lw-compact":"")}>
           <button className="new-document" onClick={() => openDocumentDialog()}>
             <Plus size={15} aria-hidden />新建文档
           </button>
-          <button onClick={() => void openMemory({ tab: "all" })}>
-            <BookMarked size={15} aria-hidden />项目记忆
-          </button>
-          <button onClick={() => void openBranches()}>
-            <GitBranch size={15} aria-hidden />剧情结构
-          </button>
-          <button onClick={() => void openTimeline()}>
-            <GitCommitVertical size={15} aria-hidden />时间线
-          </button>
-          <button onClick={() => void openRelations()}>
-            <RelationIcon size={15} aria-hidden />关系中心{relationPending ? " " + relationPending : ""}
-          </button>
-          <ReviewCounts model={reviews} onOpen={() => void openReviews()} onLocal={() => void openReviews(undefined, undefined, true)} />
+          {bench.layout.order.filter(bench.shown).map(key=>{
+            switch(key){
+              case "memory":return <button key={key} onClick={()=>void openMemory({tab:"all"})}><BookMarked size={15}/>项目记忆</button>
+              case "branches":return <button key={key} onClick={()=>void openBranches()}><GitBranch size={15}/>剧情结构</button>
+              case "timeline":return <button key={key} onClick={()=>void openTimeline()}><GitCommitVertical size={15}/>时间线</button>
+              case "relations":return <button key={key} onClick={()=>void openRelations()}><RelationIcon size={15}/>关系中心{relationPending ? " " + relationPending : ""}</button>
+              case "scenes":return <button key={key} onClick={showScenes}><PanelsTopLeft size={15}/>场景板</button>
+              case "flags":return null
+              default:return <ReviewCounts key={key} only={key} model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)}/>
+            }
+          })}
         </div>
         <label className="search">
           <Search className="search-icon" size={16} strokeWidth={1.8} />
@@ -2968,9 +3044,12 @@ export default function App() {
               <span>{project.name}</span><i>/</i>{active ? <><span>{active.recovery ? "恢复草稿" : kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
             </p>
           </div>
-          {active?.kind==="body"&&!preview&&<TimeChip model={story}/>}
+          {active?.kind==="body"&&!preview&&(bench.shown("timeline")||story.used)&&<TimeChip model={story}/>}
           <div className="topbar-actions">
             <small className={`save-state ${statusTone(status)}`}>{status}</small>
+            <button className="lw-focus-button" title={focused?"退出专注写作 (Esc)":"专注写作"} onClick={()=>focusWriting(!focused)}>
+              {focused?<><PanelLeftOpen size={15}/>退出专注</>:<PanelLeftClose size={16}/>}
+            </button>
             <div className="preferences">
               <button
                 className={
@@ -3164,7 +3243,7 @@ export default function App() {
                 </details>}</div>
               </div>}
               {!preview&&active.kind==="setting"&&story.board&&<SettingRelations key={"relation-"+active.id} id={active.id} board={story.board} docs={documents} open={r=>void openRelations(r)}/>}
-              <RichEditor key={project.id + ":" + active.id} story={active.kind==="body"?story:undefined}
+              <RichEditor key={project.id + ":" + active.id+":"+sceneEpoch} story={active.kind==="body"?story:undefined}
                 onEvent={active.recovery ? undefined : selection=>void openTimeline({selection})}
                 onReview={active.recovery ? undefined : openReviews} reviewThreads={reviews.marks && !preview && !active.recovery ? reviews.board.threads : undefined}
                 onRemember={active.recovery ? undefined : selection => void openMemory({ tab: "current", selection })}
@@ -3216,18 +3295,21 @@ export default function App() {
           </header>
           {active ? (
             <>
+              {active.kind==="body"&&sceneTools&&<ScenePanel key={"scene-panel:"+project.id+":"+active.id} doc={active} docs={documents} story={story} preview={preview} open={showScenes}
+                ask={id=>void openReviews(undefined,undefined,false,undefined,id)}
+                event={eventId=>void openTimeline({eventId})} review={id=>void openReviews(undefined,id)} link={id=>navigateToDocument(id,{preview:false})} threads={reviews.board.threads}/>}
               {preview && active.kind === "body" && story.board && (
                 <PreviewRoutes key={active.id} projectId={project.id} board={story.board} content={active.content} />
               )}
               {!preview && !active.recovery && (
                 <>
-                  {active.kind === "body" && <><BodyRoute editor={story.editor} board={story.board}/><TimePanel model={story} /></>}
-                  <button className="memory-inspector-link" onClick={() => void openTimeline({ documentId: active.id })}>
+                  {active.kind === "body" && <>{(bench.shown("branches")||story.routeId||/storyRoute|storyCue|"storyScope":\{/.test(active.content))&&<BodyRoute editor={story.editor} board={story.board}/>}{(bench.shown("timeline")||story.used)&&<TimePanel model={story} />}</>}
+                  {bench.shown("timeline")&&<button className="memory-inspector-link" onClick={() => void openTimeline({ documentId: active.id })}>
                     {active.kind === "setting" ? "相关事件与人物经历" : "本文事件"} <span>›</span>
-                  </button>
-                  <button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>
+                  </button>}
+                  {bench.shown("memory")&&<button className="memory-inspector-link" onClick={() => void openMemory({ tab: "current" })}>
                     本文记忆与摘要 <span>›</span>
-                  </button>
+                  </button>}
                 </>
               )}
               {outlineItems.length > 0 && <section className="document-outline">
@@ -3245,7 +3327,7 @@ export default function App() {
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
               </section> : null}
-              {!preview && (active.kind==="flag"||active.kind==="body") && <FlagInspector key={active.id} active={active} projectId={project.id} board={story.board} docs={documents} chapters={readingBodyDocuments} saved={referenceRevision} editor={active.kind==="flag"?flagEditor:story.editor} navigate={navigateToFlag} focus={focusBodyFlagReference}/>}
+              {!preview && (active.kind==="flag"||active.kind==="body"&&bench.shown("flags")) && <FlagInspector key={active.id} active={active} projectId={project.id} board={story.board} docs={documents} chapters={readingBodyDocuments} saved={referenceRevision} editor={active.kind==="flag"?flagEditor:story.editor} navigate={navigateToFlag} focus={focusBodyFlagReference}/>}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>
                 <button className="image-insert-trigger" title="图片将作为独立段落插入到当前光标处" onClick={(event) => { event.stopPropagation(); setImagePickerOpen((open) => !open); resetImagePickerFeedback(); }}>＋　插入图片</button>
@@ -3518,6 +3600,9 @@ export default function App() {
           <button className="primary-action" onClick={() => void createDirectory()}>创建目录</button>
         </Dialog>
       )}
+      {active?.kind==="body"&&sceneTools&&<SceneEditor key={"scene-editor:"+project.id+":"+active.id} story={story} docs={documents} doc={active} preview={editorReadOnly}/>}
+      {boardOpen&&<SceneBoard key={"scene-board:"+project.id} docs={documents} chapters={readingBodyDocuments} activeId={activeId} board={story.board}
+        plans={bench.plans} error={bench.error} ready={bench.ready} close={()=>openScenes(false)} jump={jumpScene} save={saveScenes}/>}
       {story.dialog}
       {active?.kind==="body"&&!preview&&<PassageTools editor={story.editor} board={story.board} activeId={active.id} docs={readingBodyDocuments} openBranches={()=>void openBranches()}/>}
       {readingProject===project.id&&story.board&&active&&<Suspense fallback={null}>
@@ -3538,16 +3623,25 @@ export default function App() {
         openEvent={eventId=>{setBranchView({...branchView,active:false});void openTimeline({eventId})}}
         locate={(id,q)=>{setBranchView({...branchView,active:false});navigateToDocument(id,{preview:false});if(q)setSearchFocusRequest({id:++searchFocusSequenceRef.current,query:q,exact:true})}}/></Suspense>}
       {relationRequest?.projectId===project.id&&<Relations projectId={project.id} docs={documents} initial={relationRequest.board} request={relationRequest.request}
-        close={()=>showRelations(undefined)} saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
+        close={()=>showRelations(undefined)} saved={preferences=>{
+          if(preferences) story.applyPreferences(preferences);
+          else window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));
+          void createAutomaticBackup(project.id);
+        }}
         onEvent={id=>{showRelations(undefined);void openTimeline(id.startsWith("pending:")?{proposalId:id.slice(8)}:{eventId:id})}}/>}
       {timelineSession?.projectId === project.id && (
         <Suspense fallback={<div role="status" className="lw-opening">正在打开时间线…</div>}><Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={active?.recovery ? null : activeId}
-          request={timelineSession.request} paused={timelineSession.paused}
+          request={timelineSession.request} paused={timelineSession.paused} preferences={story.preferences}
           audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
           ready={() => !mcpBusyRef.current()} close={() => setTimelineSession({ ...timelineSession, paused: true })}
-          onSaved={changed=>{story.refresh();if(changed)void refreshExternalChanges();void createAutomaticBackup(project.id)}}
+          onSaved={(changed,preferences)=>{
+            if(preferences) story.applyPreferences(preferences);
+            else if(changed) void refreshExternalChanges();
+            else story.refresh();
+            void createAutomaticBackup(project.id);
+          }}
           locate={(id, q) => {
             navigateToDocument(id, { preview: false });
             if (q) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: q, exact: true });
@@ -3583,13 +3677,15 @@ export default function App() {
       {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
         documents={documents} activeId={active?.recovery ? null : activeId} request={memoryRequest}
         onEvent={m=>{setReviewRequest(null);void openTimeline(m.event?{eventId:m.event.eventId}:{memory:m})}}
-        onClose={() => setMemoryRequest(null)} onSaved={() => { if(memoryRequest.reviewMemoryId)setMemoryRequest(null); reviews.reload(); void createAutomaticBackup(project.id); }}
+        onClose={() => setMemoryRequest(null)} onSaved={() => { void bench.refresh(); if(memoryRequest.reviewMemoryId)setMemoryRequest(null); reviews.reload(); void createAutomaticBackup(project.id); }}
         onSource={(id, excerpt) => {
           setReviewRequest(null);
           setMemoryRequest(null);
           navigateToDocument(id, { preview: false });
           if (excerpt) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: excerpt });
         }}/>}
+      {configuring&&(bench.ready&&!bench.error?<WorkbenchSettings key={project.id} id={project.id} profile={bench.profile} close={()=>configure(false)}
+        done={()=>{configure(false);void bench.refresh();void createAutomaticBackup(project.id)}}/>:<Dialog title="工作台设置" onClose={()=>configure(false)}>{bench.error||"正在读取…"}</Dialog>)}
       {dialog === "project" && (
         <Dialog title="新建项目" onClose={() => setDialog(null)}>
           <input
@@ -3599,7 +3695,8 @@ export default function App() {
             placeholder="项目名称"
             onKeyDown={(event) => { if (event.key === "Enter") void createProject(); }}
           />
-          <ProfileFields value={newProfile} change={setNewProfile}/>
+          <ProfileFields value={newProfile} change={p=>setNewProfile(p.projectType===newProfile.projectType?p:withLayout(p))}/>
+            <NewLayout profile={newProfile} change={setNewProfile}/>
           <div className="project-dialog-actions">
             <button className="cancel-action" onClick={() => setDialog(null)}>取消</button>
             <button className="primary-action" disabled={!projectName.trim() || !validProfile(newProfile)} onClick={() => void createProject()}>创建项目</button>

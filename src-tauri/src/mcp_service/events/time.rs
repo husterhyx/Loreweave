@@ -3,6 +3,9 @@
 use super::super::reads;
 use super::*;
 use rusqlite::params;
+mod routed;
+use routed::{manuscript, route_ids, Page};
+pub(in crate::mcp_service) use routed::context;
 
 type Pos = (usize, usize);
 type State = BTreeMap<String, Slot>;
@@ -16,6 +19,8 @@ struct Chapter {
     initial: State,
     changes: Vec<(Pos, Value, State)>,
     mode: String,
+    local_times: BTreeMap<String, String>,
+    local_lines: BTreeSet<String>,
 }
 #[derive(Default)]
 pub(in crate::mcp_service) struct Index {
@@ -167,18 +172,21 @@ fn rendered(n: &Value) -> String {
     reads::render(n, 0, &mut text, &mut vec![], reads::RenderMode::Text);
     text
 }
+fn local_scope<'a>(n: &'a Value, outer: Option<&'a Value>) -> Option<&'a Value> {
+    n["marks"]
+        .as_array()
+        .and_then(|ms| ms.iter().find(|m| m["type"] == "storyRoute"))
+        .map(|m| &m["attrs"])
+        .or_else(|| n["attrs"]["storyScope"].is_object().then(|| &n["attrs"]))
+        .or(outer)
+}
 fn collect<'a>(
     n: &'a Value,
     offset: &mut usize,
     local: Option<&'a Value>,
     out: &mut Vec<(usize, Value, Option<&'a Value>)>,
 ) {
-    let local = n["marks"]
-        .as_array()
-        .and_then(|ms| ms.iter().find(|m| m["type"] == "storyRoute"))
-        .map(|m| &m["attrs"])
-        .or_else(|| n["attrs"]["storyScope"].is_object().then(|| &n["attrs"]))
-        .or(local);
+    let local = local_scope(n, local);
     if n["type"] == "timeAnchor" {
         out.push((*offset, n["attrs"]["stamp"].clone(), local));
         return;
@@ -287,10 +295,16 @@ impl Index {
         }
         Ok(())
     }
+    pub(super) fn invalid_range_ids(self) -> BTreeSet<String> {
+        self.invalid
+    }
     pub(in crate::mcp_service) fn load(c: &Connection, b: &Board) -> Result<Self> {
         Self::scan(c, b, None)
     }
     fn scan(c: &Connection, b: &Board, replace: Option<(&str, &Value)>) -> Result<Self> {
+        Ok(Self::build(b, &manuscript(c, replace, false)?))
+    }
+    fn build(b: &Board, pages: &[Page]) -> Self {
         let mut index = Self {
             clocks: b.clocks.iter().map(|t| t.id.clone()).collect(),
             ..Self::default()
@@ -298,35 +312,22 @@ impl Index {
         let times = planning::SimultaneousTimes::new(b);
         let mut streams = Streams::from([(b.route_id.clone().unwrap_or_default(), State::new())]);
         let mut paired = BTreeSet::new();
-        // Don't deserialize entire manuscripts just to compute inheritance.
-        let mut stmt = c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"')
-            OR instr(d.content,'\"routeId\"') OR instr(d.content,'\"storyScope\"') THEN d.content END
-            FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body'
-            ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
-        let mut rows = stmt.query([]).map_err(err)?;
-        while let Some(row) = rows.next().map_err(err)? {
-            let id: String = row.get(0).map_err(err)?;
-            let raw: Option<String> = row.get(1).map_err(err)?;
-            let doc = if let Some((_, doc)) = replace.filter(|(key, _)| *key == id) {
-                doc.clone()
-            } else {
-                raw.as_deref().map(doc::parse).unwrap_or_default()
-            };
-            // A chapter dedicated to another route must not change the inherited
-            // clock in later shared chapters. Its local overrides still see its own anchors.
-            let scoped = field(&doc["attrs"], "routeId");
+        for Page { id, attrs, marks, .. } in pages {
+            let scoped = route_key(attrs);
             if b.route_id.is_none() && !scoped.is_empty() && b.has_route(scoped) {
                 index.review_routes.insert(id.clone(), scoped.into());
             }
             let route = b.route_id.as_deref().unwrap_or(scoped);
-            let routes = b.time_routes(&doc["attrs"]);
-            let separate = !route.is_empty() && routes.as_ref().is_some_and(|ids| !ids.iter().any(|id| id == route));
-            let mode = match field(&doc["attrs"], "timeMode") {
+            let routes = b.time_routes(attrs);
+            let mode = match field(attrs, "timeMode") {
                 "independent" => "independent",
                 "reset" => "reset",
                 _ => "continuous",
             };
-            let mut state = if !separate && mode == "continuous" {
+            // A visible scene can override an otherwise hidden chapter. Start
+            // on its route's incoming clock and ignore the chapter's own anchors.
+            let reset_here = mode == "reset" && routes.as_ref().is_none_or(|ids| ids.iter().any(|id| id == route));
+            let mut state = if mode != "independent" && !reset_here {
                 streams.get(route).or_else(|| streams.get("")).cloned().unwrap_or_default()
             } else {
                 State::new()
@@ -337,46 +338,47 @@ impl Index {
             let mut chapter = Chapter {
                 initial: state.clone(),
                 mode: mode.into(),
-                changes: vec![],
+                ..Chapter::default()
             };
-            for (block, n) in doc["content"].as_array().into_iter().flatten().enumerate() {
-                let mut marks = vec![];
-                collect(n, &mut 0, None, &mut marks);
-                for (pos, s, local) in marks {
-                    let line = field(&s, "timelineId");
-                    let key = field(&s, "id");
-                    if line.is_empty() || key.is_empty() {
-                        continue;
-                    }
-                    let local_routes = local.map(|attrs| b.time_routes(attrs));
-                    let paths = local_routes.as_ref().unwrap_or(&routes).as_deref();
-                    let applies = local.is_none() || paths.is_none_or(|ids| ids.iter().any(|id| id == route));
-                    let end = s["endOf"].as_str();
-                    let now = end.is_none().then(|| resolve(b, &times, &s, &id));
-                    let mut matched = applies && advance(&mut state, line, &s, now.as_ref());
-                    if mode != "independent" {
-                        update_streams(&mut streams, paths, |carry| {
-                            matched |= advance(carry, line, &s, now.as_ref());
-                        });
-                    }
-                    if let Some(end) = end {
-                        if matched {
-                            index.closed.insert(end.into());
-                        } else if applies {
-                            index.invalid.insert(key.into());
-                        }
-                    } else if s["paired"] == true && matched {
-                        paired.insert(key.to_owned());
-                    }
-                    chapter.changes.push(((block, pos), s, state.clone()));
+            for (at, s, local) in marks {
+                let line = field(s, "timelineId");
+                let key = field(s, "id");
+                if line.is_empty() || key.is_empty() {
+                    continue;
                 }
+                let local_routes = local.as_ref().map(|attrs| b.time_routes(attrs));
+                let paths = local_routes.as_ref().unwrap_or(&routes).as_deref();
+                let applies = paths.is_none_or(|ids| ids.iter().any(|id| id == route))
+                    || (b.route_id.is_none() && local.is_none());
+                if b.route_id.is_some() && !applies {
+                    // Keep unrelated markers out of query segments and review dependencies.
+                    continue;
+                }
+                let end = s["endOf"].as_str();
+                let now = end.is_none().then(|| resolve(b, &times, s, id));
+                let mut matched = applies && advance(&mut state, line, s, now.as_ref());
+                if mode != "independent" {
+                    update_streams(&mut streams, paths, |carry| {
+                        matched |= advance(carry, line, s, now.as_ref());
+                    });
+                }
+                if let Some(end) = end {
+                    if matched {
+                        index.closed.insert(end.into());
+                    } else if applies {
+                        index.invalid.insert(key.into());
+                    }
+                } else if s["paired"] == true && matched {
+                    paired.insert(key.to_owned());
+                }
+                chapter.changes.push((*at, s.clone(), state.clone()));
             }
-            index.chapters.insert(id, chapter);
+            index.chapters.insert(id.clone(), chapter);
         }
         index
             .invalid
             .extend(paired.difference(&index.closed).cloned());
-        Ok(index)
+        index
     }
     fn values(&self, state: &State, line: Option<&str>, for_digest: bool) -> Value {
         Value::Array(
@@ -404,11 +406,12 @@ impl Index {
         id: &str,
         text: &str,
         excerpt: &str,
+        visible: Option<&BTreeMap<String, Pos>>,
     ) -> Result<Option<String>> {
         let Some(ch) = self.chapters.get(id) else {
             return Ok(None);
         };
-        if ch.initial.is_empty() && ch.changes.is_empty() {
+        if ch.initial.is_empty() && ch.changes.is_empty() && ch.local_times.is_empty() {
             return Ok(None);
         }
         // Review excerpts are plain text, rendered with a newline between blocks.
@@ -427,7 +430,7 @@ impl Index {
         } else {
             None
         };
-        Ok(self.digest(ch, range))
+        Ok(self.digest(ch, range, visible))
     }
     // Explicit markers associate a document with an event. Inherited
     // chapters still depend on the time fingerprint, not a new source.
@@ -438,6 +441,7 @@ impl Index {
             .flat_map(|ch| {
                 ch.initial
                     .keys()
+                    .chain(ch.local_lines.iter())
                     .map(String::as_str)
                     .chain(ch.changes.iter().map(|(_, s, _)| field(s, "timelineId")))
             })
@@ -461,14 +465,19 @@ impl Index {
         docs
     }
     pub(in crate::mcp_service) fn document_digest(&self, id: &str) -> Option<String> {
-        self.digest(self.chapters.get(id)?, None)
+        self.digest(self.chapters.get(id)?, None, None)
     }
     pub(in crate::mcp_service) fn document_times(&self) -> impl Iterator<Item = (&str, String)> {
         self.chapters
             .iter()
-            .filter_map(|(id, ch)| self.digest(ch, None).map(|hash| (id.as_str(), hash)))
+            .filter_map(|(id, ch)| self.digest(ch, None, None).map(|hash| (id.as_str(), hash)))
     }
-    fn digest(&self, ch: &Chapter, range: Option<(usize, usize, Vec<usize>)>) -> Option<String> {
+    fn digest(
+        &self,
+        ch: &Chapter,
+        range: Option<(usize, usize, Vec<usize>)>,
+        visible: Option<&BTreeMap<String, Pos>>,
+    ) -> Option<String> {
         let mut first = &ch.initial;
         let mut rows = vec![];
         for ((block, pos), s, state) in &ch.changes {
@@ -482,6 +491,13 @@ impl Index {
                     break;
                 }
             }
+            let (block, pos) = match visible {
+                Some(positions) => match positions.get(field(s, "id")) {
+                    Some(at) => *at,
+                    None => continue,
+                },
+                None => (*block, *pos),
+            };
             rows.push(json!([
                 block,
                 pos,
@@ -490,6 +506,9 @@ impl Index {
                 self.invalid.contains(field(s, "id")),
                 self.values(state, None, true)
             ]))
+        }
+        if !ch.local_times.is_empty() {
+            rows.push(json!({"routes":ch.local_times}));
         }
         if rows.is_empty() && first.is_empty() {
             return None;
@@ -564,53 +583,78 @@ fn position(doc: &Value, a: &Value, end: bool) -> Result<Pos> {
 }
 // A local mark replaces the chapter route. Positions count rendered Unicode
 // characters, matching the time API, including semantic reference text.
-pub(super) fn route_at(doc: &Value, pos: &Value) -> Result<Option<String>> {
+pub(super) fn scene_blocks(doc: &Value) -> impl Iterator<Item = (&Value, Option<&Value>)> {
+    let mut active = None;
+    doc["content"].as_array().into_iter().flatten().map(move |block| {
+        let boundary = &block["attrs"]["sceneBoundary"];
+        if boundary.is_object() {
+            active = boundary["storyScope"].is_object().then_some(boundary);
+        }
+        (block, active)
+    })
+}
+
+pub(super) fn route_key(attrs: &Value) -> &str {
+    let scope = &attrs["storyScope"];
+    match scope["kind"].as_str() {
+        Some("pending") => "?",
+        Some("routes") if scope["ids"].as_array().is_some_and(|ids| ids.len() == 1) =>
+            scope["ids"][0].as_str().unwrap_or_default(),
+        Some(_) => "",
+        None => attrs["routeId"].as_str().unwrap_or_default(),
+    }
+}
+
+pub(super) fn routes_at(doc: &Value, pos: &Value) -> Result<Vec<String>> {
     fn collect_ranges<'a>(
         n: &'a Value,
         offset: &mut usize,
-        out: &mut Vec<(usize, usize, Option<&'a str>)>,
+        outer: Option<&'a Value>,
+        out: &mut Vec<(usize, usize, Option<&'a Value>)>,
     ) {
+        let local = local_scope(n, outer);
         if let Some(children) = n["content"].as_array() {
             for (i, ch) in children.iter().enumerate() {
                 if i > 0 && reads::separated(ch) {
                     *offset += 1
                 }
-                collect_ranges(ch, offset, out)
+                collect_ranges(ch, offset, local, out)
             }
         } else {
             let start = *offset;
             *offset += rendered(n).chars().count();
             if *offset > start {
-                let local = n["marks"]
-                    .as_array()
-                    .and_then(|ms| ms.iter().find(|m| m["type"] == "storyRoute"))
-                    .and_then(|m| m["attrs"]["routeId"].as_str());
                 out.push((start, *offset, local))
             }
         }
     }
     let start = position(doc, pos, false)?;
     let end = range_end(doc, pos, start)?;
-    let default = doc["attrs"]["routeId"].as_str().unwrap_or_default();
+    let mut default = &doc["attrs"];
     let mut routes = BTreeSet::new();
-    for i in start.0..=end.0 {
+    for (i, (block, scene)) in scene_blocks(doc).enumerate().take(end.0 + 1).skip(start.0) {
+        default = if block["attrs"]["storyScope"].is_object() {
+            &block["attrs"]
+        } else {
+            scene.unwrap_or(&doc["attrs"])
+        };
         let mut spans = vec![];
-        collect_ranges(&doc["content"][i], &mut 0, &mut spans);
+        collect_ranges(block, &mut 0, None, &mut spans);
+        let mut matched = false;
         for (from, to, local) in spans {
             if (i, to) > start && ((i, from) < end || (start == end && (i, from) <= start)) {
-                routes.insert(local.unwrap_or(default));
+                routes.insert(route_ids(local.unwrap_or(default)));
+                matched = true;
             }
+        }
+        if !matched && start == end {
+            routes.insert(route_ids(default));
         }
     }
     if routes.len() > 1 {
         return Err("INVALID_ARGUMENT: 选区跨越多条剧情路线，请分段读取".into());
     }
-    Ok(routes
-        .first()
-        .copied()
-        .or(Some(default))
-        .filter(|id| !id.is_empty())
-        .map(String::from))
+    Ok(routes.pop_first().unwrap_or_else(|| route_ids(default)))
 }
 fn range_end(doc: &Value, a: &Value, start: Pos) -> Result<Pos> {
     if a.get("endOffset").is_none() && a.get("endBlockIndex").is_none() {
@@ -645,8 +689,7 @@ pub(in crate::mcp_service) fn query(
 ) -> Result<Value> {
     let mut a = args.clone();
     a["documentId"] = json!(id);
-    let (b, route) = Board::for_query(c, &json!({"time":a}), true)?;
-    let mut out = Index::load(c, &b)?.query(id, doc, args)?;
+    let (_, route, mut out) = routed::at(c, &json!({"time":a}), doc)?;
     if let Some(v) = route {
         out["route"] = v
     }

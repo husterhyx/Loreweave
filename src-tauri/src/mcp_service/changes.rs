@@ -100,7 +100,7 @@ fn capture(id: &str) -> Result<Manifest> {
         );
     }
     if timed || board.has_changes() {
-        let times = events::time::Index::load(&tx, &board)?;
+        let times = events::time::Index::dependencies(&tx, &board)?;
         for (id, hash) in events::world::fingerprints(&tx, &board, &times)? {
             if let Some(entry) = entries.get_mut(&format!("document:{id}")) {
                 entry.relations = Some(hash)

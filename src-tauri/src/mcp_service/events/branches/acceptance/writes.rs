@@ -186,4 +186,118 @@ pub(super) fn exercise(id: &str, subject: &Value, event: &Value) {
     undo(&other);
     undo(&created);
     assert_eq!(get("get_project", json!({}))["revision"], before);
+
+    let create = json!({"projectId":id,"title":"邮局一","kind":"body","operationId":events::uuid(),
+        "expectedRevision":before,"content":{"type":"doc","content":[
+            {"type":"paragraph","content":[{"type":"text","text":"开门"}]},
+            {"type":"paragraph","content":[{"type":"text","text":"写信"}]},
+            {"type":"paragraph","content":[{"type":"text","text":"雪停了"}]}
+        ]},"passages":[{"blockIndex":0,"point":"邮局门口","cueId":"post-office"}],
+        "scenes":[{"op":"create","blockIndex":0,"endBlockIndex":2,
+                   "scene":{"title":"投递","storyScope":"refuse","events":[event]}},
+                  {"op":"create","blockIndex":2,"scene":{"title":"天亮"}}]
+    });
+    let created = execute("create_document", &create).unwrap();
+    assert_eq!(execute("create_document", &create).unwrap(), created);
+    let source = &created["documentId"];
+    let first = &created["document"]["revision"];
+    let scene = &created["sceneIds"]["0"];
+    let second = &created["sceneIds"]["1"];
+    assert!(scene.is_string() && second.is_string() && scene != second);
+    let read = |did: &Value| get("read_document", json!({"documentId":did,"mode":"semantic"}));
+    let middle = get(
+        "read_document",
+        json!({"documentId":source,"mode":"semantic","offset":1,
+        "expectedRevision":first,"limit":1}),
+    );
+    assert_eq!(middle["scenes"].as_array().unwrap().len(), 1);
+    assert_eq!(middle["scenes"][0]["id"], *scene);
+    assert_eq!(middle["scenes"][0]["blockIndex"], 0);
+    assert_eq!(middle["scenes"][0]["endBlockIndex"], 2);
+    assert_eq!(middle["scenes"][0]["storyScope"]["ids"][0], "refuse");
+    let mut opening = get("read_document", json!({"documentId":source}))["items"][0].clone();
+    opening["content"][0]["text"] = json!("推开门");
+    let edit = json!({"projectId":id,"documentId":source,"operationId":events::uuid(),
+        "expectedRevision":first,"edits":[{"index":0,"deleteCount":1,"blocks":[opening]},
+            {"index":2,"deleteCount":1,"blocks":[{"type":"paragraph","content":[{"type":"text","text":"天亮了"}]}]}],
+        "scenes":[{"op":"update","sceneId":scene,"scene":{"summary":"夜半投递"}}]});
+    for forged in [false, true] {
+        let mut invalid = edit.clone();
+        invalid["operationId"] = json!(events::uuid());
+        let b = &mut invalid["edits"][0]["blocks"][0];
+        if forged {
+            b["attrs"]["sceneBoundary"]["id"] = second.clone()
+        } else {
+            b["content"].as_array_mut().unwrap().pop();
+        }
+        assert!(execute("edit_document", &invalid)
+            .unwrap_err()
+            .contains("INVALID_ARGUMENT"));
+    }
+    let edited = execute("edit_document", &edit).unwrap();
+    let page = read(source);
+    assert_eq!(page["blocks"][0], "推开门");
+    assert_eq!(page["refs"][0]["storyCue"]["id"], "post-office");
+    assert_eq!(page["scenes"][0]["summary"], "夜半投递");
+    assert_eq!(page["scenes"][1]["id"], *second);
+    let other = get(
+        "create_document",
+        json!({"title":"邮局二","kind":"body","operationId":events::uuid(),
+        "expectedRevision":edited["projectRevision"]}),
+    );
+    let dest = &other["documentId"];
+    // Distinct dates make a same-second restore observable for unrelated documents too.
+    let timestamps = || {
+        store::list_documents(id.into()).unwrap().into_iter()
+            .map(|d| (d.id, d.updated_at)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    store::open_database(id).unwrap().execute(
+        "UPDATE documents SET updated_at=CASE id WHEN ?1 THEN '2001-02-01 03:04:05'
+            WHEN ?2 THEN '2001-02-02 03:04:05' ELSE '2001-02-03 03:04:05' END",
+        rusqlite::params![source.as_str(), dest.as_str()],
+    ).unwrap();
+    let original_times = timestamps();
+    assert!(original_times.len() >= 3);
+    let movement = json!({"projectId":id,"documentId":source,"operationId":events::uuid(),
+        "expectedRevision":page["revision"],"scenes":[{"op":"move","sceneId":scene,
+            "targetDocumentId":dest,"targetRevision":other["document"]["revision"]}]});
+    let mut stale = movement.clone();
+    stale["operationId"] = json!(events::uuid());
+    stale["scenes"][0]["targetRevision"] = json!("stale");
+    assert!(execute("edit_document", &stale)
+        .unwrap_err()
+        .contains("VERSION_CONFLICT"));
+    let mut invalid = movement.clone();
+    invalid["operationId"] = json!(events::uuid());
+    invalid["scenes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"update","sceneId":second,"scene":{"storyScope":"missing-route"}}));
+    assert!(execute("edit_document", &invalid).is_err());
+    assert_eq!(read(source), page);
+    assert_eq!(read(dest)["revision"], other["document"]["revision"]);
+    let moved = execute("edit_document", &movement).unwrap();
+    assert_ne!(timestamps()[source.as_str().unwrap()], original_times[source.as_str().unwrap()]);
+    let target = read(dest);
+    assert_eq!(target["scenes"][0]["id"], *scene);
+    assert_eq!(target["refs"][0]["storyCue"]["id"], "post-office");
+    assert_eq!(
+        target["revision"],
+        moved["targetRevisions"][dest.as_str().unwrap()]
+    );
+    assert_eq!(read(source)["blocks"], json!(["天亮了"]));
+    let unmarked = get(
+        "edit_document",
+        json!({"documentId":source,"operationId":events::uuid(),
+        "expectedRevision":moved["document"]["revision"],"scenes":[{"op":"remove","sceneId":second}]}),
+    );
+    assert!(read(source)["scenes"].is_null());
+    assert_eq!(read(source)["blocks"], json!(["天亮了"]));
+    undo(&unmarked);
+    undo(&moved);
+    assert_eq!(timestamps(), original_times);
+    for op in [&other, &edited, &created] {
+        undo(op);
+    }
+    assert_eq!(get("get_project", json!({}))["revision"], before);
 }

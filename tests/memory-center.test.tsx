@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import MemoryCenter, { type LibraryRequest } from "../src/components/MemoryCenter";
-import { initialProfile, libraryApi, type Library, type Memory } from "../src/lib/memory";
+import { initialProfile, newProjectProfile, libraryApi, type Library, type Memory } from "../src/lib/memory";
 import type { ProjectDocument } from "../src/lib/project-api";
 
 const current: Memory = {
@@ -26,6 +26,18 @@ function show(request:LibraryRequest) {
     onClose={vi.fn()} onSource={source} onSaved={vi.fn()}/>);
 }
 
+it("checks all three auxiliary types on new projects and lets authors opt out", async () => {
+  data.profile = newProjectProfile;
+  show({ tab: "profile" });
+  const options = await screen.findAllByRole("checkbox") as HTMLInputElement[];
+  expect(options.map(el => el.checked)).toEqual([true, true, true]);
+  fireEvent.click(screen.getByLabelText("关键事件"));
+  fireEvent.click(screen.getByText("保存项目设置"));
+  await waitFor(() => expect(libraryApi.save).toHaveBeenCalledWith("p", "v1", {
+    type: "profile", profile: { ...newProjectProfile, autoAccept: ["summary", "question"] },
+  }));
+  expect(newProjectProfile.autoAccept).toEqual(["summary", "event", "question"]);
+});
 it("persists custom types and only exposes auxiliary auto-accept options", async () => {
   show({tab:"profile"});
   fireEvent.change(await screen.findByLabelText("项目类型"),{target:{value:"custom"}});

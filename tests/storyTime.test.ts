@@ -5,6 +5,7 @@ import StarterKit from "@tiptap/starter-kit";
 import { TimeAnchor, insertTime, pastedTime, trackTimeIds } from "../src/components/TimeAnchor";
 import { documentCharacterCount, documentPreviewPayload } from "../src/lib/content-utils";
 import {
+  sharedChapter,
   storyTime,
   timeInputs,
   timesAt,
@@ -65,6 +66,26 @@ function scopedChapter(id: string, attrs: object, stamps: Stamp[] = []) {
   const d = chapter(id, stamps);
   return { ...d, content: JSON.stringify({ ...JSON.parse(d.content), attrs }) };
 }
+it("checks shared clocks independently and restores route-specific times after a common range", () => {
+  const docs = [
+    chapter("intro", [stamp("A1"), stamp("B2")]),
+    scopedChapter("send", { routeId: "send" }, [{ ...stamp("A3"), detail: "23:59" }]),
+    scopedChapter("keep", { routeId: "keep" }, [{ ...stamp("A4"), value: "3", detail: "23:58" }]),
+    scopedChapter("both", { storyScope: { kind: "routes", ids: ["keep", "send"] } }, [
+      { ...stamp("A5"), detail: "00:12" }, stamp("Ae", "A5"),
+    ]),
+  ];
+  const path = (projectedRoute: string) => storyTime(docs, { ...board, projectedRoute }).get("both")!;
+  const combined = sharedChapter(path(""), [path("keep"), path("send")]);
+  expect(combined.initial.get("A")?.point.warning).toBe("时间因路线而异");
+  expect(combined.states[0].get("A")?.point.label).toContain("00:12");
+  expect(combined.states[0].get("A")?.previous?.warning).toBe("时间因路线而异");
+  expect(combined.states[1].get("A")?.point.warning).toBe("时间因路线而异");
+  for (const state of [combined.initial, ...combined.states]) {
+    expect(state.get("B")?.point.stamp.id).toBe("B2");
+    expect(state.get("B")?.point.warning).toBeUndefined();
+  }
+});
 it("continues from the nearest common or matching chapter, including multi-route scopes", () => {
   const pier = scopedChapter("栈桥", { storyScope: { kind: "routes", ids: ["buy", "rush"] } }, [stamp("A9")]);
   const hall = scopedChapter("候船室", { routeId: "stay" });
@@ -103,6 +124,33 @@ it("skips a foreign reset and local branches without disturbing time ranges", ()
   expect(view.get("end")!.initial.get("B")!.point.stamp.id).toBe("B8");
   expect(timesAt(view.get("end"), 4).get("A")!.point.stamp.id).toBe("A1");
   expect(storyTime([first, reset, chapter("next", [])], { ...board, projectedRoute: "buy" }).get("next")!.initial.size).toBe(0);
+});
+
+it("inherits the selected route before an overriding scene, skipping the host chapter's clock", () => {
+  const send = scopedChapter("蓝筒收信", { routeId: "send" }, [stamp("A1"), stamp("B2")]);
+  const keep = scopedChapter("炉边留下信", { routeId: "keep" }, [stamp("A3")]);
+  const routes = (id: string) => ({ kind: "routes", ids: [id] });
+  const scene = { id: "post", storyScope: routes("send") };
+  const anchor = (id: string) => ({ type: "timeAnchor", attrs: { stamp: stamp(id) } });
+  for (const timeMode of ["continuous", "reset"]) {
+    const doc = { id: "post", title: "回信", content: JSON.stringify({
+      type: "doc", attrs: { routeId: "keep", timeMode }, content: [
+        { type: "paragraph", content: [anchor("A4")] },
+        { type: "paragraph", attrs: { sceneBoundary: scene }, content: [
+          { type: "text", text: "寄信" }, { ...anchor("A5"), marks: [{ type: "storyRoute", attrs: { routeId: "keep" } }] },
+        ] },
+        { type: "paragraph", attrs: { sceneBoundary: { end: true } }, content: [anchor("B6")] },
+      ],
+    }) };
+    const view = (projectedRoute: string) => storyTime([send, keep, doc], { ...board, projectedRoute }).get(doc.id)!;
+    const projected = view("send");
+    expect(projected.points).toHaveLength(3);
+    expect(timesAt(projected, 5).get("A")?.point.docId).toBe("蓝筒收信");
+    expect(timesAt(projected, 99).get("A")?.point.stamp.id).toBe("A1");
+    expect(timesAt(projected, 99).get("B")?.point.stamp.id).toBe("B2");
+    expect(timesAt(view("keep"), 5).get("A")?.point.stamp.id).toBe("A4");
+    expect(timesAt(view("keep"), 99).get("A")?.point.stamp.id).toBe("A5");
+  }
 });
 
 it("keeps common clocks open when only a branch ends them or adds a local common marker", () => {

@@ -298,11 +298,28 @@ impl Reader<'_> {
         };
         if let Some(children) = n["content"].as_array() {
             let mut out = vec![];
+            let mut inherited = &s;
             for child in children {
                 if self.stopped() {
                     break;
                 }
-                if let Some(v) = self.filter(child, &s) {
+                if kind == "doc" {
+                    let boundary = &child["attrs"]["sceneBoundary"];
+                    if boundary.is_object() {
+                        inherited = if boundary["storyScope"].is_object() {
+                            &boundary["storyScope"]
+                        } else {
+                            &s
+                        };
+                    }
+                }
+                if let Some(mut v) = self.filter(child, inherited) {
+                    // A route projection contains reader-facing prose only.
+                    if kind == "doc" {
+                        if let Some(attrs) = v["attrs"].as_object_mut() {
+                            attrs.remove("sceneBoundary");
+                        }
+                    }
                     out.push(v)
                 }
             }
@@ -395,6 +412,26 @@ pub(in crate::mcp_service) fn visible_chapters(
         .map(|p| p.id).collect())
 }
 
+#[derive(Default)]
+pub(in crate::mcp_service) struct ReviewLinks {
+    pub links: BTreeSet<String>,
+    pub flags: BTreeSet<String>,
+    pub fingerprint: String,
+    pub anchors: BTreeMap<String, (usize, usize)>,
+}
+
+// Collect content and references after the reader has followed choices and jumps, but
+// before it drops textless pages (which may still contain Flag tokens).
+pub(in crate::mcp_service) fn review_links(
+    c: &Connection, selector: &Value,
+) -> Result<BTreeMap<String, ReviewLinks>> {
+    let mut args = selector.clone();
+    args["reading"] = json!({"mode":"preview"});
+    let mut links = BTreeMap::new();
+    project_collect(c, &Board::load(c)?, &args, false, None, Some(&mut links))?;
+    Ok(links)
+}
+
 // A draft is supplied only by the editor, never by MCP or an ordinary preview.
 pub(super) fn project_with_draft(
     c: &Connection,
@@ -402,6 +439,17 @@ pub(super) fn project_with_draft(
     a: &Value,
     author: bool,
     draft: Option<(&str, &Value)>,
+) -> Result<(Run, Option<String>, Reading)> {
+    project_collect(c, b, a, author, draft, None)
+}
+
+fn project_collect(
+    c: &Connection,
+    b: &Board,
+    a: &Value,
+    author: bool,
+    draft: Option<(&str, &Value)>,
+    mut links: Option<&mut BTreeMap<String, ReviewLinks>>,
 ) -> Result<(Run, Option<String>, Reading)> {
     let config = &a["reading"];
     let trial = match string_at(config, "mode") {
@@ -492,10 +540,36 @@ pub(super) fn project_with_draft(
         // cannot be used to read text behind an unanswered decision.
         let mut first_hit = reader.result.flags.len();
         let filtered = reader.filter(doc, &Value::Null);
+        if let Some(map) = links.as_deref_mut() {
+            let page = filtered.as_ref().unwrap_or(&Value::Null);
+            let (text, mut refs) = crate::mcp_service::memory::source_parts(page);
+            let title: String = row.get(1).map_err(err)?;
+            let linked = map.entry(id.clone()).or_default();
+            // A hidden sentence before an anchor must not move it in this route's review.
+            refs.retain(|item| {
+                if let Some(key) = item["anchorId"].as_str() {
+                    linked.anchors.insert(key.into(), (
+                        item["block"].as_u64().unwrap_or_default() as usize,
+                        item["offset"].as_u64().unwrap_or_default() as usize,
+                    ));
+                    return false;
+                }
+                true
+            });
+            linked.fingerprint = doc::hash(&json!([title, text, refs]));
+            for item in refs {
+                if let Some(target) = item["targetId"].as_str() {
+                    linked.links.insert(target.to_owned());
+                    if item.get("phase").is_some() {
+                        linked.flags.insert(target.to_owned());
+                    }
+                }
+            }
+        }
         if !reader.prior {
             reader.seeding = false;
         }
-        if draft.is_none() || reached {
+        if (links.is_none() && draft.is_none()) || reached {
             if let Some(page) = filtered {
                 if a["includeExcerpts"] == true && first_hit < reader.result.flags.len() {
                     flags::excerpts(&page, &mut reader.result.flags, &mut first_hit);
@@ -874,6 +948,31 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(keys, expected, "{args}");
         }
+    }
+    #[test]
+    fn scenes_follow_route_until_end_with_local_overrides_and_no_private_metadata() {
+        let (db, b) = fixture();
+        let tree = json!({"type":"doc","attrs":{"routeId":"cold"},"content":[
+            {"type":"paragraph","attrs":{"sceneBoundary":{"id":"first","title":"剧透","storyScope":{"kind":"routes","ids":["warm"]}}},
+                "content":[{"type":"text","text":"热汤"}]},
+            {"type":"paragraph","content":[{"type":"text","text":"添柴"},
+                {"type":"text","text":"转身","marks":[{"type":"storyRoute","attrs":{"routeId":"cold"}}]},
+                {"type":"flagToken","attrs":{"targetId":"f","tokenId":"warm-only","phase":"setup"}}]},
+            {"type":"paragraph","attrs":{"sceneBoundary":{"end":true}},"content":[{"type":"text","text":"离开"}]}
+        ]});
+        db.execute("INSERT INTO documents VALUES('a','a',?1,'body',NULL,0)",[tree.to_string()]).unwrap();
+        for (route, yes, no) in [("warm", "添柴", "离开"),("cold", "转身", "热汤")] {
+            let reading=run(&db,&b,json!({"reading":{"mode":"preview"},"routeId":route}));
+            let page=&reading.pages[0];
+            assert!(page.text.contains(yes) && !page.text.contains(no));
+            assert!(!page.content.contains("sceneBoundary") && !page.content.contains("剧透"));
+            assert_eq!(reading.flags.len(),usize::from(route=="warm"));
+            assert_eq!(page.text.contains("转身"),route=="cold");
+        }
+        let at = |i, offset| time::routes_at(&tree, &json!({"blockIndex":i,"offset":offset})).unwrap();
+        assert_eq!(at(1, 0), ["warm"]);
+        assert_eq!(at(1, 2), ["cold"]);
+        assert_eq!(at(2, 0), ["cold"]);
     }
     #[test]
     fn mixed_paragraph_rewind_and_local_overrides() {

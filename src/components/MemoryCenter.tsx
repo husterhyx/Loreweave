@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, BookMarked, Check, FileText, History, Inbox, Plus, RefreshCw, Search, Settings2, X } from "lucide-react";
-import { kinds, libraryApi, projectTypes, statuses, validProfile, type Kind, type Library, type LibraryAction, type Memory, type Profile } from "../lib/memory";
+import { autoAcceptKinds, kinds, libraryApi, projectTypes, statuses, validProfile, type Kind, type Library, type LibraryAction, type Memory, type Profile } from "../lib/memory";
 import { plainText } from "../lib/reviews";
 import type { ProjectDocument } from "../lib/project-api";
 import SearchSelect, { documentChoice } from "./SearchSelect";
@@ -30,7 +30,6 @@ const tabs = [
   ["history","历史记录",History],["batch","批量摘要",FileText],["profile","项目设置",Settings2],
 ] as const;
 const stale = (m: Memory) => m.sourceState === "stale" || m.sourceState === "missing";
-const auxiliary: Kind[] = ["summary", "event", "question"];
 
 export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onSource, onEvent }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
@@ -150,7 +149,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
           <ProfileFields value={profile} change={setProfile}/>
           <h3>自动接受外部 AI 提交的资料</h3>
           <small>仅适用于完整读写权限。读写建议提交的资料始终待确认。此处的关键事件只影响记忆。时间线事件需在「时间线 → 管理」单独设置。</small>
-          <div className="memory-options">{auxiliary.map(k => <label key={k}>
+          <div className="memory-options">{autoAcceptKinds.map(k => <label key={k}>
             <input type="checkbox" checked={profile.autoAccept.includes(k)} onChange={e => setProfile({ ...profile, autoAccept: e.target.checked ? [...profile.autoAccept,k] : profile.autoAccept.filter(t => t !== k) })}/>{kinds[k]}
           </label>)}</div>
           <button className="memory-primary" disabled={busy || !validProfile(profile)} onClick={() => void update({ type:"profile", profile })}>保存项目设置</button>

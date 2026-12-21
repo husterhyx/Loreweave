@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 pub(super) mod context;
 #[cfg(test)]
@@ -11,15 +12,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{benchmark, exercise};
 
-const TYPES: &[&str] = &[
-    "general",
-    "novel",
-    "game",
-    "animation",
-    "screen",
-    "comic",
-    "custom",
-];
+// The desktop's project picker and MCP both start with this exact layout.
+// Do not infer a new layout when loading an existing project.
+static PRESETS: LazyLock<BTreeMap<String, Value>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/lib/workbenchPresets.json"))
+        .expect("invalid workbench presets")
+});
 const KINDS: &[&str] = &[
     "principle",
     "decision",
@@ -57,16 +55,42 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    // Missing data on existing projects still uses the original opt-in defaults.
+    pub(crate) fn for_new_project() -> Self {
+        Self {
+            auto_accept: AUTO.iter().map(|kind| (*kind).to_owned()).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn from_mcp(args: &Value) -> Result<Self> {
+        let mut profile = Self::for_new_project();
+        if let Some(kind) = args["projectType"].as_str() {
+            profile.project_type = kind.into();
+        }
+        profile.custom_name = args["customName"].as_str().unwrap_or_default().into();
+        profile.brief = args["brief"].as_str().unwrap_or_default().into();
+        if profile.project_type != "custom" && !profile.custom_name.trim().is_empty() {
+            return Err("INVALID_ARGUMENT: customName requires projectType=custom".into());
+        }
+        let mut profile = profile.validated().map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+        profile.modules.insert("workbench".into(), PRESETS[&profile.project_type].clone());
+        Ok(profile)
+    }
+
     pub(crate) fn validated(mut self) -> Result<Self> {
         self.custom_name = self.custom_name.trim().into();
         self.brief = self.brief.trim().into();
-        if !TYPES.contains(&self.project_type.as_str())
-            || self.brief.chars().count() > 500
-            || self.custom_name.chars().count() > 32
+        if self.brief.chars().count() > 500 {
+            return Err("创作说明（brief）不能超过 500 个字符".into());
+        }
+        if self.custom_name.chars().count() > 32
             || (self.project_type == "custom" && self.custom_name.is_empty())
-            || self.auto_accept.iter().any(|k| !AUTO.contains(&k.as_str()))
         {
-            return Err("请检查项目类型、创作说明或自动接受范围".into());
+            return Err("自定义类型名称（customName）应为 1 至 32 个字符".into());
+        }
+        if !PRESETS.contains_key(&self.project_type) || self.auto_accept.iter().any(|k| !AUTO.contains(&k.as_str())) {
+            return Err("请检查项目类型或自动接受范围".into());
         }
         if self.project_type != "custom" {
             self.custom_name.clear();
@@ -81,7 +105,7 @@ impl Profile {
         .map_err(err)?;
         Ok(())
     }
-    pub(super) fn load(c: &Connection) -> Result<Self> {
+    pub(crate) fn load(c: &Connection) -> Result<Self> {
         let raw: Option<String> = c
             .query_row(
                 "SELECT data FROM project_profile WHERE singleton=1",
@@ -195,6 +219,7 @@ pub(super) fn restore(c: &Connection, v: &Value) -> Result<()> {
 
 // Only text, title, semantic links, flags and stable asset identities affect freshness.
 pub(super) struct Source {
+    pub body: bool,
     pub fingerprint: String,
     pub revision: String,
     pub text: String,
@@ -202,20 +227,24 @@ pub(super) struct Source {
     pub flag_ids: BTreeSet<String>,
     pub title: String,
 }
+pub(super) fn source_parts(body: &Value) -> (String, Vec<Value>) {
+    let mut text = String::new();
+    let mut refs = vec![];
+    for (i, b) in body["content"].as_array().into_iter().flatten().enumerate() {
+        if i > 0 {
+            text.push('\n')
+        }
+        reads::render(b, i, &mut text, &mut refs, reads::RenderMode::Source);
+    }
+    (text, refs)
+}
 impl Source {
     pub(super) fn load(c: &Connection, id: &str) -> Result<Option<Self>> {
         let Some(d) = reads::lookup(c, id)? else {
             return Ok(None);
         };
-        let mut text = String::new();
-        let mut refs = vec![];
         let body = super::events::branches::flags::public_tree(&d.content);
-        for (i, b) in body["content"].as_array().into_iter().flatten().enumerate() {
-            if i > 0 {
-                text.push('\n')
-            }
-            reads::render(b, i, &mut text, &mut refs, reads::RenderMode::Source);
-        }
+        let (text, mut refs) = source_parts(&body);
         // Anchors have their own scope-sensitive review dependency. Their presence
         // alone does not invalidate source excerpts, memories or ordinary links.
         refs.retain(|r|r.get("anchorId").is_none());
@@ -227,6 +256,7 @@ impl Source {
             .filter_map(|r| r["targetId"].as_str().map(str::to_owned))
             .collect();
         Ok(Some(Self {
+            body: d.kind == "body",
             fingerprint: if let Some(p)=&d.setting{doc::hash(&json!([d.title,text,refs,p]))}else{doc::hash(&json!([d.title, text, refs]))},
             revision: d.revision,
             text,
@@ -531,6 +561,18 @@ pub(super) fn schema(name: &str, props: &mut serde_json::Map<String, Value>) {
     let s = json!({"type":"string"});
     let kind = json!({"type":"string","enum":KINDS});
     match name {
+        "create_project" => {
+            props.insert("projectType".into(), json!({
+                "type":"string","enum":PRESETS.keys().collect::<Vec<_>>(),"default":"general",
+                "description":"Selects the desktop workbench preset. game = game script, screen = film/TV."
+            }));
+            props.insert("customName".into(), json!({
+                "type":"string","maxLength":32,"description":"Type label, required only for projectType=custom."
+            }));
+            props.insert("brief".into(), json!({
+                "type":"string","maxLength":500,"description":"Optional creative brief for get_context."
+            }));
+        }
         "propose_memory" => {
             props.insert("items".into(),json!({"type":"array","minItems":1,"maxItems":10,"items":{
                 "type":"object","additionalProperties":false,"required":["kind","text"],

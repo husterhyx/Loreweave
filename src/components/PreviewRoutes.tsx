@@ -14,6 +14,8 @@ type Matches = { revision: string; matched: string[]; uncertain: string[] };
 function pageScopes(content: string) {
   const locals = new Map<string, Scope>();
   function visit(node: JSONContent) {
+    const scene=node.attrs?.sceneBoundary?.storyScope;
+    if(scene)locals.set(scopeKey(scene),scene);
     const mark = node.marks?.find((m) => m.type === "storyRoute");
     const scope = mark ? scopeFromAttrs(mark.attrs) : node.attrs?.storyScope;
     if (scope) locals.set(scopeKey(scope), scope);
@@ -101,7 +103,7 @@ export function PreviewRoutes({ projectId, board, content }: Props) {
         <div className="preview-scope-tags">
           {match ? (
             <MatchingRoutes
-              key={JSON.stringify([projectId, board.revision, scopeKey(match)])}
+              key={JSON.stringify([projectId, board.storyRevision ?? board.revision, scopeKey(match)])}
               projectId={projectId}
               board={board}
               scope={match}

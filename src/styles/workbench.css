@@ -1,0 +1,209 @@
+/* Author tools share a small, non-printing palette. */
+:root {
+  --sc-bg: #23232c;
+  --sc-surface: #2a2935;
+  --sc-fg: #f1eef9;
+  --sc-dim: #bcb6ce;
+  --sc-line: #494457;
+  --sc-accent: #cab1fb;
+  --sc-tint: #b292fe19;
+  --sc-warn: #edbb80;
+  --sc-good: #89d1b3;
+}
+.light-theme {
+  --sc-bg: #fff;
+  --sc-surface: #f8f7fb;
+  --sc-fg: #302c3d;
+  --sc-dim: #6c647c;
+  --sc-line: #e1dcea;
+  --sc-accent: #68449d;
+  --sc-tint: #eee8fb;
+  --sc-warn: #984914;
+  --sc-good: #2f725f;
+}
+.workbench.lw-focus {
+  grid-template-columns: minmax(0, 1fr);
+}
+.workbench.lw-focus > .editor {
+  /* The normal layout pins the editor to column 2. Use the full grid here. */
+  grid-column: 1 / -1;
+}
+.lw-focus > :is(.sidebar, .inspector, .inspector-toggle) {
+  display: none;
+}
+.workbench .brand .lw-configure,
+.topbar .lw-focus-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-content: center;
+  padding: 6px;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: var(--sc-dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.workbench .brand .lw-configure:hover,
+.topbar .lw-focus-button:hover,
+.lw-focus .lw-focus-button {
+  color: var(--sc-accent);
+  background: var(--sc-tint);
+}
+.sidebar-actions.lw-compact {
+  grid-auto-rows: 29px;
+  gap: 5px;
+  margin-bottom: 9px;
+}
+.sidebar-actions button:last-child:nth-child(even) {
+  grid-column: 1/-1;
+}
+.lw-new-layout {
+  color: var(--sc-dim);
+  font-size: 12px;
+}
+.lw-new-layout > summary {
+  padding: 9px 0;
+  cursor: pointer;
+  color: var(--sc-accent);
+}
+.lw-new-layout[open] {
+  max-height: 34vh;
+  overflow: auto;
+}
+.settings.create-dialog:has(.lw-new-layout) {
+  max-height: 90vh;
+  overflow: auto;
+}
+.lw-layout {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  padding: 14px 0;
+}
+.lw-layout > div,
+.lw-layout label,
+.lw-layout button,
+.lw-setup header,
+.lw-setup footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.lw-layout > div:first-child {
+  justify-content: space-between;
+}
+.lw-layout > div:not(:first-child) {
+  background: var(--sc-surface);
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+.lw-layout label {
+  flex: 1;
+  min-height: 28px;
+  cursor: pointer;
+}
+.lw-layout small,
+.lw-setup small {
+  line-height: 1.65;
+  color: var(--sc-dim);
+  font-size: 12px;
+}
+.lw-layout label input[type="checkbox"],
+.sc-dialog label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  accent-color: #7952b4;
+}
+.lw-layout button,
+.lw-setup button,
+.sc-panel button,
+.sc-side button,
+.sc-header button {
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: var(--sc-accent);
+  padding: 5px;
+  font: inherit;
+}
+.lw-layout button:disabled,
+.lw-setup button:disabled,
+.sc-panel button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.lw-layout button:enabled:hover,
+.lw-setup button:enabled:hover,
+.sc-panel button:enabled:hover,
+.sc-side button:hover,
+.sc-header button:enabled:hover {
+  background: var(--sc-tint);
+}
+.overlay.lw-setup {
+  z-index: 1200;
+  background: #17122366;
+  color: var(--sc-fg);
+  padding: 20px;
+  display: grid;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+}
+.lw-setup > section {
+  background: var(--sc-bg);
+  padding: 20px 24px;
+  max-height: 92vh;
+  width: min(420px, 93vw);
+  overflow: auto;
+  border: 1px solid var(--sc-line);
+  border-radius: 15px;
+  box-shadow: 0 20px 60px #1f133d25;
+}
+.lw-setup header {
+  gap: 12px;
+  font-size: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--sc-line);
+}
+.lw-setup header button {
+  margin-left: auto;
+  line-height: 16px;
+  font-size: 21px;
+  color: var(--sc-dim);
+}
+.lw-setup footer {
+  justify-content: flex-end;
+  padding-top: 14px;
+  gap: 10px;
+  border-top: 1px solid var(--sc-line);
+  font-size: 13px;
+}
+.lw-setup footer button,
+.lw-setup button.sc-primary {
+  padding: 9px 15px;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.lw-setup button.sc-primary,
+.sc-panel button.sc-primary {
+  color: white;
+  font-weight: 600;
+  background: #7051a4;
+  border-radius: 7px;
+}
+.lw-setup button.sc-primary:enabled:hover,
+.sc-panel button.sc-primary:enabled:hover {
+  color: white;
+  background: #815dbb;
+}
+.lw-setup [role="alert"],
+.sc-panel [role="alert"] {
+  color: var(--sc-warn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}

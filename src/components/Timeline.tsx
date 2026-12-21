@@ -47,6 +47,7 @@ import {
   timelineRows,
   trackGroups,
   type Board,
+  type CollaborationSave,
   actors,
   type StoryEvent,
   type TimelineRequest,
@@ -73,9 +74,10 @@ type Props = {
   locateTime?: (point: Point) => void;
   request: TimelineRequest;
   paused?: boolean;
+  preferences?: CollaborationSave;
   close: () => void;
   ready: () => boolean;
-  onSaved: (documentChanged?: boolean) => void;
+  onSaved: (documentChanged?: boolean, preferences?: CollaborationSave) => void;
   locate: (id: string, q?: string) => void;
 };
 const layouts = [
@@ -355,6 +357,13 @@ function Timeline(props: Props) {
   const { projectId, projectName, docs, request, activeId, close } = props;
   const modal = useRef<HTMLDialogElement>(null);
   const [canonical, setData] = useState<Board>();
+  // The relations center can save preferences while this view is paused.
+  // Advance only a matching base, leaving the author's current view intact.
+  useEffect(() => {
+    const update = props.preferences;
+    if (update && props.paused)
+      setData(current => current?.revision === update.previousRevision ? update.board : current);
+  }, [props.preferences, props.paused]);
   const route = useRouteView(projectId, canonical);
   const data = route.result?.board ?? canonical;
   const [fault, setFault] = useState("");
@@ -632,7 +641,9 @@ function Timeline(props: Props) {
         }
         return;
       }
-      props.onSaved(action.type === "acceptAnchors");
+      if (action.type === "direct" || action.type === "directAnchors") {
+        props.onSaved(false, { previousRevision: data!.revision, board: b });
+      } else props.onSaved(action.type === "acceptAnchors");
       ask("");
       if (action.type === "save") {
         edit(undefined);
@@ -1410,7 +1421,7 @@ function Timeline(props: Props) {
                           />
                           完整读写时允许直接写入正式事件
                         </label>
-                        <small>默认先审核。读写建议权限始终只生成候选。</small>
+                        <small>取消勾选后，提交的对应内容需先确认。读写建议权限始终只生成候选。</small>
                       </>
                     ) : panel === "view" ? (
                       <>
@@ -1572,5 +1583,6 @@ function Timeline(props: Props) {
 // the hidden timeline. Resuming always receives the latest documents and callbacks.
 export default memo(
   Timeline,
-  (prev, next) => !!prev.paused && !!next.paused && prev.projectId === next.projectId,
+  (prev, next) => !!prev.paused && !!next.paused && prev.projectId === next.projectId &&
+    prev.preferences === next.preferences,
 );

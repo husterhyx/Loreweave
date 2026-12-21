@@ -56,7 +56,6 @@ fn group(kind: &str) -> &'static str {
 }
 
 pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value> {
-    let position = events::time::context_position(args)?;
     let mut sources = Sources::new(c);
     let mut focus = BTreeSet::new();
     let mut linked = BTreeSet::new();
@@ -81,7 +80,7 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
         query.push_str(&s.title.to_lowercase());
         docs.push(json!({"documentId":id,"title":s.title,"revision":s.revision}));
     }
-    let (board, route) = events::Board::for_query(c, args, true)?;
+    let (board, route, time) = events::time::context(c, args, true)?;
     if let Some(id) = args["eventId"].as_str() {
         linked.extend(board.setting_links(id).cloned());
     }
@@ -226,11 +225,8 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     if let Some(v) = route {
         out["route"] = v;
     }
-    if let Some(a) = position {
-        let id = super::super::string(a, "documentId")?;
-        let d = super::super::reads::lookup(c, id)?.ok_or("NOT_FOUND: document")?;
-        out["time"] =
-            events::time::Index::load(c, &board)?.query(id, &doc::parse(&d.content), a)?;
+    if !time.is_null() {
+        out["time"] = time;
         if !fits(&out, limit.saturating_sub(40)) {
             return Err("INVALID_ARGUMENT: narrow time selection or increase maxTokens".into());
         }

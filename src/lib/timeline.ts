@@ -109,6 +109,9 @@ export type Board = {
   plots?: Plot[];
   lineOrder?: Record<string, string[]>;
   projectType?: string;
+  // Frontend only. Confirmed preference writes keep route previews valid,
+  // but the server still requires the new revision for the next write.
+  storyRevision?: string;
   revision: string;
   selected: string;
   clocks: Clock[];
@@ -131,6 +134,7 @@ export type Board = {
   pending: { id: string; base: string; event: StoryEvent }[];
   views: { id: string; name: string; filters: Filters }[];
 };
+export type CollaborationSave = { previousRevision: string; board: Board };
 export type TimelineRequest = {
   proposalId?: string;
   selection?: string;

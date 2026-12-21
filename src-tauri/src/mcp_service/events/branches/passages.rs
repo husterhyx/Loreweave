@@ -2,6 +2,7 @@
 //! markup in the generic block editor or use offsets from projected text.
 use super::*;
 use crate::mcp_service::reads;
+pub(in crate::mcp_service) mod scenes;
 
 pub(in crate::mcp_service) fn schema(tool: &str) -> Value {
     let description = if tool == "create_document" {

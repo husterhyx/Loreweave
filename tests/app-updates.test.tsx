@@ -80,6 +80,35 @@ function openAbout() {
   fireEvent.click(screen.getByText(/应用设置/));
   fireEvent.click(screen.getByText("关于与更新"));
 }
+it("keeps project pickers and actions mutually exclusive when opening a new project dialog", async () => {
+  await start();
+  const picker = document.querySelector<HTMLButtonElement>(".project-select")!;
+  const actions = screen.getByTitle("项目管理");
+  fireEvent.click(actions);
+  fireEvent.click(picker);
+  expect(screen.queryByText(/新建项目/)).toBeNull();
+  fireEvent.change(screen.getByPlaceholderText("搜索项目"), { target: { value: "示例" } });
+  fireEvent.click(actions);
+  expect(screen.queryByPlaceholderText("搜索项目")).toBeNull();
+  fireEvent.click(screen.getByText(/新建项目/));
+  expect(document.activeElement).toBe(screen.getByPlaceholderText("项目名称"));
+  expect(document.querySelector(".project-options, .project-management-menu")).toBeNull();
+  fireEvent.click(screen.getByText("取消"));
+  fireEvent.click(picker);
+  expect(screen.getByPlaceholderText<HTMLInputElement>("搜索项目").value).toBe("");
+});
+it("keeps the new project's automatic memory options when changing the workbench preset", async () => {
+  const create = vi.spyOn(projectApi, "createProject").mockResolvedValue({ id: "next", name: "回信" });
+  await start();
+  fireEvent.click(screen.getByTitle("项目管理"));
+  fireEvent.click(screen.getByText(/新建项目/));
+  fireEvent.change(screen.getByPlaceholderText("项目名称"), { target: { value: "回信" } });
+  fireEvent.change(screen.getByLabelText("项目类型"), { target: { value: "novel" } });
+  await act(async () => { fireEvent.click(screen.getByText("创建项目")); });
+  expect(create).toHaveBeenCalledWith("回信", expect.objectContaining({
+    projectType: "novel", autoAccept: ["summary", "event", "question"],
+  }));
+});
 it("waits for Tauri before comparing an older release on startup", async () => {
   let ready!: (v: string) => void;
   vi.mocked(getVersion).mockImplementation(

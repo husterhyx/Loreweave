@@ -10,6 +10,7 @@ import {
 } from "./timeline";
 import type { JSONContent } from "@tiptap/core";
 import { scopeFromAttrs, type Scope } from "./branches";
+import { singleRoute } from "./scenes";
 
 export const phases = { before: "发生前", during: "进行中", after: "发生后" };
 export const continuity = { continuous: "连续", reset: "重新起始", independent: "独立" };
@@ -35,6 +36,8 @@ export type Point = {
   name: string;
   label: string;
   warning?: string;
+  // A shared reading can agree on a time without a single editable source.
+  multipleSources?: boolean;
   closedBy?: Point;
 };
 export type Current = { point: Point; previous?: Point };
@@ -88,27 +91,48 @@ export function stampLabel(s: Stamp) {
           ? "顺序 " + s.value
           : s.value;
 }
+// Internal cache keys only. Never pass a set of routes as an actual route ID.
+export function timeScopeKey(scope: Scope) {
+  if (scope.kind !== "routes" || scope.ids.length < 2) return singleRoute(scope);
+  return "\0" + JSON.stringify([...new Set(scope.ids)].sort());
+}
+// This is an editor-only lookup key. Never send it as a named route ID.
+export function isSharedTimeKey(key: string) {
+  return key.startsWith("\0");
+}
 export function parseTime(content: string) {
   const marks: { stamp: Stamp; pos: number; scope?: Scope }[] = [];
   let mode: Mode = "continuous";
   let routeId = "";
   let scope: Scope = { kind: "common" };
   const localRoutes = new Set<string>();
+  const groups = new Map<string, string[]>();
+  function remember(scope: Scope) {
+    localRoutes.add(singleRoute(scope));
+    if (scope.kind === "routes" && scope.ids.length > 1) {
+      groups.set(timeScopeKey(scope), scope.ids);
+      for (const id of scope.ids) localRoutes.add(id);
+    }
+  }
   if (/"(timeAnchor|timeMode|routeId|storyScope)"/.test(content)) {
     try {
       const root = JSON.parse(content) as JSONContent;
       scope = scopeFromAttrs(root.attrs);
-      routeId = root.attrs?.routeId ?? "";
+      routeId = singleRoute(scope);
+      if (scope.kind === "routes" && scope.ids.length > 1) remember(scope);
       if (root.attrs?.timeMode === "reset" || root.attrs?.timeMode === "independent")
         mode = root.attrs.timeMode;
       // ProseMirror positions use UTF-16 code units and two boundaries per container.
       function visit(n: JSONContent, pos: number, local?: Scope): number {
-        if (n.type !== "doc" && n.attrs?.storyScope) local = scopeFromAttrs(n.attrs);
+        if (n.type !== "doc" && n.attrs?.storyScope) {
+          local = scopeFromAttrs(n.attrs);
+          remember(local);
+        }
         for (const mark of n.marks ?? []) {
           // An empty ID explicitly selects the shared route inside a scoped chapter.
           if (mark.type === "storyRoute") {
             local = scopeFromAttrs(mark.attrs);
-            localRoutes.add(mark.attrs?.routeId ?? "");
+            remember(local);
           }
         }
         if (n.type === "text") return pos + (n.text?.length ?? 0);
@@ -118,12 +142,21 @@ export function parseTime(content: string) {
           return pos + 1;
         return (n.content ?? []).reduce((p, c) => visit(c, p, local), pos + 1) + 1;
       }
-      visit(root, -1);
+      let scene: Scope | undefined;
+      let pos = 0;
+      for (const block of root.content ?? []) {
+        const boundary = block.attrs?.sceneBoundary;
+        if (boundary) {
+          scene = boundary.storyScope;
+          if (scene) remember(scene);
+        }
+        pos = visit(block, pos, scene);
+      }
     } catch {
       /* Plain legacy text has no markers. */
     }
   }
-  return { mode, marks, routeId, scope, localRoutes };
+  return { mode, marks, routeId, scope, localRoutes, groups };
 }
 const cache = new WeakMap<Body, ReturnType<typeof parseTime>>();
 export function bodyTime(doc: Body) {
@@ -137,8 +170,8 @@ export type RouteStatus = "ready" | "loading" | "unresolved";
 export function timeInputs<T extends Body>() {
   let previous: T[] = [], stable: T[] = [];
   const key = (doc: T) => {
-    const { mode, routeId, scope, marks, localRoutes } = bodyTime(doc);
-    return JSON.stringify([mode, routeId, scope, marks, [...localRoutes]]);
+    const { mode, routeId, scope, marks, localRoutes, groups } = bodyTime(doc);
+    return JSON.stringify([mode, routeId, scope, marks, [...localRoutes], [...groups.keys()]]);
   };
   return (docs: T[]) => {
     if (docs.length !== previous.length || docs.some((d, i) => {
@@ -188,15 +221,17 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
     const { mode, marks, scope, routeId } = bodyTime(doc);
     const routes = timeRoutes(scope, board);
     const route = view ?? routeId;
-    const separate = !!route && !!routes && !routes.includes(route);
-    let state: Times = mode === "continuous" && !separate ? inherited(route) : new Map();
+    // A hidden chapter can contain a visible scene or inline exception. Its
+    // first visible words continue the selected route, never the hidden one.
+    const resetHere = mode === "reset" && (!routes || routes.includes(route));
+    let state: Times = mode !== "independent" && !resetHere ? inherited(route) : new Map();
     if (mode === "reset") for (const id of targets(routes)) streams.set(id, new Map());
     const chapter: Chapter = { initial: state, points: [], states: [], mode };
     chapters.set(doc.id, chapter);
     for (const { pos, stamp: s, scope: local } of marks) {
       const paths = local ? timeRoutes(local, board) : routes;
       const onRoute = !paths || paths.includes(route);
-      const applies = !local || onRoute;
+      const applies = onRoute || (!local && view === undefined);
       const line = s.timelineId, clock = clocks.get(line);
       const p: Point = {
         stamp: s,
@@ -249,6 +284,51 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
   }
   for (const p of paired) if (!p.closedBy) p.warning = p.warning ?? "缺少配对结束节点，请检查范围";
   return chapters;
+}
+
+// Projected chapters keep every physical marker at the same index. Merge
+// independently per timeline, including the clock at the start of the chapter.
+export function sharedChapter(base: Chapter, paths: Chapter[]): Chapter {
+  function merge(points: Point[]): Point {
+    const first = points[0];
+    const missing = points.length !== paths.length || points.some(p => p.warning);
+    const varies = points.some(p =>
+      p.stamp.eventId !== first.stamp.eventId ||
+      (p.stamp.phase ?? "during") !== (first.stamp.phase ?? "during") ||
+      (p.stamp.detail ?? "") !== (first.stamp.detail ?? "") ||
+      (first.stamp.eventId ? p.label !== first.label : p.stamp.value !== first.stamp.value),
+    );
+    if (missing || varies) {
+      const label = missing ? "时间待确定" : "时间因路线而异";
+      return {
+        stamp: { id: "", timelineId: first.stamp.timelineId, name: first.name, mode: first.stamp.mode, value: "" },
+        pos: -1, docId: "", title: "", name: first.name, label, warning: label, multipleSources: true,
+      };
+    }
+    if (points.every(p => p.docId === first.docId && p.stamp.id === first.stamp.id)) return first;
+    return { ...first, multipleSources: true };
+  }
+  function at(states: Times[]): Times {
+    const times: Times = new Map();
+    const lines = new Set(states.flatMap(s => [...s.keys()]));
+    for (const line of lines) {
+      const active = states.flatMap(s => s.get(line) ?? []);
+      const point = merge(active.map(s => s.point));
+      // A shared anchor may end by returning to a different clock on each route.
+      const before = active.flatMap(s => s.previous ?? []);
+      times.set(line, { point, previous: before.length ? merge(before) : undefined });
+    }
+    return times;
+  }
+  const states = base.points.map((_, i) => at(paths.map((c) => c.states[i])));
+  const points = base.points.map((p, i) => {
+    const now = states[i].get(p.stamp.timelineId)?.point;
+    if (!p.stamp.endOf && now && paths.every((c) => c.states[i].get(p.stamp.timelineId)?.point === c.points[i])) {
+      return now.multipleSources ? { ...p, label: now.label, warning: now.warning } : now;
+    }
+    return p;
+  });
+  return { ...base, initial: at(paths.map((c) => c.initial)), points, states };
 }
 export function timeIndex(chapter: Chapter, pos: number) {
   let l = 0,

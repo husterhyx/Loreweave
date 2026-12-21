@@ -1,17 +1,13 @@
 import { Node, type Editor, type JSONContent } from "@tiptap/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { GitBranch, MapPin, Trash2, X } from "lucide-react";
-import { uid, emptyStory } from "../lib/branches";
+import { uid, emptyStory, type Scope } from "../lib/branches";
 import type { Board } from "../lib/timeline";
 import type { ProjectDocument } from "../lib/project-api";
 import SearchSelect from "./SearchSelect";
 import "../styles/reading.css";
 
-export type Scope =
-  | { kind: "routes"; ids: string[] }
-  | { kind: "event"; id: string }
-  | { kind: "node"; id: string; optionId?: string }
-  | { kind: "common" | "pending" };
+export type { Scope } from "../lib/branches";
 type Jump = { documentId: string; pointId?: string };
 type Cue = {
   kind: "choice" | "point";

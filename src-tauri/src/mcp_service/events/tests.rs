@@ -717,6 +717,71 @@ fn timeline_ids_are_checked_against_the_project_before_status_and_paging() {
 }
 
 #[test]
+fn cross_chapter_time_follows_the_bound_route_and_common_passages() {
+    let c = fixture();
+    let board = Board {
+        branches: serde_json::from_value(json!({"routes":[
+            {"id":"stay","name":"留在渡口","choices":{}},
+            {"id":"buy","name":"买票登船","choices":{}},
+            {"id":"rush","name":"匆忙登船","choices":{}}
+        ]})).unwrap(),
+        ..Default::default()
+    };
+    board.save(&c).unwrap();
+    c.execute("DELETE FROM documents", []).unwrap();
+    let mark = |id: &str| json!({"type":"timeAnchor","attrs":{"stamp":{
+        "id":id,"timelineId":"main","mode":"free","value":id
+    }}});
+    let body = |attrs: Value, mut nodes: Vec<Value>| {
+        nodes.push(json!({"type":"text","text":"这一夜"}));
+        json!({"type":"doc","attrs":attrs,"content":[{"type":"paragraph","content":nodes}]})
+    };
+    let boats = json!({"storyScope":{"kind":"routes","ids":["buy","rush"]}});
+    let hall = body(json!({"routeId":"stay"}), vec![]);
+    let deck = body(json!({"routeId":"buy"}), vec![]);
+    let common = body(json!({}), vec![]);
+    for (i, doc) in [
+        common.clone(),
+        body(boats.clone(), vec![mark("18:59")]),
+        hall.clone(),
+        deck.clone(),
+        common.clone(),
+    ].iter().enumerate() {
+        c.execute(
+            "INSERT INTO documents(id,kind,title,content,sort_order) VALUES(?1,'body',?1,?2,?3)",
+            rusqlite::params![i.to_string(), doc.to_string(), i as i64],
+        ).unwrap();
+    }
+    let times = |id: &str, doc: &Value| {
+        time::query(&c, id, doc, &json!({})).unwrap()["segments"][0]["times"].clone()
+    };
+    let update = |id: &str, doc: Value| {
+        c.execute("UPDATE documents SET content=?1 WHERE id=?2", rusqlite::params![doc.to_string(), id]).unwrap();
+    };
+    assert_eq!(times("2", &hall), json!([]));
+    assert_eq!(times("3", &deck)[0]["anchorId"], "18:59");
+    assert_eq!(times("4", &common), json!([]));
+    update("0", body(json!({}), vec![mark("18:00")]));
+    assert_eq!(times("2", &hall)[0]["sourceDocumentId"], "0");
+    assert_eq!(times("3", &deck)[0]["sourceDocumentId"], "1");
+    let raw = time::Index::load(&c, &board).unwrap();
+    for (id, doc) in [("2", &hall), ("3", &deck), ("4", &common)] {
+        assert_eq!(raw.query(id, doc, &json!({})).unwrap()["segments"][0]["times"], times(id, doc));
+    }
+    let mut reset = boats;
+    reset["timeMode"] = json!("reset");
+    update("1", body(reset, vec![]));
+    assert_eq!(times("2", &hall)[0]["anchorId"], "18:00");
+    assert_eq!(times("3", &deck), json!([]));
+    let mut local = mark("19:00");
+    local["marks"] = json!([{"type":"storyRoute","attrs":{"routeId":"stay"}}]);
+    update("1", body(json!({}), vec![mark("18:30"), local]));
+    assert_eq!(times("2", &hall)[0]["anchorId"], "19:00");
+    assert_eq!(times("3", &deck)[0]["anchorId"], "18:30");
+    assert_eq!(times("4", &common)[0]["anchorId"], "18:30");
+}
+
+#[test]
 fn time_switches_are_per_clock_and_cross_only_continuous_chapters() {
     let c = fixture();
     let mut board = Board {

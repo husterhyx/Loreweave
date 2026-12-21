@@ -94,6 +94,7 @@ export type Filters = typeof cleanFilter;
 export type Board = {
   branches?: import("./branches").Story;
   projectedRoute?: string;
+  projectedNodes?: Pick<import("./branches").Run, "status" | "choices">;
   excludedEvents?: string[];
   uncertainEvents?: string[];
   // Time-only projection for explicitly anchored events in shared scenes.

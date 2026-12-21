@@ -255,7 +255,9 @@ export function useBodyRoutes(
       let request = pool.get(id);
       if (!request) {
         request = previewRoute(projectId, id)
-          .then(({ board }) => (board.revision === revision ? { ...board, projectedRoute: id } : null))
+          .then(({ board, run }) =>
+            board.revision === revision ? { ...board, projectedRoute: id, projectedNodes: run } : null,
+          )
           .catch(() => null);
       }
       pool.delete(id);

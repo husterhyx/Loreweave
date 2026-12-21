@@ -61,6 +61,80 @@ it("reuses a projection for plain edits only when the order, routes and anchor p
   expect(select([second, edit()])).not.toBe(independent);
 });
 
+function scopedChapter(id: string, attrs: object, stamps: Stamp[] = []) {
+  const d = chapter(id, stamps);
+  return { ...d, content: JSON.stringify({ ...JSON.parse(d.content), attrs }) };
+}
+it("continues from the nearest common or matching chapter, including multi-route scopes", () => {
+  const pier = scopedChapter("栈桥", { storyScope: { kind: "routes", ids: ["buy", "rush"] } }, [stamp("A9")]);
+  const hall = scopedChapter("候船室", { routeId: "stay" });
+  const shared = chapter("共用", [stamp("A1"), stamp("B2")]);
+  const leave = scopedChapter("登船", { routeId: "buy" });
+  const path = (projectedRoute: string, docs = [shared, pier, hall]) =>
+    storyTime(docs, { ...board, projectedRoute });
+  expect(path("stay", [pier, hall]).get(hall.id)!.initial.size).toBe(0);
+  for (const route of ["stay", "buy", "rush", ""]) {
+    const next = chapter("next", []);
+    const initial = path(route, [shared, pier, next]).get(next.id)!.initial;
+    expect(initial.get("A")!.point.docId).toBe(["buy", "rush"].includes(route) ? pier.id : shared.id);
+    expect(initial.get("B")!.point.docId).toBe(shared.id);
+  }
+  const raw = storyTime([shared, pier, hall, leave, chapter("tail", [])], board);
+  expect(raw.get(hall.id)!.initial.get("A")!.point.docId).toBe(shared.id);
+  expect(raw.get(leave.id)!.initial.get("A")!.point.docId).toBe(pier.id);
+  expect(raw.get("tail")!.initial.get("A")!.point.docId).toBe(shared.id);
+  const select = timeInputs();
+  const previous = select([pier, hall]);
+  expect(select([scopedChapter("栈桥", { storyScope: { kind: "routes", ids: ["stay"] } }, [stamp("A9")]), hall])).not.toBe(previous);
+});
+it("skips a foreign reset and local branches without disturbing time ranges", () => {
+  const first = chapter("first", [stamp("A1"), stamp("A5"), stamp("B2")]);
+  const reset = scopedChapter("reset", { timeMode: "reset", storyScope: { kind: "routes", ids: ["buy","rush"] } });
+  const mix = chapter("mix", [stamp("A9"), stamp("B8")]);
+  const json = JSON.parse(mix.content);
+  for (const [i, id] of ["buy", "stay"].entries()) {
+    json.content[0].content[i].marks = [{ type: "storyRoute", attrs: { routeId: id } }];
+  }
+  mix.content = JSON.stringify(json);
+  const end = scopedChapter("end", { routeId: "stay" }, [stamp("Ae", "A5")]);
+  const view = storyTime([first, reset, mix, end], { ...board, projectedRoute: "stay" });
+  expect(view.get("mix")!.points).toHaveLength(2);
+  expect(view.get("end")!.initial.get("A")!.point.stamp.id).toBe("A5");
+  expect(view.get("end")!.initial.get("B")!.point.stamp.id).toBe("B8");
+  expect(timesAt(view.get("end"), 4).get("A")!.point.stamp.id).toBe("A1");
+  expect(storyTime([first, reset, chapter("next", [])], { ...board, projectedRoute: "buy" }).get("next")!.initial.size).toBe(0);
+});
+
+it("keeps common clocks open when only a branch ends them or adds a local common marker", () => {
+  const first = chapter("first", [stamp("A1"), stamp("B2")]);
+  const branch = scopedChapter("branch", { storyScope: { kind: "routes", ids: ["rush", "buy"] } },
+    [stamp("Ae", "A1"), stamp("B9")]);
+  const json = JSON.parse(branch.content);
+  json.content[0].content[1].marks = [{ type: "storyRoute", attrs: { routeId: "" } }];
+  branch.content = JSON.stringify(json);
+  const docs = [first, branch, chapter("next", [])];
+  const common = storyTime(docs, { ...board, projectedRoute: "" }).get("next")!.initial;
+  expect(common.get("A")!.point.stamp.id).toBe("A1");
+  expect(common.get("A")!.point.closedBy).toBeUndefined();
+  expect(common.get("B")!.point.stamp.id).toBe("B9");
+  expect(storyTime(docs, { ...board, projectedRoute: "buy" }).get("next")!.initial.has("A")).toBe(false);
+});
+
+it("inherits confirmed event and choice scopes only on matching routes", () => {
+  const shared = chapter("shared", [stamp("A1"), stamp("B1")]);
+  const decision = scopedChapter("choice", { storyScope: { kind: "node", id: "ticket", optionId: "buy" } }, [stamp("A2")]);
+  const event = scopedChapter("event", { storyScope: { kind: "event", id: "check" } }, [stamp("B3")]);
+  const pending = scopedChapter("pending", { routeId: "?" }, [stamp("A4")]);
+  const docs = [shared, decision, event, pending, chapter("next", [])];
+  for (const route of ["buy", "stay", ""]) {
+    const projectedNodes = { choices: { ticket: route }, status: { ticket: "reached" as const } };
+    const events = route === "buy" ? [{ ...blank("B"), id: "check" }] : [];
+    const initial = storyTime(docs, { ...board, projectedRoute: route, projectedNodes, events }).get("next")!.initial;
+    expect(initial.get("A")!.point.docId).toBe(route === "buy" ? "choice" : "shared");
+    expect(initial.get("B")!.point.docId).toBe(route === "buy" ? "event" : "shared");
+  }
+});
+
 it("keeps each clock, its origin and open range across chapters", () => {
   const docs = [
     chapter("3", [stamp("A60"), stamp("B1"), stamp("A5")]),

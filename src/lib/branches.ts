@@ -37,6 +37,19 @@ export type BranchNode = {
 } & Partial<Point>;
 export type Link = { from: string; to: string; optionId?: string };
 export type Choices = Record<string, string>;
+export type Scope =
+  | { kind: "routes"; ids: string[] }
+  | { kind: "event"; id: string }
+  | { kind: "node"; id: string; optionId?: string }
+  | { kind: "common" | "pending" };
+
+export function scopeFromAttrs(attrs?: { storyScope?: Scope; routeId?: string | null }): Scope {
+  if (attrs?.storyScope) return attrs.storyScope;
+  const id = attrs?.routeId;
+  if (id === "?") return { kind: "pending" };
+  return id ? { kind: "routes", ids: [id] } : { kind: "common" };
+}
+
 export type Named = { id: string; name: string };
 export type Route = Named & { choices: Choices };
 export type Override = {

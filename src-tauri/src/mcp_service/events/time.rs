@@ -167,9 +167,20 @@ fn rendered(n: &Value) -> String {
     reads::render(n, 0, &mut text, &mut vec![], reads::RenderMode::Text);
     text
 }
-fn collect(n: &Value, offset: &mut usize, out: &mut Vec<(usize, Value)>) {
+fn collect<'a>(
+    n: &'a Value,
+    offset: &mut usize,
+    local: Option<&'a Value>,
+    out: &mut Vec<(usize, Value, Option<&'a Value>)>,
+) {
+    let local = n["marks"]
+        .as_array()
+        .and_then(|ms| ms.iter().find(|m| m["type"] == "storyRoute"))
+        .map(|m| &m["attrs"])
+        .or_else(|| n["attrs"]["storyScope"].is_object().then(|| &n["attrs"]))
+        .or(local);
     if n["type"] == "timeAnchor" {
-        out.push((*offset, n["attrs"]["stamp"].clone()));
+        out.push((*offset, n["attrs"]["stamp"].clone(), local));
         return;
     }
     if let Some(children) = n["content"].as_array() {
@@ -177,7 +188,7 @@ fn collect(n: &Value, offset: &mut usize, out: &mut Vec<(usize, Value)>) {
             if i > 0 && reads::separated(ch) {
                 *offset += 1
             }
-            collect(ch, offset, out)
+            collect(ch, offset, local, out)
         }
     } else {
         *offset += rendered(n).chars().count()
@@ -211,8 +222,8 @@ pub(super) fn event_uses(
         let doc = doc::parse(&raw);
         for (block, n) in doc["content"].as_array().into_iter().flatten().enumerate() {
             let mut marks = vec![];
-            collect(n, &mut 0, &mut marks);
-            for (pos, s) in marks {
+            collect(n, &mut 0, None, &mut marks);
+            for (pos, s, _) in marks {
                 let Some(e) = s["eventId"].as_str() else {
                     continue;
                 };
@@ -228,6 +239,43 @@ pub(super) fn event_uses(
         }
     }
     Ok(uses)
+}
+
+// An unprojected scan (e.g. get_changes) needs a common clock and a
+// separate one for each route that has diverged from it. A projected scan
+// carries just the selected route. Never seed a route from a sibling.
+type Streams = BTreeMap<String, State>;
+
+fn update_streams(streams: &mut Streams, routes: Option<&[String]>, mut apply: impl FnMut(&mut State)) {
+    if let Some(routes) = routes {
+        for route in routes {
+            if !streams.contains_key(route) {
+                let shared = streams.get("").cloned().unwrap_or_default();
+                streams.insert(route.clone(), shared);
+            }
+            apply(streams.get_mut(route).unwrap());
+        }
+    } else {
+        for state in streams.values_mut() {
+            apply(state);
+        }
+    }
+}
+
+fn advance(state: &mut State, line: &str, stamp: &Value, now: Option<&Value>) -> bool {
+    if let Some(now) = now {
+        let previous = state.remove(line).map(|slot| slot.now);
+        state.insert(line.into(), Slot { now: now.clone(), previous });
+    } else {
+        if !state.get(line).is_some_and(|v| v.now["anchorId"] == stamp["endOf"]) {
+            return false;
+        }
+        // A restored time can be ended again, with no further fallback.
+        if let Some(now) = state.remove(line).and_then(|slot| slot.previous) {
+            state.insert(line.into(), Slot { now, previous: None });
+        }
+    }
+    true
 }
 
 impl Index {
@@ -248,10 +296,13 @@ impl Index {
             ..Self::default()
         };
         let times = planning::SimultaneousTimes::new(b);
-        let mut state = State::new();
+        let mut streams = Streams::from([(b.route_id.clone().unwrap_or_default(), State::new())]);
         let mut paired = BTreeSet::new();
         // Don't deserialize entire manuscripts just to compute inheritance.
-        let mut stmt=c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"') OR instr(d.content,'\"routeId\"') THEN d.content END FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body' ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
+        let mut stmt = c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"')
+            OR instr(d.content,'\"routeId\"') OR instr(d.content,'\"storyScope\"') THEN d.content END
+            FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body'
+            ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
         let mut rows = stmt.query([]).map_err(err)?;
         while let Some(row) = rows.next().map_err(err)? {
             let id: String = row.get(0).map_err(err)?;
@@ -267,20 +318,22 @@ impl Index {
             if b.route_id.is_none() && !scoped.is_empty() && b.has_route(scoped) {
                 index.review_routes.insert(id.clone(), scoped.into());
             }
-            let separate = b
-                .route_id
-                .as_ref()
-                .is_some_and(|id| !scoped.is_empty() && scoped != id);
+            let route = b.route_id.as_deref().unwrap_or(scoped);
+            let routes = b.time_routes(&doc["attrs"]);
+            let separate = !route.is_empty() && routes.as_ref().is_some_and(|ids| !ids.iter().any(|id| id == route));
             let mode = match field(&doc["attrs"], "timeMode") {
                 "independent" => "independent",
                 "reset" => "reset",
                 _ => "continuous",
             };
-            let outside = if separate || mode != "continuous" {
-                std::mem::take(&mut state)
+            let mut state = if !separate && mode == "continuous" {
+                streams.get(route).or_else(|| streams.get("")).cloned().unwrap_or_default()
             } else {
                 State::new()
             };
+            if mode == "reset" {
+                update_streams(&mut streams, routes.as_deref(), State::clear);
+            }
             let mut chapter = Chapter {
                 initial: state.clone(),
                 mode: mode.into(),
@@ -288,50 +341,35 @@ impl Index {
             };
             for (block, n) in doc["content"].as_array().into_iter().flatten().enumerate() {
                 let mut marks = vec![];
-                collect(n, &mut 0, &mut marks);
-                for (pos, s) in marks {
+                collect(n, &mut 0, None, &mut marks);
+                for (pos, s, local) in marks {
                     let line = field(&s, "timelineId");
                     let key = field(&s, "id");
                     if line.is_empty() || key.is_empty() {
                         continue;
                     }
-                    let old = state.get(line);
-                    if let Some(end) = s["endOf"].as_str() {
-                        if let Some(slot) = old.filter(|v| v.now["anchorId"] == end) {
+                    let local_routes = local.map(|attrs| b.time_routes(attrs));
+                    let paths = local_routes.as_ref().unwrap_or(&routes).as_deref();
+                    let applies = local.is_none() || paths.is_none_or(|ids| ids.iter().any(|id| id == route));
+                    let end = s["endOf"].as_str();
+                    let now = end.is_none().then(|| resolve(b, &times, &s, &id));
+                    let mut matched = applies && advance(&mut state, line, &s, now.as_ref());
+                    if mode != "independent" {
+                        update_streams(&mut streams, paths, |carry| {
+                            matched |= advance(carry, line, &s, now.as_ref());
+                        });
+                    }
+                    if let Some(end) = end {
+                        if matched {
                             index.closed.insert(end.into());
-                            // A restored time can be ended again, with no further fallback.
-                            if let Some(previous) = slot.previous.clone() {
-                                state.insert(
-                                    line.into(),
-                                    Slot {
-                                        now: previous,
-                                        previous: None,
-                                    },
-                                );
-                            } else {
-                                state.remove(line);
-                            }
-                        } else {
+                        } else if applies {
                             index.invalid.insert(key.into());
                         }
-                    } else {
-                        let now = resolve(b, &times, &s, &id);
-                        if s["paired"] == true {
-                            paired.insert(key.to_owned());
-                        }
-                        state.insert(
-                            line.into(),
-                            Slot {
-                                now,
-                                previous: old.map(|v| v.now.clone()),
-                            },
-                        );
+                    } else if s["paired"] == true && matched {
+                        paired.insert(key.to_owned());
                     }
                     chapter.changes.push(((block, pos), s, state.clone()));
                 }
-            }
-            if separate || mode == "independent" {
-                state = outside
             }
             index.chapters.insert(id, chapter);
         }

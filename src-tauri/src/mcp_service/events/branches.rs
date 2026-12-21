@@ -378,6 +378,10 @@ impl Board {
 
     fn project(&mut self, run: &Run, id: Option<&str>) -> Result<()> {
         self.route_id = id.map(str::to_owned);
+        self.route_nodes = run.status.iter()
+            .filter(|(_, status)| **status == engine::Status::Reached)
+            .map(|(node, _)| (node.clone(), run.choices.get(node).cloned().unwrap_or_default()))
+            .collect();
         self.route_events = self
             .events
             .iter()
@@ -419,6 +423,22 @@ impl Board {
     }
     pub(super) fn has_route(&self, id: &str) -> bool {
         self.branches.routes.iter().any(|r| r.id == id)
+    }
+    // None means common. An empty set cannot pass time to any route in this view.
+    pub(super) fn time_routes(&self, attrs: &Value) -> Option<Vec<String>> {
+        let scope = reading::scope(attrs);
+        let id = scope["id"].as_str().unwrap_or_default();
+        match scope["kind"].as_str() {
+            None | Some("common") => None,
+            Some("routes") => Some(scope["ids"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty() && self.route_id.as_ref().is_none_or(|r| r == s))
+                .map(str::to_owned).collect()),
+            Some("node") if self.route_id.is_some() && self.route_nodes.get(id).is_some_and(|choice|
+                scope["optionId"].as_str().is_none_or(|opt| opt == choice)) => None,
+            Some("event") if self.route_id.is_some() && self.get(id).is_some_and(Event::active) => None,
+            _ => Some(vec![]),
+        }
     }
     pub(in crate::mcp_service) fn excluded_memory(&self, id: &str) -> bool {
         self.excluded_memories.contains(id)

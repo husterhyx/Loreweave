@@ -114,6 +114,8 @@ pub(super) struct Board {
     #[serde(skip)]
     route_id: Option<String>,
     #[serde(skip)]
+    route_nodes: BTreeMap<String, String>,
+    #[serde(skip)]
     route_events: BTreeSet<String>,
     #[serde(skip)]
     route_uncertain: BTreeSet<String>,
@@ -151,6 +153,7 @@ impl Default for Board {
             world: Default::default(),
             branches: Default::default(),
             route_id: None,
+            route_nodes: BTreeMap::new(),
             route_events: BTreeSet::new(),
             route_uncertain: BTreeSet::new(),
             skipped_endings: BTreeSet::new(),

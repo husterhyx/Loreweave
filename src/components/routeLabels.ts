@@ -2,6 +2,7 @@ import type { Node } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Board } from "../lib/timeline";
+import { scopeFromAttrs } from "../lib/branches";
 import { scopeDetails, type Scope } from "./PassageTools";
 
 export const routeLabelKey = new PluginKey<DecorationSet>("localRouteLabels");
@@ -13,12 +14,7 @@ function localScope(node: Node): Scope | undefined {
   return mark ? scopeFromAttrs(mark.attrs) : node.attrs.storyScope ?? undefined;
 }
 
-export function scopeFromAttrs(attrs?: { storyScope?: Scope; routeId?: string | null }): Scope {
-  if (attrs?.storyScope) return attrs.storyScope;
-  const id = attrs?.routeId;
-  if (id === "?") return { kind: "pending" };
-  return id ? { kind: "routes", ids: [id] } : { kind: "common" };
-}
+export { scopeFromAttrs } from "../lib/branches";
 
 export function scopeKey(scope: Scope) {
   switch (scope.kind) {

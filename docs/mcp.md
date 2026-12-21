@@ -542,7 +542,8 @@ tool_timeout_sec = 120
 - 省略终点查单点。终点不计入选区，省略终点块时沿用起点块。可传 `time.timelineId` 限制为一条线。
 - `time.segments` 按切换位置分段，`from` 和 `to` 均为 `[块序号, 字符偏移]`。每段 `times` 仅列已指定的线，保留 `sourceDocumentId` 和 `anchorId`。缺失另一条线并不说明时间相同。遇到 `uncertain` 或 `checkAnchors` 请核对原文。
 - 通用正文中的事件锚点会比较适用路线在该时间线上的安排。一致时返回时刻和阶段，但不据此推定角色状态。若时间因路线而异、路线不经过该事件或事件失效，节点保留 `anchorId`、`eventId`，返回 `uncertain: true` 和 `reason`，阻断旧时间的继承。此时 `get_relations` 返回 `timeResolved: false`。可用 `routeId` 复查具体路线。
-- 章节模式为 `continuous`、`reset` 或 `independent`。同一条线先支持一层临时范围。每次切换只保留之前的一个时间，其他线的状态独立。临时范围结束后，恢复的时间可继续跨章继承。在后文用该线当前的 `anchorId` 作为 `endOf` 再次结束，这条线就回到未指定。已失效的起点或重复结束会报错。
+- `continuous` 按正文顺序继承当前剧情路线及通用内容的时间，跳过其他路线的章节和局部锚点。未指定单条路线时只继承通用内容。前文无可继承的时间时，`times` 为空。`reset` 仅清空适用路线的时间，`independent` 不承接也不传递时间。
+- 同一条线支持一层临时范围。每次切换只保留之前的一个时间，其他线的状态独立。临时范围结束后，恢复的时间可继续跨章继承。在后文用该线当前的 `anchorId` 作为 `endOf` 再次结束，这条线就回到未指定。已失效的起点或重复结束会报错。
 - `list_events` 和 `get_timeline` 用 `documentId` 筛选正式事件时，同时匹配原有资料关联和文中明确指向该事件的时间节点。可叠加 `eventId`。同一事件只返回一条，结束标记和仅从上文继承的时间不计入。
 - 命中的节点数 `timeAnchorsCount` 与事件的原文来源数 `sourcesCount` 分开。`get_timeline` 按预算返回 `timeAnchors` 位置，传 `documentId` 时只列本文节点，仅传 `eventId` 时列出各篇节点。普通摘录仍在 `sources`。若 `omittedDetails` 非零，可缩小范围或增大预算重试。
 - `get_context` 保留原有 `maxTokens` 与 `knownDigest`。时间段太多时缩小选区或指定单线。`get_review_context` 的增量复核包含继承和事件时间变化。无法唯一定位的摘录按整篇计算时间依赖。

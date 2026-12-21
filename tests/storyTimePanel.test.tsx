@@ -80,6 +80,45 @@ async function start() {
 }
 const value = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } });
 const parsed = () => parseTime(JSON.stringify(editor.getJSON()));
+it("shows only the previous time on the current route in both the toolbar and sidebar", async () => {
+  const routes = ["stay", "buy", "rush"].map((id) => ({ id, name: id, choices: {} }));
+  vi.mocked(timelineApi.load).mockResolvedValue({ ...board, branches: { ...branches.emptyStory, routes } });
+  const preview = vi.spyOn(branches, "previewRoute").mockImplementation(async (_, route) => ({
+    board: route === "stay" ? { ...board, events: [], excludedEvents: ["event"] } : board,
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  }));
+  const chapter = (id: string, attrs: object, event = false) => ({
+    id, title: id, kind: "body",
+    content: JSON.stringify({ type: "doc", attrs, content: [{ type: "paragraph", content: event
+      ? [{ type: "timeAnchor", attrs: { stamp: { id, timelineId: "a", mode: "day", name: "旅店",
+        eventId: "event", phase: "before", value: "旧时间" } } }]
+      : [{ type: "text", text: "这一夜" }] }] }),
+  }) as ProjectDocument;
+  const docs = [
+    chapter("栈桥", { storyScope: { kind: "routes", ids: ["buy", "rush"] } }, true),
+    chapter("候船室", { routeId: "stay" }),
+    chapter("甲板", { routeId: "buy" }),
+    chapter("共用", {}),
+  ];
+  function Panel({ activeId }: { activeId: string }) {
+    const m = useStoryTime({
+      projectId: "p", activeId, docs, status, navigate: vi.fn(), backup: vi.fn(), prepare: async () => {},
+    });
+    return <><TimeChip model={m} /><TimePanel model={m} /></>;
+  }
+  const { container, rerender } = render(<Panel activeId="候船室" />);
+  await waitFor(() => expect(preview).toHaveBeenCalledWith("p", "stay"));
+  expect(screen.getByText("未指定时间")).toBeTruthy();
+  expect(screen.getByText("未指定")).toBeTruthy();
+  expect(container.textContent).not.toMatch(/当前路线不经过此事件|继承自|结束「/);
+  rerender(<Panel activeId="甲板" />);
+  await waitFor(() => expect(container.querySelector(".story-chip")?.textContent).toContain("第 5 天 · 归家 · 发生前"));
+  expect(container.querySelector(".story-panel")?.textContent).toContain("继承自「栈桥」");
+  rerender(<Panel activeId="共用" />);
+  expect(screen.getByText("未指定时间")).toBeTruthy();
+  expect(container.textContent).toContain("只承接通用章节的时间");
+});
+
 it("switches between shared and named chapters without flashing warnings or stale times", async () => {
   const body = (id: string, routeId: string | null) => ({
     id, title: id, kind: "body",

@@ -406,6 +406,13 @@ export function TimePanel({ model: m }: { model: StoryModel }) {
           ))}
         </select>
       </label>
+      {ch.mode === "continuous" && !!m.board?.branches?.routes.length && (
+        <small>
+          {m.routeId && m.routeId !== "?"
+            ? "沿当前路线承接时间，包含通用章节"
+            : "未指定单条路线时，只承接通用章节的时间"}
+        </small>
+      )}
       {ch.mode !== "continuous" && (
         <small>{ch.mode === "reset" ? "从本篇重新计时，传给后文" : "只在本篇生效，后文承接前篇"}</small>
       )}

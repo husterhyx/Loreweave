@@ -9,6 +9,7 @@ import {
   type Schedule,
 } from "./timeline";
 import type { JSONContent } from "@tiptap/core";
+import { scopeFromAttrs, type Scope } from "./branches";
 
 export const phases = { before: "发生前", during: "进行中", after: "发生后" };
 export const continuity = { continuous: "连续", reset: "重新起始", independent: "独立" };
@@ -88,36 +89,41 @@ export function stampLabel(s: Stamp) {
           : s.value;
 }
 export function parseTime(content: string) {
-  const marks: { stamp: Stamp; pos: number }[] = [];
+  const marks: { stamp: Stamp; pos: number; scope?: Scope }[] = [];
   let mode: Mode = "continuous";
   let routeId = "";
+  let scope: Scope = { kind: "common" };
   const localRoutes = new Set<string>();
-  if (content.includes('"timeAnchor"') || content.includes('"timeMode"') || content.includes('"routeId"')) {
+  if (/"(timeAnchor|timeMode|routeId|storyScope)"/.test(content)) {
     try {
       const root = JSON.parse(content) as JSONContent;
-      routeId=root.attrs?.routeId??"";
+      scope = scopeFromAttrs(root.attrs);
+      routeId = root.attrs?.routeId ?? "";
       if (root.attrs?.timeMode === "reset" || root.attrs?.timeMode === "independent")
         mode = root.attrs.timeMode;
       // ProseMirror positions use UTF-16 code units and two boundaries per container.
-      function visit(n: JSONContent, pos: number): number {
+      function visit(n: JSONContent, pos: number, local?: Scope): number {
+        if (n.type !== "doc" && n.attrs?.storyScope) local = scopeFromAttrs(n.attrs);
         for (const mark of n.marks ?? []) {
           // An empty ID explicitly selects the shared route inside a scoped chapter.
-          if (mark.type === "storyRoute" && typeof mark.attrs?.routeId === "string")
-            localRoutes.add(mark.attrs.routeId);
+          if (mark.type === "storyRoute") {
+            local = scopeFromAttrs(mark.attrs);
+            localRoutes.add(mark.attrs?.routeId ?? "");
+          }
         }
         if (n.type === "text") return pos + (n.text?.length ?? 0);
         if (n.type === "timeAnchor" && typeof n.attrs?.stamp?.timelineId === "string" && n.attrs.stamp.id)
-          marks.push({ pos, stamp: n.attrs.stamp });
+          marks.push({ pos, stamp: n.attrs.stamp, scope: local });
         if (["image", "timeAnchor", "storyCue", "flagToken", "hardBreak", "horizontalRule"].includes(n.type ?? ""))
           return pos + 1;
-        return (n.content ?? []).reduce((p, c) => visit(c, p), pos + 1) + 1;
+        return (n.content ?? []).reduce((p, c) => visit(c, p, local), pos + 1) + 1;
       }
       visit(root, -1);
     } catch {
       /* Plain legacy text has no markers. */
     }
   }
-  return { mode, marks, routeId, localRoutes };
+  return { mode, marks, routeId, scope, localRoutes };
 }
 const cache = new WeakMap<Body, ReturnType<typeof parseTime>>();
 export function bodyTime(doc: Body) {
@@ -131,8 +137,8 @@ export type RouteStatus = "ready" | "loading" | "unresolved";
 export function timeInputs<T extends Body>() {
   let previous: T[] = [], stable: T[] = [];
   const key = (doc: T) => {
-    const { mode, routeId, marks, localRoutes } = bodyTime(doc);
-    return JSON.stringify([mode, routeId, marks, [...localRoutes]]);
+    const { mode, routeId, scope, marks, localRoutes } = bodyTime(doc);
+    return JSON.stringify([mode, routeId, scope, marks, [...localRoutes]]);
   };
   return (docs: T[]) => {
     if (docs.length !== previous.length || docs.some((d, i) => {
@@ -144,21 +150,53 @@ export function timeInputs<T extends Body>() {
   };
 }
 
+// A named view follows that route and shared chapters. The unprojected
+// index keeps distinct clocks for named chapters, seeded by common time.
+function timeRoutes(scope: Scope, board?: Board): string[] | undefined {
+  if (scope.kind === "common") return undefined;
+  if (scope.kind === "routes") return scope.ids;
+  const route = board?.projectedRoute;
+  if (!route || route === "?") return [];
+  if (scope.kind === "event" && board.events.some(e => e.id === scope.id && e.progress !== "discarded")) return [route];
+  if (scope.kind === "node" && board.projectedNodes?.status[scope.id] === "reached" &&
+    (!scope.optionId || board.projectedNodes.choices[scope.id] === scope.optionId)) return [route];
+  return [];
+}
+
+function advance(state: Times, point: Point) {
+  const { timelineId: line, endOf } = point.stamp;
+  const last = state.get(line);
+  const next = new Map(state);
+  if (!endOf) next.set(line, { point, previous: last?.point });
+  else if (last?.point.stamp.id === endOf) {
+    if (last.previous) next.set(line, { point: last.previous });
+    else next.delete(line);
+  }
+  return next;
+}
+
 export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus = "ready") {
   const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
   const events = new Map(board?.events.map((e) => [e.id, e]));
   const chapters = new Map<string, Chapter>();
   const paired: Point[] = [];
-  let state: Times = new Map();
+  const view = board?.projectedRoute;
+  const streams = new Map<string, Times>([[view ?? "", new Map()]]);
+  const inherited = (id: string) => streams.get(id) ?? streams.get("")!;
+  const targets = (ids?: string[]) => !ids ? streams.keys() : view === undefined ? ids : ids.filter(id => id === view);
   for (const doc of docs) {
-    const parsed = bodyTime(doc);
-    const { mode, marks } = parsed;
-    const separate=board?.projectedRoute&&parsed.routeId&&board.projectedRoute!==parsed.routeId;
-    const outside = state;
-    if (separate||mode !== "continuous") state = new Map();
+    const { mode, marks, scope, routeId } = bodyTime(doc);
+    const routes = timeRoutes(scope, board);
+    const route = view ?? routeId;
+    const separate = !!route && !!routes && !routes.includes(route);
+    let state: Times = mode === "continuous" && !separate ? inherited(route) : new Map();
+    if (mode === "reset") for (const id of targets(routes)) streams.set(id, new Map());
     const chapter: Chapter = { initial: state, points: [], states: [], mode };
     chapters.set(doc.id, chapter);
-    for (const { pos, stamp: s } of marks) {
+    for (const { pos, stamp: s, scope: local } of marks) {
+      const paths = local ? timeRoutes(local, board) : routes;
+      const onRoute = !paths || paths.includes(route);
+      const applies = !local || onRoute;
       const line = s.timelineId, clock = clocks.get(line);
       const p: Point = {
         stamp: s,
@@ -169,18 +207,12 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
         label: stampLabel(s),
       };
       const last = state.get(line);
-      state = new Map(state);
       if (s.endOf) {
-        if (last?.point.stamp.id !== s.endOf) {
-          p.warning = "未找到当前对应的开始节点，可能已切换时间或范围交叉";
-        } else {
-          last.point.closedBy = p;
+        if (applies && last?.point.stamp.id === s.endOf) {
+          // A branch may end a common range without closing it on other paths.
+          if (onRoute || last.point.docId === doc.id) last.point.closedBy = p;
           p.label = last.previous ? "结束范围 · 恢复" + last.previous.label : "结束范围 · 回到未指定";
-          // The temporary range consumed its one fallback. The restored time
-          // remains active and may itself be ended, returning to unspecified.
-          if (last.previous) state.set(line, { point: last.previous });
-          else state.delete(line);
-        }
+        } else if (applies) p.warning = "未找到当前对应的开始节点，可能已切换时间或范围交叉";
       } else {
         // Keep every marker in the chapter, including ones whose event is
         // absent from the current projection. Each one replaces the old time.
@@ -200,14 +232,20 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
           p.warning = "时间表达已改变，请核对";
         if (p.warning && s.eventId) p.label = p.warning;
         else if (s.detail && (!s.eventId || routeStatus !== "loading")) p.label += " · " + s.detail;
-        if (s.paired) paired.push(p);
-        // A switch remembers exactly one value, not an implicit stack of all earlier starts.
-        state.set(line, { point: p, previous: last?.point });
+        if (s.paired && applies) paired.push(p);
+      }
+      // Keep every marker editable, even when it doesn't advance this view.
+      const before = state;
+      if (applies) state = advance(before, p);
+      if (mode !== "independent") {
+        for (const id of targets(paths)) {
+          const carry = inherited(id);
+          streams.set(id, applies && carry === before ? state : advance(carry, p));
+        }
       }
       chapter.points.push(p);
       chapter.states.push(state);
     }
-    if (separate||mode === "independent") state = outside;
   }
   for (const p of paired) if (!p.closedBy) p.warning = p.warning ?? "缺少配对结束节点，请检查范围";
   return chapters;

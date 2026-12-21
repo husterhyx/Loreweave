@@ -93,12 +93,24 @@ try {
 
 Invoke-TestInstaller $setup
 Assert-Installation $version
-if ((Get-FileHash $binary).Hash -ne (Get-FileHash "$release/loreweave.exe").Hash) {
-    throw 'Installed executable differs from the build'
+# Tauri patches the bundle type while building NSIS, then restores the original
+# EXE on disk. Reproduce that one change in memory and verify every other byte.
+$expectedBytes = [IO.File]::ReadAllBytes("$release/loreweave.exe")
+$marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+$text = [Text.Encoding]::Latin1.GetString($expectedBytes)
+$offset = $text.IndexOf($marker, [StringComparison]::Ordinal)
+if ($offset -lt 0 -or $offset -ne $text.LastIndexOf($marker, [StringComparison]::Ordinal)) {
+    throw 'Expected exactly one Tauri bundle marker. Check the pinned CLI before releasing.'
+}
+[Text.Encoding]::ASCII.GetBytes('NSS').CopyTo($expectedBytes, $offset + $marker.Length - 3)
+$expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expectedBytes))
+if ((Get-FileHash $binary).Hash -ne $expectedHash) {
+    throw 'Installed executable differs from the expected NSIS payload'
 }
 Set-Content -LiteralPath "$help/project.json" -Value 'damaged'
 Invoke-TestInstaller $setup
 Assert-Installation $version
+if ((Get-FileHash $binary).Hash -ne $expectedHash) { throw 'Repair changed the executable' }
 if ((Get-FileHash "$help/project.json").Hash -ne (Get-FileHash 'src-tauri/resources/help-project/project.json').Hash) {
     throw 'Repair did not restore bundled help'
 }

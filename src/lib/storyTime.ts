@@ -126,6 +126,24 @@ export function bodyTime(doc: Body) {
   return parsed;
 }
 export type RouteStatus = "ready" | "loading" | "unresolved";
+// For time projection only. Ordinary text after the last anchor is irrelevant,
+// but the position of each anchor, chapter order and local routes are not.
+export function timeInputs<T extends Body>() {
+  let previous: T[] = [], stable: T[] = [];
+  const key = (doc: T) => {
+    const { mode, routeId, marks, localRoutes } = bodyTime(doc);
+    return JSON.stringify([mode, routeId, marks, [...localRoutes]]);
+  };
+  return (docs: T[]) => {
+    if (docs.length !== previous.length || docs.some((d, i) => {
+      const old = previous[i];
+      return d !== old && (d.id !== old.id || d.title !== old.title || key(d) !== key(old));
+    })) stable = docs;
+    previous = docs;
+    return stable;
+  };
+}
+
 export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus = "ready") {
   const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
   const events = new Map(board?.events.map((e) => [e.id, e]));

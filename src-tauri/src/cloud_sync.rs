@@ -68,6 +68,12 @@ pub fn install_journal(c: &Connection) -> Result<()> {
     }
 }
 fn install_journal_inner(c: &Connection) -> Result<()> {
+    // Reopening a migrated project should not open the replica database or
+    // request a write lock just to INSERT OR IGNORE its existing device row.
+    if c.query_row("SELECT count(*) FROM sqlite_master WHERE (type='trigger' AND name='sync_documents_insert') OR (type='table' AND name IN ('sync_context','sync_journal'))",[],|r|r.get::<_,i64>(0)).map_err(err)? == 3
+        && c.query_row("SELECT EXISTS(SELECT 1 FROM sync_context WHERE id=1)",[],|r|r.get::<_,bool>(0)).map_err(err)? {
+        return Ok(());
+    }
     let s = store()?;
     let device = s.meta("device")?.unwrap();
     c.execute_batch(include_str!("../migrations/007_sync_journal.sql"))
@@ -983,7 +989,7 @@ pub fn exercise_local_replica() {
     assert!(!s.accept(&remote, false).unwrap());
     // Image payloads contain stable IDs, not the absolute local asset path.
     let image =
-        project_store::import_image_bytes(p.id.clone(), vec![1, 2, 3], "png".into()).unwrap();
+        project_store::import_image_bytes(p.id.clone(), include_bytes!("../icons/32x32.png").to_vec(), "png".into()).unwrap();
     doc.content=json!({"type":"doc","content":[{"type":"image","attrs":{"assetId":image.id,"src":image.path}}]}).to_string();
     project_store::save_document(p.id.clone(), doc).unwrap();
     collect().unwrap();

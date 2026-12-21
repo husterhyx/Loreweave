@@ -1,6 +1,6 @@
 [package]
 name = "loreweave"
-version = "1.13.0"
+version = "1.14.0"
 description = "A local-first rich-text editor for story creation"
 authors = ["Loreweave"]
 edition = "2021"
@@ -31,6 +31,9 @@ tokio-util = "0.7"
 axum = "0.8"
 sha2 = "0.10"
 fs2 = "0.4"
+tempfile = "3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+heifer = { version = "1.7", default-features = false, features = ["avif"] }
 
 [dev-dependencies]
 toml = "1.1"

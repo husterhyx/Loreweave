@@ -627,9 +627,10 @@ fn exercise_review_deletions(id: &str) {
         super::super::restore_from_ui(removed["operationId"].as_str().unwrap(), false).unwrap();
         assert_eq!(stored(), checked);
         match dir {
-            Some(folder) => store::delete_directory(id.into(), folder).unwrap(),
-            None => store::delete_document(id.into(), doc.id).unwrap(),
-        }
+            Some(folder) => store::delete_directory(id.into(), folder, "临时目录".into(),
+                std::collections::HashMap::from([(doc.id,doc.revision)])).unwrap(),
+            None => store::delete_document(id.into(), doc.id, doc.revision).unwrap(),
+        };
         assert_eq!(stored(), original);
         assert_eq!(revision(), baseline);
     }

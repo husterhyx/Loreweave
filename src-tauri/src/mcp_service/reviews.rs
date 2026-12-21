@@ -787,6 +787,8 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         .map(|x| (&x.document_id, x))
         .collect();
     let mut full_keys = Vec::new();
+    let checked: BTreeSet<_> = b.checks.iter().filter(|x| x.check == check && x.excerpt == selection)
+        .map(|x| x.document_id.as_str()).collect();
     for id in ids {
         if !visible && !query.is_empty() {
             let s = index.source(&id)?;
@@ -797,10 +799,7 @@ pub(super) fn read(c: &Connection, a: &Value, name: &str) -> Result<Value> {
         let scope = index.for_document(&id)?;
         let signature = scope.scoped_signature(&b, &id, &selection)?;
         let state = match checks.get(&id) {
-            None if b
-                .checks
-                .iter()
-                .any(|x| x.document_id == id && x.check == check && x.excerpt == selection) =>
+            None if checked.contains(id.as_str()) =>
             {
                 "recheck"
             }

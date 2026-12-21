@@ -75,7 +75,7 @@ pub(in crate::mcp_service) fn prior_issue_keys(
         .sources
         .iter()
         .map(|s| s.document_id.as_str())
-        .chain(linked_docs.into_iter());
+        .chain(linked_docs);
     let keys = legacy_ids(&event.id, docs).collect();
     Ok(keys)
 }
@@ -377,8 +377,8 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
                     })
                 };
             current_event = event.map(|e| e.id.as_str());
-            if event_id.is_some() && event.is_none() {
-                lane["status"] = json!(if run.events.get(event_id.unwrap()) == Some(&Blocked) {
+            if let (Some(id), None) = (event_id, event) {
+                lane["status"] = json!(if run.events.get(id) == Some(&Blocked) {
                     "skipped"
                 } else {
                     "unknown"

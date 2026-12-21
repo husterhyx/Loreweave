@@ -16,7 +16,7 @@ pub(super) fn exercise(id: &str, operation: &impl Fn(&str, Value) -> Value) {
     };
     assert_eq!(read()["hasCover"], false);
     let mut desktop_doc = document(id, doc.as_str().unwrap()).unwrap();
-    let image = store::import_image_bytes(id.into(), vec![5, 4, 3, 2], "png".into()).unwrap();
+    let image = store::import_image_bytes(id.into(), include_bytes!("../../icons/64x64.png").to_vec(), "png".into()).unwrap();
     let profile = desktop_doc.setting.as_mut().unwrap();
     profile.cover_asset_id = Some(image.id.clone());
     profile.attributes[0].show_on_hover = true;

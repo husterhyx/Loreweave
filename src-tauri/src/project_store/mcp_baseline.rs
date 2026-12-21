@@ -230,6 +230,32 @@ fn benchmark_lookup() {
         let value = mcp_service::execute("read_document", &args).unwrap();
         assert_eq!(value["id"], "doc-0999");
     });
+    // Synthetic data only. The benchmark runner counts tokens in memory and
+    // prints aggregate measurements, never request or response text.
+    let mut calls = Vec::new();
+    let mut timed = |name, input: &serde_json::Value| {
+        let start = std::time::Instant::now();
+        let result = mcp_service::execute(name, input).unwrap();
+        let us = start.elapsed().as_micros();
+        calls.push(json!({"name":name,"input":input,"output":result,"us":us}));
+        result
+    };
+    let review = json!({"projectId":ID,"changedOnly":true,"maxTokens":500});
+    let first = timed("get_review_context", &review);
+    let repeat = json!({"knownDigest":first["digest"],"projectId":ID,"changedOnly":true,"maxTokens":500});
+    timed("read_document", &args);
+    assert_eq!(timed("get_review_context", &repeat)["unchanged"], true);
+    db.execute("UPDATE documents SET content='风雪渐歇' WHERE id='doc-0999'", []).unwrap();
+    let changed = timed("get_review_context", &repeat);
+    assert_ne!(changed["resultDigest"], first["resultDigest"]);
+    let repeat = json!({"knownDigest":changed["digest"],"projectId":ID,"changedOnly":true,"maxTokens":500});
+    assert_eq!(timed("get_review_context", &repeat)["unchanged"], true);
+    println!("MCP_WORKFLOW={}", json!(calls));
+    let review_repeat = measure(&|| {
+        let result = mcp_service::execute("get_review_context", &repeat).unwrap();
+        assert_eq!(result["unchanged"], true);
+        assert_eq!(result["resultDigest"], changed["resultDigest"]);
+    });
     let context = measure(&|| {
         let value = mcp_service::execute(
             "get_context",
@@ -240,6 +266,6 @@ fn benchmark_lookup() {
     });
     println!(
         "\nMCP_TIMING={}",
-        json!({"legacy_scan":scan,"single":single,"context":context})
+        json!({"legacy_scan":scan,"single":single,"context":context,"review_repeat":review_repeat})
     );
 }

@@ -6,7 +6,7 @@ export let localWriteGeneration = 0;
 export const hasLocalWrites = () => writes.size > 0;
 export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
 export function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const mutating = /^(create_|save_timeline|save_review|save_library|save_document|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
+  const mutating = /^(create_|save_timeline|save_review|save_library|save_document|save_recovery_|promote_recovery_|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
   const promise = tauriInvoke<T>(command, args);
   if (mutating) {
     localWriteGeneration++;
@@ -25,6 +25,7 @@ export type Project = { id: string; name: string };
 export type Backlink = { id: string; title: string; kind: DocumentKind; icon: string; iconColor: string };
 export type DocumentKind = "setting" | "body" | "note" | "flag";
 export type ProjectDocument = {
+  recovery?: { kind: DocumentKind; sourceDocumentId: string; detached: boolean; missingImages: number };
   id: string;
   title: string;
   kind: DocumentKind;
@@ -36,6 +37,14 @@ export type ProjectDocument = {
   updatedAt: string;
   revision?: string;
   setting?: SettingProfile;
+};
+export type Deletion = { removedIds: string[]; updated: ProjectDocument[] };
+export type SavedDocument = ProjectDocument & {
+  renamedLinks?: (ProjectDocument & { previousRevision: string })[];
+};
+export type PlacementChange = Pick<ProjectDocument, "id" | "directoryId" | "sortOrder"> & {
+  previousRevision: string;
+  revision: string;
 };
 export type ProjectDirectory = {
   id: string;
@@ -56,22 +65,35 @@ export const projectApi = {
   createAutoBackup: (projectId: string, keepCount: number) => invoke<string>("create_auto_backup", { projectId, keepCount }),
   importProject: (sourcePath: string) => invoke<Project>("import_project", { sourcePath }),
   importLocalImage: (projectId: string, sourcePath: string) => invoke<ImageAsset>("import_local_image", { projectId, sourcePath }),
+  copyProjectImage: (projectId: string, sourceProjectId: string, assetId: string) =>
+    invoke<ImageAsset>("copy_project_image", { projectId, sourceProjectId, assetId }),
   importImageBytes: (projectId: string, bytes: number[], extension: string) => invoke<ImageAsset>("import_image_bytes", { projectId, bytes, extension }),
   listImageAssets: (projectId: string) => invoke<ImageAsset[]>("list_image_assets", { projectId }),
   importRemoteImage: (projectId: string, url: string) => invoke<ImageAsset>("import_remote_image", { projectId, url }),
   renameProject: (projectId: string, name: string) => invoke<Project>("rename_project", { projectId, name }),
   deleteProject: (projectId: string) => invoke<void>("delete_project", { projectId }),
+  listRecoveryDrafts: (projectId: string) => invoke<ProjectDocument[]>("list_recovery_drafts", { projectId }),
+  createRecoveryCopy: (projectId: string, document: ProjectDocument, at = 0) =>
+    invoke<string>("create_recovery_copy", { projectId, document, at, origin: document.recovery }),
+  saveRecoveryDraft: (projectId: string, document: ProjectDocument) =>
+    invoke<SavedDocument>("save_recovery_draft", { projectId, document }),
+  promoteRecoveryDraft: (projectId: string, documentId: string, expectedRevision: string, plain: boolean,
+    profile?: { title: string; setting: SettingProfile; typeColor?: TypeColor }) =>
+    invoke<ProjectDocument>("promote_recovery_draft", { projectId, documentId, expectedRevision, plain, profile }),
+  deleteRecoveryDraft: (projectId: string, documentId: string, expectedRevision: string) =>
+    invoke<Deletion>("delete_recovery_draft", { projectId, documentId, expectedRevision }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
+  readDocument: (projectId: string, documentId: string) => invoke<ProjectDocument | null>("read_project_document", { projectId, documentId }),
   listDirectories: (projectId: string) => invoke<ProjectDirectory[]>("list_directories", { projectId }),
   listSettingTypeColors: (projectId: string) => invoke<Record<string, TypeColor>>("list_setting_type_colors", { projectId }),
-  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null, setting?: SettingProfile, typeColor?: TypeColor) => invoke<ProjectDocument>("create_document_with_profile", { projectId, title, kind, directoryId, setting, typeColor }),
+  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null, setting?: SettingProfile, typeColor?: TypeColor, initialContent?: string) => invoke<ProjectDocument>("create_document_with_profile", { projectId, title, kind, directoryId, setting, typeColor, initialContent }),
   createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
   renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
-  saveDocument: (projectId: string, document: ProjectDocument, typeColor?: TypeColor) => invoke<ProjectDocument>("save_document_versioned", { projectId, document, typeColor }),
-  deleteDocument: (projectId: string, documentId: string) => invoke<void>("delete_document", { projectId, documentId }),
-  deleteDirectory: (projectId: string, directoryId: string) => invoke<void>("delete_directory", { projectId, directoryId }),
-  reorderDocuments: (projectId: string, kind: DocumentKind, directoryId: string | null, documentIds: string[]) => invoke<void>("reorder_documents", { projectId, kind, directoryId, documentIds }),
-  moveDocument: (projectId: string, documentId: string, directoryId: string | null) => invoke<void>("move_document", { projectId, documentId, directoryId }),
+  saveDocument: (projectId: string, document: ProjectDocument, typeColor?: TypeColor) => invoke<SavedDocument>("save_document_versioned", { projectId, document, typeColor }),
+  deleteDocument: (projectId: string, documentId: string, expectedRevision: string) => invoke<Deletion>("delete_document", { projectId, documentId, expectedRevision }),
+  deleteDirectory: (projectId: string, directoryId: string, expectedTitle: string, expectedRevisions: Record<string, string>) => invoke<Deletion>("delete_directory", { projectId, directoryId, expectedTitle, expectedRevisions }),
+  reorderDocuments: (projectId: string, kind: DocumentKind, directoryId: string | null, documentIds: string[], expectedRevisions: Record<string, string>) => invoke<PlacementChange[]>("reorder_documents", { projectId, kind, directoryId, documentIds, expectedRevisions }),
+  moveDocument: (projectId: string, documentId: string, directoryId: string | null, expectedRevision: string) => invoke<PlacementChange[]>("move_document", { projectId, documentId, directoryId, expectedRevision }),
   reorderDirectories: (projectId: string, kind: DocumentKind, directoryIds: string[]) => invoke<void>("reorder_directories", { projectId, kind, directoryIds }),
   listBacklinks: (projectId: string, targetDocumentId: string) => invoke<Backlink[]>("list_backlinks", { projectId, targetDocumentId }),
 };

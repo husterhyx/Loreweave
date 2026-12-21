@@ -26,6 +26,7 @@ import {
   eventTime,
   validValue,
   storyTime,
+  timeInputs,
   timesAt,
   timeIndex,
   type Stamp,
@@ -107,8 +108,10 @@ export function useStoryTime({
       window.removeEventListener("loreweave-timeline-changed", changed);
     };
   }, [refresh]);
-  const baseChapters = useMemo(() => storyTime(docs, board), [docs, board]);
-  const { routes, loading } = useBodyRoutes(projectId, board, docs, activeId);
+  const selectTime = useMemo(() => timeInputs<ProjectDocument>(), [projectId]);
+  const timelineDocs = useMemo(() => selectTime(docs), [selectTime, docs]);
+  const baseChapters = useMemo(() => storyTime(timelineDocs, board), [timelineDocs, board]);
+  const { routes, loading } = useBodyRoutes(projectId, board, timelineDocs, activeId);
   const active = docs.find((doc) => doc.id === activeId);
   // Read both values from the same editor snapshot, never the previous
   // document's last cursor while the new editor is being attached.
@@ -127,8 +130,8 @@ export function useStoryTime({
   const chapters = useMemo(() => {
     if (projected) return projected.chapters;
     if (routeStatus === "ready" || !board) return baseChapters;
-    return storyTime(docs, { ...board, projectedRoute: routeId }, routeStatus);
-  }, [projected, routeStatus, routeId, docs, board, baseChapters]);
+    return storyTime(timelineDocs, { ...board, projectedRoute: routeId }, routeStatus);
+  }, [projected, routeStatus, routeId, timelineDocs, board, baseChapters]);
   const chapter = activeId ? chapters.get(activeId) : undefined;
   const used = useMemo(() => [...chapters.values()].some((c) => c.points.length), [chapters]);
   const impact = useRef(new Map<string, string>());

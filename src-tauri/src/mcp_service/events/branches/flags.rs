@@ -308,7 +308,7 @@ pub(super) fn evaluate(tree: &Value, hits: &[&Hit], route: &str, incomplete: boo
                 for k in ids {
                     if opened.contains_key(k) {
                         matched.push(k.clone())
-                    } else if !defs.get(k.as_str()).is_some_and(|p| !on_route(p, route)) {
+                    } else if defs.get(k.as_str()).is_none_or(|p| on_route(p, route)) {
                         problem = Some("对应的铺垫尚未出现或已失效");
                     }
                 }

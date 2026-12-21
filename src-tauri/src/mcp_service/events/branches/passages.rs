@@ -611,6 +611,52 @@ pub(in crate::mcp_service) fn check_jumps(
     Ok(())
 }
 
+// Called in the publication transaction so forward jumps see the new chapter
+// at its actual reading position. Use the same scope and option rules as MCP.
+pub(crate) fn validate_recovered(
+    c: &Connection,
+    docs: &[store::Document],
+    did: &str,
+    kind: &str,
+    tree: &Value,
+) -> Result<()> {
+    fn check(b: &Board, did: &str, n: &Value, ops: &mut Vec<Value>) -> Result<()> {
+        let a = &n["attrs"];
+        for field in ["storyScope", "routeId"] {
+            if !a[field].is_null() {
+                Mark::parse(b, &a[field])?;
+            }
+        }
+        if n["type"] == "storyCue" && a["kind"] == "choice" {
+            let mut cue = n.clone();
+            configure(b, did, &json!({}), &mut cue)?;
+            ops.push(json!({"cueId":a["id"],"jumps":a["jumps"]}));
+        }
+        if n["type"] == "timeAnchor" {
+            let stamp = &a["stamp"];
+            if !b.clocks.iter().any(|t| stamp["timelineId"] == t.id)
+                || stamp["eventId"].as_str().is_some_and(|id| {
+                    !b.events.iter().any(|e| e.active() && e.id == id)
+                })
+            {
+                return invalid("时间锚点关联的时间线或事件已失效");
+            }
+        }
+        for child in ["marks", "content"].iter().flat_map(|k| n[*k].as_array()).flatten() {
+            check(b, did, child, ops)?;
+        }
+        Ok(())
+    }
+    flags::validate(c, docs, did, kind, tree)?;
+    let mut ops = vec![];
+    let board = Board::load(c)?;
+    check(&board, did, tree, &mut ops)?;
+    if time::contains(tree) {
+        time::Index::load(c, &board)?.check_recovered_ranges(did)?;
+    }
+    check_jumps(c, did, &Value::Array(ops), &Value::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -176,7 +176,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     origin = initial.events.find((e) => e.id === (stamp?.eventId || r.event));
   const initialLine = r.line || stamp?.timelineId || origin?.timelineId || b.clocks[0].id;
   const [line, setLine] = useState(initialLine),
-    [focus, center] = useState(r.focus || "");
+    [requestedFocus, center] = useState<string | undefined>(r.focus);
   const [tab, setTab] = useState<Request["tab"]>(
     r.tab || (!initial.events.some((e) => e.changes) && !w.initial.length ? "list" : "graph"),
   );
@@ -298,6 +298,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
       prev: prev?.fact,
     };
   });
+  const matchingIds = nodeType ? new Set(docs.filter(d => d.setting?.base === nodeType).map(d => d.id)) : null;
   const matches = (row: RecordAt) => {
     const f = row.fact;
     return (
@@ -307,11 +308,14 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           .toLowerCase()
           .includes(filter.toLowerCase())) &&
       (!kind || kind === f.kind || kind === "=" + keyFor(f)) &&
-      (!nodeType || docs.some((d) => applies(f, d.id) && d.setting?.base === nodeType)) &&
+      (!matchingIds || matchingIds.has(f.subject) || (f.kind === "relation" && matchingIds.has(f.target || ""))) &&
       (!plot || row.event?.plotIds?.includes(plot))
     );
   };
   const eligible = records.filter((row) => matches(row) && (!compare || !onlyDiff || row.delta));
+  const graphFacts = tab === "graph" ? eligible.filter(row=>row.fact.kind==="relation") : [];
+  const automatic = requestedFocus == null && graphFacts.length > 120;
+  const focus = requestedFocus ?? (automatic ? graphFacts[0].fact.subject : "");
   const visible = new Set([focus]);
   for (let i = 0; focus && i < depth; i++) {
     const next = eligible.filter(
@@ -816,9 +820,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 </select>
               )}
               {tab === "graph" && focus && (
-                <button onClick={() => expand(depth === 1 ? 2 : 1)}>
-                  {depth === 1 ? "展开两层" : "仅看一层"}
-                </button>
+                <select aria-label="关系层数" value={depth} onChange={e=>expand(Number(e.target.value))}>
+                  <option value="1">直接关系</option><option value="2">展开两层</option><option value="3">展开三层</option>
+                </select>
               )}
               {tab === "graph" && (
                 <button
@@ -867,7 +871,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 place={place}
               />
               <div className="rw-foot">
-                <span>{edges.length} 条关系</span>
+                <span>{automatic && "自动聚焦 · "}{focus ? edges.length+" / "+graphFacts.length : edges.length} 条关系</span>
+                {focus && <button onClick={()=>{center("");pick("");expand(1)}}>查看全部关系</button>}
+                {!focus && graphFacts.length > 120 && <button onClick={()=>center(undefined)}>自动聚焦</button>}
                 {compare && (
                   <>
                     <span data-delta="新增">新增</span>

@@ -8,6 +8,7 @@ pub(in crate::mcp_service) mod passages;
 mod reading;
 pub(in crate::mcp_service) use reading::visible_chapters;
 pub(crate) mod flags;
+pub(crate) use passages::validate_recovered;
 use engine::{Graph, Run};
 #[cfg(test)]
 pub(super) mod acceptance;

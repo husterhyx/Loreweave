@@ -27,8 +27,9 @@ function editorProps(): ComponentProps<typeof RichEditor> {
     referenceTargets: [],
     linkTargets: [],
     flagPreviewTargets: [],
-    imageInsertRequest: null,
-    onImageInserted: vi.fn(),
+    projectId: "project",
+    imagePickerRef: { current: null },
+    onClipboardImages: async () => null,
     onImageFiles: async () => [],
     onImageUrls: async () => [],
     flagFocusRequest: null,
@@ -61,6 +62,412 @@ it("applies incoming cloud content to the open document without generating a loc
   );
   expect(view.container.querySelector(".tiptap")?.textContent).toContain("云端新内容");
   expect(onChange).not.toHaveBeenCalled();
+});
+
+function delayedImages(overrides: Partial<ComponentProps<typeof RichEditor>> = {}) {
+  const loads: ((images: projectApi.ImportedImage[]) => void)[] = [];
+  const load = () => new Promise<projectApi.ImportedImage[]>(resolve => loads.push(resolve));
+  const props = { ...editorProps(), content: content("ABCXYZ"), onImageFiles: load, onImageUrls: load,
+    onImageCancelled: vi.fn(), ...overrides };
+  const ui = render(<RichEditor {...props} />);
+  const editor = ui.container.querySelector<HTMLElement & { editor: import("@tiptap/core").Editor }>(".tiptap")!.editor;
+  editor.view.setProps({ handleScrollToSelection: () => true });
+  const select = (from: number, to = from) => act(() => { editor.commands.setTextSelection({ from, to }); });
+  function paste(kind: "file" | "url" | "drop" = "file", dropPos = 4) {
+    const transfer = {
+      files: kind === "url" ? [] : [new File(["x"], "x.png", { type: "image/png" })],
+      getData: (type: string) => type === "text/uri-list" ? "https://example.org/x.png" : "",
+    };
+    const index = loads.length;
+    if (kind === "drop") {
+      vi.spyOn(editor.view, "posAtCoords").mockReturnValue({ pos: dropPos, inside: 0 });
+      fireEvent.drop(editor.view.dom, { dataTransfer: transfer });
+    } else {
+      fireEvent.paste(editor.view.dom, { clipboardData: transfer });
+    }
+    expect(loads).toHaveLength(index + 1);
+    return (...ids: string[]) => act(async () => {
+      loads[index](ids.map(id => ({ src: "asset://" + id, assetId: id, title: id })));
+    });
+  }
+  const images = () => editor.getJSON().content!.filter(n => n.type === "image").map(n => n.attrs!.assetId);
+  return { editor, props, ui, paste, select, images };
+}
+
+function clipboardEditor() {
+  const onImageFiles = vi.fn(async () => []);
+  const onImageUrls = vi.fn(async (_urls: string[]) => []);
+  const { editor } = delayedImages({ content: "<p></p>", onImageFiles, onImageUrls });
+  function pasteData(values: Record<string, string>, files: File[] = []) {
+    fireEvent.paste(editor.view.dom, { clipboardData: {
+      files, types: Object.keys(values), getData: (type: string) => values[type] ?? "",
+    } });
+  }
+  return { editor, pasteData, onImageFiles, onImageUrls };
+}
+
+it.each([
+  ["asset://localhost/book/p.png", "local"],
+  ["https://asset.localhost/book/p.png", "windows"],
+  ["https://example.org/p.png", null],
+])("round-trips internal rich text and repeated images with %s", (src, assetId) => {
+  const { editor, pasteData, onImageFiles, onImageUrls } = clipboardEditor();
+  const photo = { type: "image", attrs: { src, assetId, width: 43, alignment: "right", title: "灯塔", alt: "插图" } };
+  const original = editor.schema.nodeFromJSON({ type: "doc", content: [
+    { type: "paragraph", content: [{ type: "text", marks: [{ type: "bold" }], text: "第一段" }] },
+    photo, photo, { type: "paragraph", content: [{ type: "text", text: "第二段" }] },
+  ] });
+  const { dom, text } = editor.view.serializeForClipboard(original.slice(0, original.content.size));
+  pasteData({ "text/html": dom.innerHTML, "text/plain": text });
+  expect(onImageUrls).not.toHaveBeenCalled();
+  expect(onImageFiles).not.toHaveBeenCalled();
+  expect(editor.getJSON().content).toEqual(original.toJSON().content);
+});
+
+it("prefers a serialized image node over a parallel file or URI flavour", () => {
+  const { editor, pasteData, onImageFiles, onImageUrls } = clipboardEditor();
+  const src = "https://asset.localhost/book/p.png";
+  const original = editor.schema.nodeFromJSON({ type: "doc", content: [
+    { type: "image", attrs: { src, assetId: "cover", width: 59 } },
+  ] });
+  const { dom } = editor.view.serializeForClipboard(original.slice(0, original.content.size));
+  pasteData({ "text/html": dom.innerHTML, "text/uri-list": src }, [new File(["copy"], "copy.png")]);
+  expect(onImageFiles).not.toHaveBeenCalled();
+  expect(onImageUrls).not.toHaveBeenCalled();
+  expect(editor.getJSON().content![0].attrs).toMatchObject({ src, assetId: "cover", width: 59 });
+});
+
+it.each([false, true])("keeps external text, marks and duplicate images together (file included: %s)", withFile => {
+  const { editor, pasteData, onImageFiles, onImageUrls } = clipboardEditor();
+  const img = '<img src="https://example.org/image.png">';
+  pasteData({ "text/html": '<p><em>灯塔</em></p>' + img + img + '<p>归港</p>', "text/plain": "灯塔\n归港" },
+    withFile ? [new File(["copy"], "copy.png")] : []);
+  expect(onImageFiles).not.toHaveBeenCalled();
+  expect(onImageUrls).not.toHaveBeenCalled();
+  expect(editor.getJSON().content!.map(n => n.attrs?.src ?? n.content?.[0].text)).toEqual([
+    "灯塔", "https://example.org/image.png", "https://example.org/image.png", "归港",
+  ]);
+  expect(editor.getJSON().content![0].content![0].marks![0].type).toBe("italic");
+});
+
+it.each([
+  "https://example.org/article?cover=x.png", "https://asset.localhost/images/local.png",
+  "http://asset.localhost/images/local.png", "https://example.org/img.png\r\nhttps://example.org/post",
+])("keeps non-image or mixed URI lists as text: %s", value => {
+  const { editor, pasteData, onImageUrls } = clipboardEditor();
+  pasteData({ "text/uri-list": value });
+  expect(onImageUrls).not.toHaveBeenCalled();
+  expect(editor.state.doc.textContent).toBe(value.replace("\r\n", " "));
+});
+
+it("keeps plain URL text and a web link instead of downloading their URI-list alternative", () => {
+  const { editor, pasteData, onImageUrls } = clipboardEditor();
+  const url = "https://example.org/article";
+  pasteData({ "text/plain": "https://example.org/a.png" });
+  pasteData({ "text/html": '<a href="' + url + '">故事</a>', "text/uri-list": url, "text/plain": "故事" });
+  expect(onImageUrls).not.toHaveBeenCalled();
+  expect(editor.state.doc.textContent).toBe("https://example.org/a.png故事");
+});
+
+it("uses an explicit image-only HTML payload once, preserving duplicate sources and their order", () => {
+  const { pasteData, onImageUrls } = clipboardEditor();
+  const a = "https://example.org/photo?i=1", b = "https://example.org/photo?i=2";
+  pasteData({ "text/html": [a, b, a].map(src => '<img src="' + src + '">').join(""), "text/uri-list": a });
+  expect(onImageUrls).toHaveBeenCalledExactlyOnceWith([a, b, a]);
+});
+
+it.each([0, 1])("drops an image on the correct side of the first block at position %i", async pos => {
+  const { editor, paste, images } = delayedImages({ content: JSON.stringify({ type: "doc", content: [
+    { type: "image", attrs: { assetId: "old", src: "asset://old" } }, { type: "paragraph" },
+  ] }) });
+  const finish = paste("drop", pos);
+  await finish("new");
+  expect(images()).toEqual(pos === 0 ? ["new", "old"] : ["old", "new"]);
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual(["old"]);
+});
+
+function pendingImage(kind: "file" | "url" | "drop") {
+  const ctx = delayedImages();
+  ctx.select(4, 7);
+  const finish = ctx.paste(kind);
+  return { ...ctx, finish: () => finish("x") };
+}
+
+it("keeps a pending paste in the first paragraph when Enter links an alias in the next", async () => {
+  const { editor, paste, select, images, props } = delayedImages({
+    content: JSON.stringify({ type: "doc", content: [
+      JSON.parse(content("ABCXYZ")).content[0], { type: "paragraph" },
+    ] }),
+    referenceTargets: [{ id: "person", title: "林照", preview: "", aliases: [{ name: "阿照", auto: true }] }],
+  });
+  select(4, 7);
+  const finish = paste();
+  const original = editor.state.doc.firstChild;
+  select(9);
+  act(() => { editor.commands.insertContent("船上有阿照。"); });
+  fireEvent.keyDown(editor.view.dom, { key: "Enter", code: "Enter", keyCode: 13 });
+  await waitFor(() => expect(editor.view.dom.querySelector("[data-target-id=person]")?.textContent).toBe("阿照"));
+  const first = editor.state.doc.firstChild;
+  await finish("photo");
+  expect(images()).toEqual(["photo"]);
+  expect(first).toBe(original);
+  expect(editor.state.doc.textContent).toBe("ABC船上有阿照。");
+  expect(editor.state.selection.$from.parent.textContent).toBe("");
+  expect(props.onImageCancelled).not.toHaveBeenCalled();
+  act(() => { editor.commands.undo(); });
+  expect(editor.state.doc.textContent).toBe("ABCXYZ船上有阿照。");
+  expect(editor.view.dom.querySelector("[data-target-id=person]")).toBeTruthy();
+});
+
+it.each(["single", "forward", "reverse", "later"])("holds ready images through IME composition (%s)", async order => {
+  const { editor, select, paste, images, props } = delayedImages({ content: "<p>ABC</p><p>XYZ</p>" });
+  select(4);
+  const a = paste(), b = order === "single" ? null : paste("url");
+  select(6);
+  const dom = editor.view.dom;
+  fireEvent.compositionStart(dom);
+  expect(editor.view.composing).toBe(true);
+  if (order === "reverse") await b!("B");
+  await a("A");
+  if (order === "forward") await b!("B");
+  expect(images()).toEqual([]);
+  expect(props.onImageCancelled).not.toHaveBeenCalled();
+  act(() => { editor.commands.insertContent("雪夜"); });
+  fireEvent.compositionEnd(dom, { data: "雪夜" });
+  await waitFor(() => expect(images()).toEqual(order === "single" || order === "later" ? ["A"] : ["A", "B"]));
+  if (order === "later") await b!("B");
+  expect(images()).toEqual(b ? ["A", "B"] : ["A"]);
+  expect(editor.state.selection.$from.parent.textContent).toBe("雪夜XYZ");
+  expect(editor.state.selection.$from.parentOffset).toBe(2);
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual(b ? ["A"] : []);
+  expect(editor.state.doc.textContent).toBe("ABC雪夜XYZ");
+});
+
+it("waits through a restarted composition and releases later images after an import failure", async () => {
+  const { editor, select, paste, images } = delayedImages();
+  select(4);
+  const first = paste(), second = paste();
+  const dom = editor.view.dom;
+  fireEvent.compositionStart(dom);
+  await second("B");
+  fireEvent.compositionEnd(dom);
+  fireEvent.compositionStart(dom);
+  await first();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+  expect(images()).toEqual([]);
+  fireEvent.compositionEnd(dom);
+  await waitFor(() => expect(images()).toEqual(["B"]));
+});
+
+it.each(["changed", "preview", "document"])("does not revive a queued IME paste after %s", async mode => {
+  const { editor, select, paste, images, props, ui } = delayedImages();
+  select(4, 7);
+  const a = paste(), b = paste();
+  const dom = editor.view.dom;
+  fireEvent.compositionStart(dom);
+  await a("A");
+  await b("B");
+  expect(props.onImageCancelled).not.toHaveBeenCalled();
+  fireEvent.compositionEnd(dom);
+  // A final composition update can arrive just after the DOM event.
+  if (mode === "changed") act(() => { editor.commands.insertContent("新文"); });
+  if (mode === "preview") {
+    ui.rerender(<RichEditor {...props} preview />);
+    ui.rerender(<RichEditor {...props} />);
+  }
+  if (mode === "document") ui.rerender(<RichEditor {...props} documentId="other" />);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
+  expect(images()).toEqual([]);
+  expect(editor.state.doc.textContent).toBe(mode === "changed" ? "ABC新文" : "ABCXYZ");
+});
+
+it.each([false, true])("preserves paste order at the same caret (second finishes first: %s)", async reverse => {
+  const { editor, select, paste, images } = delayedImages();
+  select(4);
+  const a = paste(), b = paste("url");
+  if (reverse) {
+    await b("B");
+    expect(images()).toEqual([]);
+    await a("A");
+  } else {
+    await a("A");
+    expect(images()).toEqual(["A"]);
+    await b("B");
+  }
+  expect(images()).toEqual(["A", "B"]);
+  expect(editor.state.doc.textContent).toBe("ABCXYZ");
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual(["A"]);
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual([]);
+  expect(editor.state.doc.textContent).toBe("ABCXYZ");
+});
+
+it("does not confuse derived links on the pending text with an author's formatting change", async () => {
+  const { editor, paste, select, images } = delayedImages({
+    content: "<p>旅店门口的林照</p><p>阿照</p>",
+    referenceTargets: [{ id: "person", title: "林照", preview: "", aliases: [{ name: "阿照", auto: true }] }],
+  });
+  select(6, 8);
+  const finish = paste();
+  select(12);
+  fireEvent.keyDown(editor.view.dom, { key: "Enter", code: "Enter", keyCode: 13 });
+  await waitFor(() => expect(editor.view.dom.querySelectorAll("[data-target-id=person]")).toHaveLength(2));
+  await finish("photo");
+  expect(images()).toEqual(["photo"]);
+  expect(editor.state.doc.textContent).toBe("旅店门口的阿照");
+  act(() => { editor.commands.undo(); });
+  expect(editor.view.dom.querySelectorAll("[data-target-id=person]")).toHaveLength(2);
+});
+
+it.each([
+  { text: "", from: 1, to: 1, rest: "" },
+  { text: "ABCXYZ", from: 1, to: 1, rest: "ABCXYZ" },
+  { text: "ABCXYZ", from: 7, to: 7, rest: "ABCXYZ" },
+  { text: "ABCXYZ", from: 4, to: 7, rest: "ABC" },
+])("queues repeated pastes at paragraph boundaries and selections ($from to $to, '$text')", async ({ text, from, to, rest }) => {
+  const { editor, select, paste, images } = delayedImages({ content: text ? content(text) : "<p></p>" });
+  select(from, to);
+  const a = paste(), b = paste(), c = paste();
+  await c("C");
+  await a("A1", "A2");
+  expect(images()).toEqual(["A1", "A2"]);
+  await b("B");
+  expect(images()).toEqual(["A1", "A2", "B", "C"]);
+  expect(editor.state.doc.textContent).toBe(rest);
+  act(() => { editor.commands.undo(); editor.commands.undo(); });
+  expect(images()).toEqual(["A1", "A2"]);
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual([]);
+  expect(editor.state.doc.textContent).toBe(text);
+});
+
+it.each([
+  { text: "", pos: 1 },
+  { text: "ABCXYZ", pos: 4 },
+  { text: "ABCXYZ", pos: 7 },
+])("preserves an already loaded paste before the next paste at $pos in '$text'", async ({ text, pos }) => {
+  const { select, paste, images, editor } = delayedImages({ content: text ? content(text) : "<p></p>" });
+  select(pos);
+  await paste()("A");
+  await paste()("B");
+  expect(images()).toEqual(["A", "B"]);
+  expect(editor.state.doc.textContent).toBe(text);
+});
+
+it("does not block other positions or leave later pastes stuck after a failed import", async () => {
+  const { editor, select, paste, images } = delayedImages();
+  select(5);
+  const failed = paste(), next = paste();
+  select(2);
+  const elsewhere = paste();
+  await next("B");
+  await elsewhere("C");
+  expect(images()).toEqual(["C"]);
+  await failed();
+  expect(images()).toEqual(["C", "B"]);
+  expect(editor.getJSON().content!.map(n => n.content?.[0].text ?? n.attrs?.assetId)).toEqual(["A", "C", "BCX", "B", "YZ"]);
+});
+
+it.each(["edit", "preview"])("invalidates loaded and loading pastes together after %s", async change => {
+  const { editor, select, paste, images, props, ui } = delayedImages();
+  select(4, 7);
+  const a = paste(), b = paste();
+  await b("B");
+  if (change === "edit") act(() => { editor.commands.insertContent("NEW"); });
+  else ui.rerender(<RichEditor {...props} preview />);
+  await a("A");
+  expect(images()).toEqual([]);
+  expect(editor.state.doc.textContent).toBe(change === "edit" ? "ABCNEW" : "ABCXYZ");
+});
+
+it("does not undo the image along with immediately following typing", async () => {
+  const { editor, select, paste, images } = delayedImages();
+  select(4);
+  await paste()("photo");
+  act(() => { editor.commands.insertContent("NEW"); });
+  expect(editor.state.doc.textContent).toBe("ABCNEWXYZ");
+  act(() => { editor.commands.undo(); });
+  expect(images()).toEqual(["photo"]);
+  expect(editor.state.doc.textContent).toBe("ABCXYZ");
+});
+
+it.each([80, 810])("keeps prior typing and the delayed image in separate undo steps (%i ms)", async delay => {
+  const { editor, select, paste, images } = delayedImages();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    select(4);
+    const finish = paste();
+    act(() => { editor.commands.insertContent("NEW"); });
+    clock.mockReturnValue(now + delay);
+    await finish("photo");
+    expect(images()).toEqual(["photo"]);
+    act(() => { editor.commands.undo(); });
+    expect(images()).toEqual([]);
+    expect(editor.state.doc.textContent).toBe("ABCNEWXYZ");
+    act(() => { editor.commands.redo(); });
+    expect(images()).toEqual(["photo"]);
+    act(() => { editor.commands.undo(); editor.commands.undo(); });
+    expect(editor.state.doc.textContent).toBe("ABCXYZ");
+  } finally { clock.mockRestore(); }
+});
+
+it.each(["file", "url", "drop"] as const)("maps a delayed %s insertion through edits before the original selection", async kind => {
+  const { editor, finish } = pendingImage(kind);
+  act(() => { editor.commands.insertContentAt(1, "NEW"); });
+  await finish();
+  expect(editor.state.doc.firstChild!.textContent).toBe("NEWABC");
+  expect(editor.state.doc.child(1).type.name).toBe("image");
+  expect(editor.state.doc.textContent).toBe(kind === "drop" ? "NEWABCXYZ" : "NEWABC");
+  expect(editor.state.selection.from).toBe(4);
+});
+
+it.each(["rewrite", "inside", "mark", "retype", "preview", "preview-back", "switch"] as const)(
+  "cancels a pending paste after %s without updating the document", async change => {
+    const { editor, props, ui, finish } = pendingImage("file");
+    act(() => {
+      if (change === "rewrite") editor.commands.insertContent("NEW");
+      if (change === "inside") editor.commands.insertContentAt(5, "NEW");
+      if (change === "mark") editor.commands.toggleBold();
+      if (change === "retype") {
+        editor.commands.insertContent("NEW");
+        editor.commands.insertContentAt({ from: 4, to: 7 }, "XYZ");
+      }
+    });
+    if (change.startsWith("preview")) ui.rerender(<RichEditor {...props} preview />);
+    if (change === "preview-back") ui.rerender(<RichEditor {...props} />);
+    if (change === "switch") ui.rerender(<RichEditor {...props} documentId="other" />);
+    const before = editor.getJSON();
+    vi.mocked(props.onChange).mockClear();
+    await finish();
+    expect(editor.getJSON()).toEqual(before);
+    expect(props.onChange).not.toHaveBeenCalled();
+  },
+);
+
+it("detaches the picker in preview and does not revive the old editing session", () => {
+  const props = editorProps();
+  const ui = render(<RichEditor {...props} />);
+  const target = props.imagePickerRef!.current!;
+  expect(target).toMatchObject({ projectId: "project", documentId: "document" });
+  ui.rerender(<RichEditor {...props} preview />);
+  expect(props.imagePickerRef!.current).toBeNull();
+  ui.rerender(<RichEditor {...props} />);
+  expect(props.imagePickerRef!.current).not.toBe(target);
+  const load = vi.fn();
+  target.insert(load);
+  expect(load).not.toHaveBeenCalled();
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
+it("still replaces the original selection when a paste finishes without intervening edits", async () => {
+  const { editor, finish } = pendingImage("file");
+  await finish();
+  expect(editor.state.doc.textContent).toBe("ABC");
+  expect(editor.state.doc.child(1).attrs.assetId).toBe("x");
 });
 
 function mockDialogs() {

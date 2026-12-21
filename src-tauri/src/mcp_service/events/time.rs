@@ -231,6 +231,14 @@ pub(super) fn event_uses(
 }
 
 impl Index {
+    pub(super) fn check_recovered_ranges(&self, did: &str) -> Result<()> {
+        if self.chapters.get(did).is_some_and(|chapter| {
+            chapter.changes.iter().any(|(_, stamp, _)| self.invalid.contains(field(stamp, "id")))
+        }) {
+            return Err("草稿中的时间范围在新位置无法配对，请核对起止锚点".into());
+        }
+        Ok(())
+    }
     pub(in crate::mcp_service) fn load(c: &Connection, b: &Board) -> Result<Self> {
         Self::scan(c, b, None)
     }

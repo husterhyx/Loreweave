@@ -178,6 +178,51 @@ function form(doc: ProjectDocument = withImages) {
   );
   return { save, onImported };
 }
+function detachedSetting(custom: string, base: BaseType): ProjectDocument {
+  return {
+    ...original, kind: "note", setting: { ...blankSetting(), summary: "守灯人", custom, base },
+    recovery: { kind: "setting", sourceDocumentId: "old", detached: true, missingImages: 0 },
+  };
+}
+
+it("keeps the recovered custom type selected and marks it for creation only if missing", async () => {
+  const draft = detachedSetting("引航员", "character");
+  const { save } = form(draft);
+  const select = screen.getByLabelText<HTMLSelectElement>(/^主类型/);
+  expect(select.value).toBe("custom:引航员");
+  await screen.findByText("法器 · 物品");
+  expect(select.selectedOptions[0].textContent).toContain("引航员 · 人物");
+  expect(select.selectedOptions[0].textContent).toContain("转正时创建");
+  fireEvent.change(select, { target: { value: "place" } });
+  fireEvent.change(select, { target: { value: "custom:引航员" } });
+  fireEvent.click(screen.getByText("保存设定"));
+  await waitFor(() => expect(save).toHaveBeenCalledWith(draft.setting));
+});
+
+it("reuses an existing project type without offering to recreate it", async () => {
+  const draft = detachedSetting("法器", "item");
+  const { save } = form(draft);
+  const select = screen.getByLabelText<HTMLSelectElement>(/^主类型/);
+  await waitFor(() => expect(select.selectedOptions[0].textContent).toBe("法器 · 物品"));
+  expect(select.querySelectorAll('[value="custom:法器"]')).toHaveLength(1);
+  fireEvent.click(screen.getByText("保存设定"));
+  await waitFor(() => expect(save).toHaveBeenCalledWith(draft.setting));
+});
+
+it("requires an explicit choice when the project defines a different base for a recovered type", async () => {
+  const { save } = form(detachedSetting("法器", "character"));
+  const select = screen.getByLabelText<HTMLSelectElement>(/^主类型/);
+  await screen.findByText("法器 · 物品");
+  expect(select.selectedOptions[0].textContent).toContain("法器 · 人物");
+  expect(screen.getByRole("alert").textContent).toContain("物品");
+  fireEvent.click(screen.getByText("保存设定"));
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: "custom:法器" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByText("保存设定"));
+  await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ custom: "法器", base: "item" })));
+});
+
 it("shows the profile instead of body excerpts, omits unselected fields and falls back on legacy documents", () => {
   const { card, parts } = settingPreview(withImages, pictures, 180);
   expect(parts).toEqual([]);

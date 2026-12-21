@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, useLayoutEffect } from "react";
 import { Maximize, Minus, Plus, RotateCcw } from "lucide-react";
 import type { Change, Layout } from "../lib/relations";
 import type { ProjectDocument } from "../lib/project-api";
@@ -44,6 +44,20 @@ export default function RelationGraph({
       undefined,
     );
   const marker = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const dense=edges.length>120;
+  const simple=dense && zoom<0.65;
+  // Respect SVG letterboxing for wide and tall windows.
+  const [aspect,resize]=useState(760/484);
+  useLayoutEffect(()=>{
+    if(!dense || !host.current || typeof ResizeObserver==="undefined")return;
+    const observer=new ResizeObserver(([{contentRect:r}])=>{if(r.width&&r.height)resize(r.width/r.height)});
+    observer.observe(host.current);
+    return ()=>observer.disconnect();
+  },[dense]);
+  const halfW=Math.max(380,242*aspect), halfH=Math.max(242,380/aspect);
+  const outside=(a:{x:number;y:number},b=a,pad=100)=>dense && (
+    Math.min(a.x,b.x)*zoom+pan.x>halfW+pad*zoom || Math.max(a.x,b.x)*zoom+pan.x< -halfW-pad*zoom ||
+    Math.min(a.y,b.y)*zoom+pan.y>halfH+pad*zoom || Math.max(a.y,b.y)*zoom+pan.y< -halfH-pad*zoom);
   const doc = new Map(docs.map((d) => [d.id, d]));
   const visible = [...new Set(edges.flatMap(({ f }) => [f.subject, f.target!]).filter(Boolean))];
   if (focus && !visible.includes(focus)) visible.unshift(focus);
@@ -175,6 +189,7 @@ export default function RelationGraph({
               const a = coords[f.subject],
                 b = coords[f.target!];
               if (!a || !b) return null;
+              if(selected!==f.id && outside(a,b,120+group.length*125)) return null;
               const dx = b.x - a.x,
                 dy = b.y - a.y;
               // A pair has one set of lanes in canvas coordinates. Reversing
@@ -231,10 +246,10 @@ export default function RelationGraph({
                       !conflict && f.reverse && f.reverse !== f.value ? "url(#" + marker + ")" : undefined
                     }
                   />
-                  <rect x={cx - half} y={cy - 12} width={half * 2} height="24" rx="8" />
+                  {(!simple || selected===f.id) && <><rect x={cx - half} y={cy - 12} width={half * 2} height="24" rx="8" />
                   <text x={cx} y={cy + 4}>
                     {cut(caption, 8)}
-                  </text>
+                  </text></>}
                 </g>
               );
             }),
@@ -242,6 +257,7 @@ export default function RelationGraph({
           {visible.map((id) => {
             const item = doc.get(id),
               p = coords[id];
+            if(outside(p) && id!==focus) return null;
             return (
               <g
                 key={id}
@@ -258,9 +274,9 @@ export default function RelationGraph({
                 <title>{item?.title || "设定已删除"}</title>
                 <rect x="-61" y="-26" width="122" height="52" rx="12" />
                 <text y="-3">{cut(item?.title || "已删除", 8)}</text>
-                <text y="15" className="rw-type">
+                {!simple && <text y="15" className="rw-type">
                   {item ? typeLabel(item) : "待核对"}
-                </text>
+                </text>}
                 <circle cx="-57" cy="-19" r="5" fill={colors[item?.setting?.base || ""] || "#9781bb"} />
               </g>
             );

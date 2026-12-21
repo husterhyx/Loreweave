@@ -136,7 +136,91 @@ function before(e: StoryEvent, mode: string, p: Moment) {
     d < 0 || (d === 0 && !e.end && !!e.at && !!p.detail && /^\d\d:\d\d$/.test(p.detail) && e.at < p.detail)
   );
 }
-export function snapshot(board: Board, points: Moment[]) {
+type Snapshot = ReturnType<typeof projectState>;
+type Checkpoint = Pick<Snapshot, "now" | "conflicts"> & {
+  warnings: Set<string>;
+};
+type LineIndex = {
+  history: RecordAt[];
+  ends: Map<string, number[]>;
+  checkpoints: Map<number, Checkpoint>;
+};
+// A projected route has its own immutable Board. A replacement from the server,
+// even with identical event IDs, cannot see the previous route's checkpoints.
+const projections = new WeakMap<Board, Map<string, LineIndex | null>>();
+const stride = 256;
+function indexLine(board: Board, line: string): LineIndex | null {
+  const events = activeEvents(board, line);
+  // Simultaneous groups can span nonadjacent rows. Keep the full group resolver
+  // for them, as well as uncertain and multi-clock reads.
+  if (events.length < 128 || events.some((e) => e.timeConflict || e.relations.some((r) => r.kind === "same")))
+    return null;
+  // The full resolver collapses duplicate history entries but still records
+  // conflicts. Those cannot be reconstructed from a history prefix alone.
+  for (const event of events) {
+    if (!event.changes || event.changes.length < 2) continue;
+    const keys = new Set(event.changes.map((f) => (f.phase || "after") + ":" + f.id));
+    if (keys.size < event.changes.length) return null;
+  }
+  const scheduled = events.filter((e) => !unscheduled(e));
+  const last = scheduled.at(-1);
+  if (!last) return null;
+  const { history } = projectState(board, [{ timelineId: line, eventId: last.id, phase: "after" }]);
+  let cursor = worldOf(board).initial.length;
+  const ends = new Map<string, number[]>();
+  for (const e of scheduled) {
+    const offsets = Object.keys(phaseText).map((phase) => {
+      while (history[cursor]?.event?.id === e.id && (history[cursor].fact.phase || "after") === phase) cursor++;
+      return cursor;
+    });
+    ends.set(e.id, offsets);
+  }
+  return cursor === history.length ? { history, ends, checkpoints: new Map() } : null;
+}
+export function snapshot(board: Board, points: Moment[]): Snapshot {
+  const p = points[0];
+  if (board.events.length < 128 || points.length !== 1 || !p.eventId || p.uncertain || board.orderWarning)
+    return projectState(board, points);
+  let lines = projections.get(board);
+  if (!lines) {
+    lines = new Map();
+    projections.set(board, lines);
+  }
+  if (!lines.has(p.timelineId)) lines.set(p.timelineId, indexLine(board, p.timelineId));
+  const index = lines.get(p.timelineId);
+  const end = index?.ends.get(p.eventId)?.[Object.keys(phaseText).indexOf(p.phase || "during")];
+  if (!index || end === undefined) return projectState(board, points);
+  let start = 0;
+  for (const pos of index.checkpoints.keys()) if (pos <= end && pos > start) start = pos;
+  const prior = index.checkpoints.get(start);
+  const now = new Map(prior?.now),
+    conflicts = new Set(prior?.conflicts),
+    warnings = new Set(prior?.warnings);
+  for (let i = start; i < end; i++) {
+    const r = index.history[i];
+    if (r.warning && r.event) warnings.add(r.event.title + " · " + r.warning);
+    if (r.warning === "同时变化冲突") conflicts.add(r.fact.id);
+    now.set(r.fact.id, r);
+    if ((i + 1) % stride === 0 && end - i <= stride) {
+      if (index.checkpoints.size >= 8) index.checkpoints.delete(index.checkpoints.keys().next().value!);
+      index.checkpoints.set(i + 1, {
+        now: new Map(now),
+        conflicts: new Set(conflicts),
+        warnings: new Set(warnings),
+      });
+    }
+  }
+  for (const id of conflicts) now.delete(id);
+  return {
+    now,
+    conflicts,
+    issues: [...warnings],
+    history: index.history.slice(0, end),
+    rows: [...now.values()].filter((r) => !r.fact.ended),
+  };
+}
+
+export function projectState(board: Board, points: Moment[]) {
   const initial = new Map<string, RecordAt>(),
     history: RecordAt[] = [],
     issues = new Set<string>(),

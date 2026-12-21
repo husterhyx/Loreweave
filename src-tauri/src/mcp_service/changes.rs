@@ -440,6 +440,8 @@ pub(super) fn check_time_changes(id: &str) {
             "body".into(),
             Some(directory.clone()),
             order.to_vec(),
+            store::list_documents(id.into()).unwrap().into_iter()
+                .filter(|d| order.contains(&d.id)).map(|d| (d.id, d.revision)).collect(),
         )
         .unwrap()
     };

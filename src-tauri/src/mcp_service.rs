@@ -2,6 +2,7 @@ pub(crate) mod changes;
 mod reads;
 pub(crate) mod events;
 pub(crate) mod reviews;
+pub(crate) mod review_cache;
 pub(crate) mod memory;
 
 use crate::{document_service as doc, project_store as store};
@@ -166,13 +167,13 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("delete_project","Delete project and preserve recovery data. Requires project revision.",vec!["projectId","expectedRevision","operationId"]),
         ("create_directory","Create directory. Requires project revision.",vec!["projectId","title","kind","expectedRevision","operationId"]),
         ("rename_directory","Rename directory. Requires project revision.",vec!["projectId","directoryId","title","expectedRevision","operationId"]),
-        ("delete_directory","Delete directory. cascade=true required when nonempty. Requires project revision.",vec!["projectId","directoryId","expectedRevision","operationId"]),
+        ("delete_directory","Project revision. Nonempty: cascade=true deletes contents and unlinks their references and Flag tokens atomically.",vec!["projectId","directoryId","expectedRevision","operationId"]),
         ("reorder_directories","Reorder all directories of one kind. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
         ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON. Body passages as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
-        ("update_document","Document revision. Replace supplied metadata only. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
+        ("update_document","Document revision. Patch metadata; Flag renames update token titles. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("edit_document","Document revision. Apply TipTap block edits then body passages atomically. Supply either or both. Use read_document semantic positions.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("move_document","Move document to same-kind directory, or null for root. Requires document revision.",vec!["projectId","documentId","directoryId","expectedRevision","operationId"]),
-        ("delete_document","Delete document and clean reference index. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
+        ("delete_document","Delete document and unlink it in other documents atomically. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("reorder_documents","Reorder all documents in a kind/directory. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
         ("insert_reference","Append linked text to inline-capable blockIndex. targetId must exist. Requires document revision.",vec!["projectId","documentId","targetId","blockIndex","expectedRevision","operationId"]),
         ("remove_reference","Remove links to targetId while keeping their text. Requires document revision.",vec!["projectId","documentId","targetId","expectedRevision","operationId"]),
@@ -304,6 +305,13 @@ fn permission(id: &str, name: &str) -> Result<()> {
         _ => Err("PERMISSION_DENIED: project is not authorized for this operation".into()),
     }
 }
+pub(crate) fn check_project_data(c: &rusqlite::Connection) -> Result<()> {
+    events::snapshot(c)?;
+    reviews::snapshot(c)?;
+    memory::snapshot(c)?;
+    Ok(())
+}
+
 pub fn snapshot(id: &str) -> Result<Value> {
     let project = store::list_projects()?.into_iter().find(|p| p.id == id);
     let Some(project) = project else {
@@ -459,7 +467,12 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
             "get_branches" => events::branches::read(&store::open_database(id)?,args),
             "get_relations" => events::world::read(&store::open_database(id)?,args),
             "list_events" | "get_timeline" => events::read(&store::open_database(id)?,args,name),
-            "list_reviews" | "get_review_context" => reviews::read(&store::open_database(id)?,args,name),
+            "get_review_context" => {
+                let reader = review_cache::Reader::open(id)?;
+                drop(_g);
+                reader.query(args)
+            }
+            "list_reviews" => reviews::read(&store::open_database(id)?,args,name),
             "get_changes" => changes::query(id, args),
             _ => reads::execute(name, id, args),
         };
@@ -721,13 +734,7 @@ fn mutate_database(
                     "INVALID_ARGUMENT: cascade=true required for a nonempty directory".into(),
                 );
             }
-            tx.execute("DELETE FROM document_references WHERE source_document_id IN (SELECT id FROM documents WHERE directory_id=?1) OR target_document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[did]).map_err(err)?;
-            tx.execute("DELETE FROM setting_profiles WHERE document_id IN (SELECT id FROM documents WHERE directory_id=?1)",[did]).map_err(err)?;
-            tx.execute("DELETE FROM documents WHERE directory_id=?1", [did])
-                .map_err(err)?;
-            tx.execute("DELETE FROM directories WHERE id=?1", [did])
-                .map_err(err)?;
-            reviews::prune_checks(&tx)?;
+            store::mutations::delete(&tx, store::mutations::Target::Directory(did))?;
             result["documentCount"] = json!(count);
         }
         "reorder_directories" | "reorder_documents" => {
@@ -794,11 +801,7 @@ fn mutate_database(
         }
         "delete_document" => {
             let did = string(a, "documentId")?;
-            tx.execute("DELETE FROM document_references WHERE source_document_id=?1 OR target_document_id=?1",[did]).map_err(err)?;
-            tx.execute("DELETE FROM setting_profiles WHERE document_id=?1",[did]).map_err(err)?;
-            tx.execute("DELETE FROM documents WHERE id=?1", [did])
-                .map_err(err)?;
-            reviews::prune_checks(&tx)?;
+            store::mutations::delete(&tx, store::mutations::Target::Document(did))?;
         }
         "move_document" => {
             let did = string(a, "documentId")?;
@@ -810,6 +813,7 @@ fn mutate_database(
         _ => {
             let did = string(a, "documentId")?;
             let mut d = get_document(did)?;
+            let original_title = d.title.clone();
             let mut content = doc::parse(&d.content);
             match name {
                 "update_document" => {
@@ -949,6 +953,9 @@ fn mutate_database(
             unique_title(&tx, &d.id, &d.title, &d.kind)?;
             tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,content=?4,updated_at=CURRENT_TIMESTAMP WHERE id=?5",params![d.title,d.icon,d.icon_color,content.to_string(),d.id]).map_err(err)?;
             doc::sync_references(&tx, &d.id, &content.to_string())?;
+            if d.kind == "flag" && d.title != original_title {
+                store::mutations::rename_flag_links(&tx, &d.id, &d.title)?;
+            }
         }
     }
     if let Some(ops) = a.get("passages") {
@@ -1266,7 +1273,22 @@ pub fn exercise_mcp() {
         .unwrap()["total"],
         1
     );
+    let linked = document(&p.id, did).unwrap();
+    let rename = operation("update_document", json!({"documentId":fid,"title":"钥匙之谜"}));
+    let renamed = document(&p.id, did).unwrap();
+    assert!(renamed.content.contains("钥匙之谜"));
+    assert_ne!(linked.revision, renamed.revision);
+    let removed = operation("delete_document", json!({"documentId":fid}));
+    let cleaned = document(&p.id, did).unwrap();
+    assert!(!doc::references(&cleaned.content).contains(fid));
+    assert!(cleaned.content.contains("中文故事"));
+    assert!(store::list_backlinks(p.id.clone(), fid.into()).unwrap().is_empty());
+    restore_from_ui(removed["operationId"].as_str().unwrap(), false).unwrap();
+    assert_eq!(document(&p.id, did).unwrap().revision, renamed.revision);
+    assert_eq!(store::list_backlinks(p.id.clone(), fid.into()).unwrap().len(), 1);
+    restore_from_ui(rename["operationId"].as_str().unwrap(), false).unwrap();
     let stale = document(&p.id, did).unwrap();
+    assert_eq!(stale.revision, linked.revision);
     let args = json!({"projectId":p.id,"documentId":did,"title":"新标题","expectedRevision":doc::revision(&stale),"operationId":uuid::Uuid::new_v4().to_string()});
     let result = execute("update_document", &args).unwrap();
     assert_eq!(result, execute("update_document", &args).unwrap());

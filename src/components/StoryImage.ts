@@ -1,5 +1,4 @@
 import Image from "@tiptap/extension-image";
-import { mergeAttributes } from "@tiptap/core";
 
 type ImageAlignment = "left" | "center" | "right";
 
@@ -7,6 +6,7 @@ const minWidth = 20;
 const maxWidth = 100;
 
 function normalizeWidth(value: unknown) {
+  if (value == null || value === "") return 72;
   const width = typeof value === "number" ? value : Number(value);
   return Number.isFinite(width)
     ? Math.max(minWidth, Math.min(maxWidth, Math.round(width)))
@@ -41,20 +41,16 @@ export const StoryImage = Image.extend({
     };
   },
   renderHTML({ HTMLAttributes }) {
-    const { alignment, width, assetId, ...imageAttributes } = HTMLAttributes;
+    // Tiptap has already converted the node attributes to their data-* names.
     return [
       "div",
-      mergeAttributes({
+      {
         "data-story-image": "",
-        "data-image-alignment": alignment ?? "center",
-      }),
-      [
-        "img",
-        mergeAttributes(imageAttributes, {
-          "data-image-width": normalizeWidth(width),
-          ...(assetId ? { "data-asset-id": assetId } : {}),
-        }),
-      ],
+        "data-image-alignment": HTMLAttributes["data-image-alignment"],
+      },
+      // Clipboard provenance belongs in the serialized HTML only. A saved
+      // image always belongs to the document's own project.
+      ["img", HTMLAttributes["data-asset-id"] ? { ...HTMLAttributes, ...this.options.HTMLAttributes } : HTMLAttributes],
     ];
   },
   addNodeView() {

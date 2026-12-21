@@ -73,6 +73,7 @@ export default function SettingForm({
   onImported,
   onBusyChange,
   maxLength,
+  submitLabel,
 }: {
   projectId: string;
   docs: ProjectDocument[];
@@ -87,13 +88,14 @@ export default function SettingForm({
   onImported?: (asset: ImageAsset) => void;
   onBusyChange?: (busy: boolean) => void;
   maxLength: number;
+  submitLabel?: string;
 }) {
   const [p, set] = useState(doc?.setting ?? blankSetting);
   const [custom, setCustom] = useState(false);
   const [pickedColor, pickColor] = useState<TypeColor>();
   const savedColor = p.custom.trim() ? settingColor(p, typeColors) : "violet";
   const color = pickedColor ?? savedColor;
-  const [types, setTypes] = useState<Record<string, BaseType>>({});
+  const [types, setTypes] = useState<Record<string, BaseType> | null>(null);
   const [busy, setSaving] = useState(false);
   function setBusy(value: boolean) {
     setSaving(value);
@@ -142,8 +144,18 @@ export default function SettingForm({
       live = false;
     };
   }, [projectId, isSetting]);
-  const subtypes = new Map<string, BaseType>(Object.entries(types));
-  for (const d of docs) if (d.setting?.custom) subtypes.set(d.setting.custom, d.setting.base);
+  const subtypes = new Map<string, BaseType>(Object.entries(types ?? {}));
+  for (const d of docs) {
+    if (!d.recovery && d.setting?.custom && !subtypes.has(d.setting.custom))
+      subtypes.set(d.setting.custom, d.setting.base);
+  }
+  // A recovered type is not in the destination catalog until publication.
+  // Keep it selectable even while the catalog loads and after switching away.
+  const draftType = doc?.recovery && doc.setting?.custom ? doc.setting : undefined;
+  const missingType = draftType && !subtypes.has(draftType.custom) ? draftType : undefined;
+  if (missingType) subtypes.set(missingType.custom, missingType.base);
+  const projectBase = subtypes.get(p.custom);
+  const typeConflict = !custom && projectBase && projectBase !== p.base;
   const options = Object.entries(settingTypes).map(([base, name]) => (
     <option key={base} value={base}>
       {name}
@@ -158,6 +170,7 @@ export default function SettingForm({
   const attr = (index: number, patch: Partial<SettingProfile["attributes"][number]>) =>
     change({ attributes: p.attributes.map((a, i) => (i === index ? { ...a, ...patch } : a)) });
   async function submit() {
+    if (typeConflict) return;
     const clean = {
       ...p,
       summary: p.summary.trim(),
@@ -262,7 +275,7 @@ export default function SettingForm({
           <label>
             主类型 *
             <select
-              value={custom ? "new" : p.custom ? "custom:" + p.custom : p.base}
+              value={typeConflict ? "conflict" : custom ? "new" : p.custom ? "custom:" + p.custom : p.base}
               onChange={(e) => {
                 const key = e.target.value;
                 pickColor(undefined);
@@ -273,15 +286,22 @@ export default function SettingForm({
               }}
             >
               {options}
+              {typeConflict && <option value="conflict" disabled>{p.custom} · {settingTypes[p.base]}（同名冲突）</option>}
               {[...subtypes].map(([t, b]) => (
                 <option key={t} value={"custom:" + t}>
-                  {t} · {settingTypes[b]}
+                  {t} · {settingTypes[b]}{types && t === missingType?.custom ? "（转正时创建）" : ""}
                 </option>
               ))}
               <option value="new">＋ 自定义类型</option>
             </select>
           </label>
         </div>
+        {typeConflict && (
+          <p className="form-error" role="alert">
+            当前项目的「{p.custom}」继承「{settingTypes[projectBase]}」，草稿中继承「{settingTypes[p.base]}」。
+            请选择项目已有类型，或用其他名称新建类型。
+          </p>
+        )}
         {custom && (
           <div className="lw-form-pair">
             <label>
@@ -324,7 +344,7 @@ export default function SettingForm({
             <small>保存后，当前项目中该类型的所有设定都会使用此颜色。</small>
           </div>
         )}
-        {doc?.setting && doc.setting.base !== p.base && <SettingUsage projectId={projectId} ids={[doc.id]} />}
+        {doc?.setting && !doc.recovery && doc.setting.base !== p.base && <SettingUsage projectId={projectId} ids={[doc.id]} />}
         <label>
           简短介绍 *
           <textarea
@@ -496,8 +516,8 @@ export default function SettingForm({
           {error}
         </p>
       )}
-      <button className="primary-action" type="submit" disabled={busy}>
-        {busy ? "正在保存…" : doc ? "保存设定" : "创建设定"}
+      <button className="primary-action" type="submit" disabled={busy || typeConflict}>
+        {busy ? "正在保存…" : submitLabel ?? (doc ? "保存设定" : "创建设定")}
       </button>
     </form>
   );

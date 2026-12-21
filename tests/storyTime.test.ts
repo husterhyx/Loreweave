@@ -6,6 +6,7 @@ import { TimeAnchor, insertTime, pastedTime, trackTimeIds } from "../src/compone
 import { documentCharacterCount, documentPreviewPayload } from "../src/lib/content-utils";
 import {
   storyTime,
+  timeInputs,
   timesAt,
   parseTime,
   pastEvents,
@@ -39,6 +40,27 @@ function chapter(id: string, stamps: Stamp[], timeMode = "continuous") {
     }),
   };
 }
+it("reuses a projection for plain edits only when the order, routes and anchor positions match", () => {
+  const first = chapter("1", [stamp("A1")]), second = chapter("2", []);
+  const select = timeInputs();
+  const initial = select([first, second]);
+  const raw = JSON.parse(first.content);
+  const nodes = raw.content[0].content;
+  const edit = () => ({ ...first, content: JSON.stringify(raw) });
+  nodes.push({type:"text", text:"正文"});
+  expect(select([edit(), second])).toBe(initial);
+  nodes.unshift({type:"text",text:"开头"});
+  const moved = select([edit(), second]);
+  expect(moved).not.toBe(initial);
+  nodes[2].marks = [{type:"storyRoute",attrs:{routeId:"留宿"}}];
+  const routed = select([edit(), second]);
+  expect(routed).not.toBe(moved);
+  raw.attrs.timeMode = "independent";
+  const independent = select([edit(), second]);
+  expect(independent).not.toBe(routed);
+  expect(select([second, edit()])).not.toBe(independent);
+});
+
 it("keeps each clock, its origin and open range across chapters", () => {
   const docs = [
     chapter("3", [stamp("A60"), stamp("B1"), stamp("A5")]),

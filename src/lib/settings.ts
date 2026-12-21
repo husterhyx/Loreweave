@@ -1,4 +1,4 @@
-import { documentPreviewPayload } from "./content-utils";
+import { linkPreview } from "./workspace";
 import type { ProjectDocument } from "./project-api";
 
 export const settingTypes = {
@@ -107,7 +107,7 @@ export function nameConflict(docs: ProjectDocument[], id: string, title: string,
 
 export function settingPreview(doc: ProjectDocument, sources: ReadonlyMap<string, string>, limit: number, colors?: TypeColors) {
   const p = doc.setting;
-  if (!p) return { ...documentPreviewPayload(doc.content, limit), card: undefined };
+  if (!p) return { ...linkPreview(doc, limit), card: undefined };
   const summary = Array.from(p.summary);
   const text = summary.length > limit ? summary.slice(0, limit).join("").trimEnd() + "…" : p.summary;
   return {

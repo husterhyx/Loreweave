@@ -230,7 +230,8 @@ fn check_passage(id: &str, clock: &Value, storm: &Value, subject: &Value) {
         "restore_operation",
         &json!({"projectId":id,"operationId":events::uuid(),"restoreId":resolved["operationId"]}),
     ).unwrap();
-    store::delete_document(id.into(), body.id).unwrap();
+    let latest = store::read_project_document(id.into(), body.id).unwrap().unwrap();
+    store::delete_document(id.into(), latest.id, latest.revision).unwrap();
 }
 
 fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
@@ -317,7 +318,8 @@ fn check_shared_anchors(id: &str, clock: &Value, key: &Value, storm: &Value) {
         .unwrap();
         assert_eq!(view["visible"], visible);
     }
-    store::delete_document(id.into(), body.id).unwrap();
+    let latest = store::read_project_document(id.into(), body.id).unwrap().unwrap();
+    store::delete_document(id.into(), latest.id, latest.revision).unwrap();
 }
 
 pub(crate) fn exercise(id: &str) {
@@ -634,6 +636,14 @@ pub(crate) fn exercise(id: &str) {
     assert_eq!(node(&preview("welcome"), "known")["status"], "reached");
     let backup = store::create_auto_backup(id.into(), 3).unwrap();
     let copy = store::import_project(backup).unwrap();
+    {
+        let original = store::open_database(id).unwrap();
+        let restored = store::open_database(&copy.id).unwrap();
+        use crate::mcp_service::{memory, reviews};
+        assert_eq!(events::snapshot(&original).unwrap(), events::snapshot(&restored).unwrap());
+        assert_eq!(reviews::snapshot(&original).unwrap(), reviews::snapshot(&restored).unwrap());
+        assert_eq!(memory::snapshot(&original).unwrap(), memory::snapshot(&restored).unwrap());
+    }
     let b = events::project_timeline(id.into()).unwrap();
     assert_eq!(
         events::project_timeline(copy.id).unwrap()["branches"],

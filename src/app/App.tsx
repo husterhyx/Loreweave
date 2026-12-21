@@ -9,24 +9,24 @@ import {relationCount, type Request as RelationRequest} from "../lib/relations";
 import {timelineApi,type Board} from "../lib/timeline";
 import SettingCard, { CoverImage } from "../components/SettingCard";
 import SettingForm, { SettingUsage } from "../components/SettingForm";
-import { blankSetting, settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
+import { settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
 import {useStoryTime,TimeChip,TimePanel} from "../components/StoryTime";
-import Timeline from "../components/Timeline";
 import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
 import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
 import { useReviews } from "../lib/reviews";
 import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
 import { initialProfile, validProfile } from "../lib/memory";
-import McpSettings from "../components/McpSettings";
 import { mcpApi } from "../lib/mcp-api";
 import { waitForMcpEditor, type EditorBusyReason } from "../lib/mcp-editor-ready";
 import { listen } from "@tauri-apps/api/event";
-import CloudSettings from "../components/CloudSettings";
 import { cloudApi } from "../lib/cloud-api";
-import { settleLocalWrites, localWriteGeneration, hasLocalWrites } from "../lib/project-api";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { type PlacementChange, settleLocalWrites, localWriteGeneration, hasLocalWrites } from "../lib/project-api";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { applyPlacementChange, rebaseRecoveryDraft, SaveFailures, SaveQueue, clearDraft, conflictRecords, removeConflictRecord, type ConflictRecord, type ConflictLocation, type ConflictDraft, linkPreview, manualTargetFor, otherDocuments, recoverable, searchIndex, type Draft } from "../lib/workspace";
+import { ProjectHealth, Recovery } from "../components/ProjectSafety";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
@@ -89,12 +89,13 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import RichEditor from "../components/RichEditor";
-import { countReferenceOccurrences, extractReferenceIds, removeDocumentReferences } from "../components/DocumentReference";
-import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds, removeManualDocumentLinks } from "../components/ManualLink";
+import { importEmbeddedImage, readClipboardFile, type ImportClipboardImages } from "../lib/richPaste";
+import RichEditor, { type ImagePickerTarget } from "../components/RichEditor";
+import { countReferenceOccurrences, extractReferenceIds } from "../components/DocumentReference";
+import { countManualDocumentLinkOccurrences, extractManualDocumentLinkIds } from "../components/ManualLink";
 import { FlagInspector } from "../components/FlagInspector";
-import { removeFlagReferences, renameFlagTokenTitles } from "../components/FlagReference";
-import { compareVersions, documentCharacterCount, documentOutline, documentPreviewPayload, documentSearchText, searchSnippet, type OutlineItem, type PreviewPayload, type PreviewPart } from "../lib/content-utils";
+import { alignFlagTokenTitles, flagTokenTitles, renameFlagTokenTitles } from "../components/FlagReference";
+import { compareVersions, documentCharacterCount, documentOutline, searchSnippet, type OutlineItem, type PreviewPayload, type PreviewPart } from "../lib/content-utils";
 import {
   projectApi,
   type Backlink,
@@ -107,6 +108,9 @@ import {
 } from "../lib/project-api";
 
 const Branches = lazy(() => import("../components/Branches"));
+const Timeline = lazy(() => import("../components/Timeline"));
+const McpSettings = lazy(() => import("../components/McpSettings"));
+const CloudSettings = lazy(() => import("../components/CloudSettings"));
 const ReadingRoom = lazy(() => import("../components/ReadingRoom"));
 const kinds: { value: DocumentKind; label: string }[] = [
   { value: "setting", label: "设定" },
@@ -238,6 +242,12 @@ type UpdateInfo = { version: string; title: string; url: string; publishedAt: st
 type NavigationEntry = { documentId: string; scrollTop: number; preview: boolean };
 type NavigationHistory = { entries: NavigationEntry[]; index: number };
 type WorkspaceState = { projectId: string; documentId: string; scrollTop: number; preview: boolean };
+// Navigation history is optional. Exhausted browser storage must not prevent a
+// pending document from reaching the database or block conflict recovery.
+function cacheWorkspace(key: string, value: unknown) {
+  try { localStorage.setItem(key, JSON.stringify(value)); }
+  catch { /* Keep the workspace usable without persisting its position. */ }
+}
 const WORKSPACE_STATE_KEY = "loreweave.workspace-state";
 const PROJECT_WORKSPACES_KEY = "loreweave.project-workspaces";
 const PROJECT_RECENCY_KEY = "loreweave.project-recency";
@@ -282,16 +292,13 @@ const autoSaveDelayOptions = [
   { value: 1000, label: "舒缓（1 秒）" },
   { value: 2000, label: "节省写入（2 秒）" },
 ];
-const imageMimeExtensions: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif" };
-function imageExtensionForFile(file: File) {
-  const fromName = file.name.match(/\.(png|jpe?g|gif|webp|avif)$/i)?.[1]?.toLowerCase();
-  return fromName === "jpeg" ? "jpg" : fromName ?? imageMimeExtensions[file.type] ?? null;
-}
 function assetSources(assets: ImageAsset[]) {
   return new Map(assets.map((asset) => [asset.id, convertFileSrc(asset.path)]));
 }
 function hydrateDocumentImageSources(documents: ProjectDocument[], sourceByAssetId: ReadonlyMap<string,string>) {
+  if (!sourceByAssetId.size) return documents;
   return documents.map((document) => {
+    if (!document.content.includes('"assetId"')) return document;
     try {
       const content = JSON.parse(document.content) as unknown;
       let changed = false;
@@ -359,16 +366,149 @@ function displayUpdatedAt(updatedAt: string) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+const importingImage = "正在导入图片…";
+const fetchingImage = "正在获取图片…";
 function statusTone(status: string) {
   if (status.includes("失败") || status.includes("无法")) return "is-error";
   if (status.includes("不能") || status.includes("不能为空") || status.includes("最多")) return "is-warning";
   return status === "所有更改已保存" ? "is-saved" : "";
 }
 
+type DeleteTarget = {
+  projectId: string;
+  id: string;
+  kind: DocumentKind;
+  title: string;
+} & ({ scope: "document"; revision: string } | { scope: "directory"; revisions: Record<string, string> });
+
+function matchesDeleteTarget(target: DeleteTarget, docs: ProjectDocument[], folders: ProjectDirectory[]) {
+  if (target.scope === "document") {
+    const doc = docs.find(d => d.id === target.id);
+    return doc?.revision === target.revision && doc.title === target.title && doc.kind === target.kind;
+  }
+  const folder = folders.find(f => f.id === target.id);
+  if (folder?.title !== target.title || folder.kind !== target.kind) return false;
+  const members = docs.filter(d => d.directoryId === target.id);
+  return members.length === Object.keys(target.revisions).length &&
+    members.every(d => d.revision && d.revision === target.revisions[d.id]);
+}
+
+type Placement = { projectId: string; directoryId: string | null; order: Map<string, number> };
+function placedDocuments(items: ProjectDocument[], placement: Placement) {
+  return items.map(item => {
+    const sortOrder = placement.order.get(item.id);
+    if (sortOrder === undefined || (item.directoryId === placement.directoryId && item.sortOrder === sortOrder)) return item;
+    return { ...item, directoryId: placement.directoryId, sortOrder };
+  });
+}
+
+type RowActions = {
+  hover: (event: React.MouseEvent, item: ProjectDocument) => void;
+  leave: () => void;
+  select: (id: string) => void;
+  menu: (event: React.MouseEvent, id: string) => void;
+  drag: (event: React.PointerEvent, item: ProjectDocument) => void;
+};
+const SidebarRow = memo(function SidebarRow({ item, actions, detailed, draggable, className }: {
+  item: ProjectDocument; actions: React.RefObject<RowActions>; detailed: boolean;
+  draggable: boolean; className: string;
+}) {
+  return <div role="button" tabIndex={0} data-document-id={item.id} data-document-kind={item.kind}
+    className={className}
+    onMouseEnter={event => actions.current.hover(event, item)}
+    onMouseLeave={() => actions.current.leave()}
+    onContextMenu={event => actions.current.menu(event, item.id)}
+    onKeyDown={event => {
+      if (event.key === "Enter" || event.key === " ") actions.current.select(item.id);
+    }}
+    onClick={() => actions.current.select(item.id)}>
+    <DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} />
+    {detailed ? <span className="lw-subtitle">{item.title}<small>{item.setting?.summary || "待补充介绍"}</small></span> : <span>{item.title}</span>}
+    {draggable && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={event => actions.current.drag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
+  </div>;
+});
+
+// Reconcile only the groups containing a changed, selected or dragged item.
+// Keep the DOM order used for keyboard focus and drop targets. Schedule
+// off-screen layout once per group instead of once per document.
+type RowGroup = {
+  items: ProjectDocument[]; actions: React.RefObject<RowActions>;
+  detailed: boolean; draggable: boolean; large: boolean;
+  active: string | null; dragging: string | null; over: string | null;
+};
+const SidebarGroup = memo(function SidebarGroup({items, actions, detailed, draggable, large, active, dragging, over}: RowGroup) {
+  const rows = items.map(item => <SidebarRow key={item.id} actions={actions} item={item} detailed={detailed}
+    draggable={draggable}
+    className={`${item.id === active ? "active " : ""}document-item ${dragging === item.id ? "is-dragging" : ""} ${over === item.id ? "is-drag-over" : ""}`} />);
+  if (!large) return rows;
+  return <div className="lw-doc-group" style={{
+    contentVisibility: items.some(item => item.id === active) ? "visible" : "auto",
+    containIntrinsicHeight: `auto ${items.length * (detailed ? 48 : 30)}px`,
+  }}>{rows}</div>;
+}, (a, b) => a.actions === b.actions && a.large === b.large && a.detailed === b.detailed &&
+  a.draggable === b.draggable && a.items.length === b.items.length &&
+  a.items.every((item, i) => item === b.items[i] &&
+    (item.id === a.active) === (item.id === b.active) &&
+    (item.id === a.dragging) === (item.id === b.dragging) &&
+    (item.id === a.over) === (item.id === b.over)));
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [project, setProject] = useState<Project | null>(null);
-  const [documents, setDocuments] = useState<ProjectDocument[]>([]);
+  const [project, setProjectState] = useState<Project | null>(null);
+  const selecting = useRef(0);
+  const activeProjectId = useRef<string | undefined>(undefined);
+  function setProject(next: Project | null) {
+    if (activeProjectId.current !== next?.id) {
+      profileRequest.current++;
+      setProfileDraft(null);
+      setSavingDocumentForm(false);
+      setDialog(current => current === "setting" || current === "document" || current === "directory" ? null : current);
+      setPlacement(null);
+      setDirectoryPlacement(null);
+      directoryDragRef.current = null;
+      directoryDragOverRef.current = null;
+      setPromotion(null);
+      setDeleteTarget(null);
+      setDeleteError("");
+      setImagePickerOpen(false);
+      setInspectorPreview(null);
+      setRenameDirectoryId(null);
+      setRenameDocumentId(null);
+      setDirectoryContextMenu(null);
+      setContextMenu(null);
+      dragRef.current = null;
+      dragOverRef.current = null;
+    }
+    activeProjectId.current = next?.id;
+    setProjectState(next);
+  }
+  // A refresh may start after navigation begins, while the old project is
+  // still rendered. Check both the navigation request and the committed ID.
+  function isActiveProject(request: number) {
+    return request === selecting.current && project?.id === activeProjectId.current;
+  }
+  const [workspaceDocs, setDocumentsState] = useState<ProjectDocument[]>([]);
+  // Only navigation, editing and local recovery operate on the entire workspace.
+  // All story, review, search and link pickers receive published documents.
+  const documents = useMemo(() => workspaceDocs.filter(d => !d.recovery), [workspaceDocs]);
+  const copies = useMemo(() => workspaceDocs.filter(d => d.recovery), [workspaceDocs]);
+  const repeatedCopyTitles = useMemo(() => {
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const doc of copies) {
+      if (seen.has(doc.title)) repeated.add(doc.title);
+      seen.add(doc.title);
+    }
+    return repeated;
+  }, [copies]);
+  // A save can commit before React renders its new revision. Follow-up writes
+  // need the committed base even in that interval.
+  const documentsRef = useRef(workspaceDocs);
+  function setDocuments(update: ProjectDocument[] | ((items: ProjectDocument[]) => ProjectDocument[])) {
+    const next = typeof update === "function" ? update(documentsRef.current) : update;
+    documentsRef.current = next;
+    setDocumentsState(next);
+  }
   const [activeId, setActiveId] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(
@@ -384,8 +524,8 @@ export default function App() {
   const [imageUrl, setImageUrl] = useState("");
   const [saveRemoteImage, setSaveRemoteImage] = useState(true);
   const [imageError, setImageError] = useState("");
-  const [imageInsertRequest, setImageInsertRequest] = useState<{ id: number; src: string; assetId: string | null; title: string } | null>(null);
-  const [imageInsertSequence, setImageInsertSequence] = useState(0);
+  const imagePickerRef = useRef<ImagePickerTarget | null>(null);
+  const imagePickerRevision = useRef(0);
   const [flagFocusRequest, setFlagFocusRequest] = useState<{ id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null>(null);
   const [sources, setSources] = useState(() => new Map<string, string>());
   function hydrateProject(items: ProjectDocument[], assets: ImageAsset[]) {
@@ -409,24 +549,30 @@ export default function App() {
   const [readingProject,readProject]=useState<string>();
   const [resumeTrial,offerResume]=useState(false);
   useEffect(()=>{readProject(undefined);offerResume(false)},[project?.id]);
-  async function openReader(){
-    if(!project)return;
-    try{
+  async function withSavedProject(open: (current: () => boolean) => void | Promise<void>, checkBusy = true) {
+    if (!project) return;
+    const request = selecting.current;
+    const current = () => isActiveProject(request);
+    try {
       await flushPendingSave();
       await settleLocalWrites();
-      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
-      readProject(project.id);
-    }catch(e){setStatus(String(e))}
+      if (!current()) return;
+      if (checkBusy && mcpBusyRef.current()) throw Error("请先处理草稿或等待同步完成");
+      await open(current);
+    } catch (error) {
+      if (current()) setStatus(String(error));
+    }
+  }
+  async function openReader() {
+    if (project) await withSavedProject(() => readProject(project.id));
   }
   useEffect(()=>setBranchView(undefined),[project?.id]);
-  async function openBranches(){
-    if(!project)return;
-    try{
-      await flushPendingSave();await settleLocalWrites();
-      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
+  async function openBranches() {
+    if (!project) return;
+    await withSavedProject(() => {
       story.refresh();
       setBranchView({projectId:project.id,active:true});
-    }catch(e){setStatus(String(e))}
+    });
   }
   const [relationRequest,showRelations]=useState<{projectId:string;request:RelationRequest;board:Board}>()
   useEffect(()=>{showRelations(undefined)},[project?.id])
@@ -451,7 +597,12 @@ export default function App() {
   const [typeColors, setTypeColors] = useState(() => new Map<string, TypeColor>());
   const [byType,setByType]=useState(()=>localStorage.getItem("lw-setting-view")==="type");
   const [savingDocumentForm, setSavingDocumentForm] = useState(false);
-  const [profileDraft,setProfileDraft]=useState<ProjectDocument|null>(null);
+  const profileRequest = useRef(0);
+  const [profileDraft, setProfileDraft] = useState<{
+    projectId: string; navigation: number; request: number; editGeneration: number; document: ProjectDocument;
+  } | null>(null);
+  const formContext = useRef({ activeId, dialog });
+  formContext.current = { activeId, dialog };
   const [renameProjectOpen, setRenameProjectOpen] = useState(false);
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -481,7 +632,6 @@ export default function App() {
   });
   const [collapsedDirectories, setCollapsedDirectories] = useState<Set<string>>(() => new Set());
   const [directories, setDirectories] = useState<ProjectDirectory[]>([]);
-  const [deleteDirectoryId, setDeleteDirectoryId] = useState<string | null>(null);
   const [referencePreviewCharacterLimit, setReferencePreviewCharacterLimit] = useState(() => {
     const saved = Number(localStorage.getItem("loreweave.reference-preview-limit"));
     return previewLimitOptions.includes(saved) ? saved : DEFAULT_REFERENCE_PREVIEW_CHARACTER_LIMIT;
@@ -547,16 +697,50 @@ export default function App() {
       return {};
     }
   })());
-  const [saveConflict, setSaveConflict] = useState<{ projectId: string; document: ProjectDocument } | null>(null);
-  const pendingSaveRef = useRef<{ projectId: string; document: ProjectDocument } | null>(null);
+  const [conflict, setConflict] = useState<{
+    draft: ConflictDraft;
+    location: ConflictLocation;
+    history?: ConflictRecord[];
+    removing?: boolean;
+  } | null>(null);
+  const saveConflict = conflict?.draft;
+  const [pendingSaveRef] = useState(() => new SaveQueue());
+  const placementWrite = useRef<Promise<void> | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [healthOpen,openHealth] = useState(false);
+  const [recovery,setRecovery] = useState<Draft[]>([]);
+  const draft = recovery[0];
+  const [draftAction, setDraftAction] = useState<"restore" | "copy" | "keep" | "publish" | null>(null);
+  const [promotion, setPromotion] = useState<{ doc: ProjectDocument; navigation: number; plain: boolean; error?: string } | null>(null);
+  const [copyError, setCopyError] = useState("");
+  const draftWrite = useRef<"savingCopies" | "writing" | null>(null);
+  const closeFlush=useRef(flushPendingSave);
+  closeFlush.current=flushPendingSave;
+  useEffect(()=>{
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let disposed=false, closing=false;
+    const win=getCurrentWindow();
+    const listener=win.onCloseRequested(async e=>{
+      if(disposed)return;
+      e.preventDefault();
+      if(closing)return;
+      closing=true;
+      try {
+        do { await closeFlush.current(); await settleLocalWrites(); } while(pendingSaveRef.busy);
+        await win.destroy();
+      } catch(e){setStatus("尚未关闭，保存失败 · "+String(e));closing=false;}
+    });
+    return ()=>{disposed=true;void listener.then(stop=>stop());};
+  },[pendingSaveRef]);
   const cloudBusyRef = useRef(false);
-  const cloudEditGeneration = useRef(0);
+  const workspaceEditGeneration = useRef(0);
+  const refreshSequence = useRef(0);
   const externalRefreshRef = useRef<() => Promise<void>>(async () => {});
   externalRefreshRef.current = refreshExternalChanges;
   const mcpBusyRef = useRef<() => EditorBusyReason | null>(() => "local_write");
-  mcpBusyRef.current = () => saveConflict ? "save_conflict"
+  mcpBusyRef.current = () => saveConflict || draft ? "save_conflict"
     : pendingSaveRef.current ? "pending_save"
-    : dialog==="setting" || hasLocalWrites() ? "local_write"
+    : dialog==="setting" || placementWrite.current || hasLocalWrites() ? "local_write"
     : cloudBusyRef.current ? "cloud_sync" : null;
   useEffect(() => {
     let disposed = false;
@@ -590,24 +774,47 @@ export default function App() {
     return () => { disposed = true; removers.forEach(fn => fn()); };
   }, []);
   async function refreshExternalChanges() {
+    if (project?.id !== activeProjectId.current) return;
     story.refresh();
-    const generation = cloudEditGeneration.current;
-    if (pendingSaveRef.current || hasLocalWrites()) { setStatus("AI 已修改项目；本地草稿保留，保存时将检查版本"); return; }
-    const items = await projectApi.listProjects();
-    const current = items.find(p => p.id === project?.id);
-    const docs = current ? await projectApi.listDocuments(current.id) : [];
-    const dirs = current ? await projectApi.listDirectories(current.id) : [];
-    const assets = current ? await projectApi.listImageAssets(current.id) : [];
-    const colors = current ? await projectApi.listSettingTypeColors(current.id) : {};
-    if (generation !== cloudEditGeneration.current || pendingSaveRef.current || hasLocalWrites()) return;
-    setProjects(orderProjectsByRecency(items));
-    if (project) {
-      setTypeColors(new Map(Object.entries(colors)));
-      setProject(current ?? null); setDocuments(hydrateProject(docs, assets)); setDirectories(dirs);
-      setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
+    if (pendingSaveRef.busy || hasLocalWrites()) {
+      setStatus("AI 已修改项目；本地草稿保留，保存时将检查版本");
+      return;
     }
-    setReferenceRevision(v => v + 1);
-    setStatus("AI 修改已同步到界面");
+    await refreshWorkspace("external");
+  }
+  async function refreshWorkspace(source: "external" | "cloud") {
+    const refresh = ++refreshSequence.current;
+    const request = selecting.current;
+    const editGeneration = workspaceEditGeneration.current;
+    const writeGeneration = localWriteGeneration;
+    const valid = () => refresh === refreshSequence.current && isActiveProject(request) &&
+      editGeneration === workspaceEditGeneration.current && writeGeneration === localWriteGeneration &&
+      !pendingSaveRef.busy && !hasLocalWrites();
+    try {
+      if (source === "cloud") {
+        const result = await cloudApi.sync();
+        if (result.error) throw new Error(result.error);
+        if (!valid()) return;
+      }
+      const items = await projectApi.listProjects();
+      if (!valid()) return;
+      const current = items.find(p => p.id === project?.id);
+      const data = current ? await loadProjectData(current.id) : null;
+      if (!valid()) return;
+      setProjects(orderProjectsByRecency(items));
+      if (project) {
+        setProject(current ?? null);
+        setTypeColors(new Map(Object.entries(data?.colors ?? {})));
+        const docs = data ? hydrateProject(data.rawItems, data.imageAssets) : [];
+        setDocuments(docs);
+        setDirectories(data?.directoryItems ?? []);
+        setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
+      }
+      setReferenceRevision(v => v + 1);
+      if (source === "external") setStatus("AI 修改已同步到界面");
+    } catch (error) {
+      if (valid()) throw error;
+    }
   }
   const cloudSyncRef = useRef<() => Promise<void>>(async () => {});
   cloudSyncRef.current = synchronizeCloud;
@@ -637,32 +844,21 @@ export default function App() {
     return () => { live = false; clearTimeout(timer); clearInterval(interval); window.removeEventListener("loreweave-local-saved", saved); window.removeEventListener("loreweave-cloud-configured", configured); window.removeEventListener("online", configured); };
   }, []);
   async function synchronizeCloud() {
-    if (cloudBusyRef.current) return;
+    const request = selecting.current;
+    if (cloudBusyRef.current || !isActiveProject(request)) return;
     cloudBusyRef.current = true;
     try {
       await flushPendingSave();
       await settleLocalWrites();
-      const editGeneration = cloudEditGeneration.current;
-      const writeGeneration = localWriteGeneration;
-      const result = await cloudApi.sync();
-      if (result.error) throw new Error(result.error);
-      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration || pendingSaveRef.current) return;
-      const items = await projectApi.listProjects();
-      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration) return;
-      setProjects(orderProjectsByRecency(items));
-      if (!project) return;
-      const current = items.find(p => p.id === project.id);
-      if (!current) { setProject(null); setDocuments([]); setDirectories([]); setActiveId(null); return; }
-      const [docs, dirs, assets] = await Promise.all([projectApi.listDocuments(current.id), projectApi.listDirectories(current.id), projectApi.listImageAssets(current.id)]);
-      if (editGeneration !== cloudEditGeneration.current || writeGeneration !== localWriteGeneration || pendingSaveRef.current) return;
-      setProject(current);
-      setDocuments(hydrateProject(docs, assets));
-      setDirectories(dirs);
-      setActiveId(id => docs.some(d => d.id === id) ? id : docs[0]?.id ?? null);
-      setReferenceRevision(v => v + 1);
+      if (!isActiveProject(request) || pendingSaveRef.busy || hasLocalWrites()) return;
+      await refreshWorkspace("cloud");
     } finally { cloudBusyRef.current = false; }
   }
 
+  const [directoryPlacement, setDirectoryPlacement] = useState<{ projectId: string; order: Map<string, number> } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [placement, setPlacement] = useState<Placement | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragOverDirectoryId, setDragOverDirectoryId] = useState<string | null>(null);
@@ -679,7 +875,13 @@ export default function App() {
     startY: number;
     dragging: boolean;
   } | null>(null);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const deletionValid = deleteTarget && deleteTarget.projectId === project?.id &&
+    (deleteTarget.scope === "directory" || deleteTarget.id === activeId) &&
+    matchesDeleteTarget(deleteTarget, workspaceDocs, directories);
+  useEffect(() => {
+    if (deleteTarget && !deletionValid && !deleting) cancelChangedDeletion();
+  }, [deleteTarget, deletionValid, deleting]);
   const [contextMenu, setContextMenu] = useState<{
     documentId: string;
     x: number;
@@ -687,13 +889,14 @@ export default function App() {
   } | null>(null);
   const [kindContextMenu, setKindContextMenu] = useState<{ kind: DocumentKind; x: number; y: number } | null>(null);
   const [directoryContextMenu, setDirectoryContextMenu] = useState<{ directoryId: string; x: number; y: number } | null>(null);
+  const [renaming, setRenaming] = useState(false);
   const [renameDocumentId, setRenameDocumentId] = useState<string | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
   const [renameDocumentError, setRenameDocumentError] = useState("");
   const [backlinks, setBacklinks] = useState<Backlink[]>([]);
   const [referenceRevision, setReferenceRevision] = useState(0);
   const isDayTheme = themeMode === "light" || (themeMode === "auto" && new Date(themeClock).getHours() >= 7 && new Date(themeClock).getHours() < 19);
-  const active = documents.find((document) => document.id === activeId) ?? null;
+  const active = workspaceDocs.find((document) => document.id === activeId) ?? null;
   const welcomeProjectMatches = useMemo(() => {
     const query = welcomeProjectQuery.trim().toLocaleLowerCase();
     return query ? projects.filter((item) => item.name.toLocaleLowerCase().includes(query)) : projects;
@@ -712,7 +915,7 @@ export default function App() {
       ...bodyDocuments.filter((document) => !document.directoryId).sort((left, right) => left.sortOrder - right.sortOrder),
     ];
   }, [directories, documents]);
-  const story=useStoryTime({projectId:project?.id,activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
+  const story=useStoryTime({projectId:project?.id,activeId:active?.recovery ? null : activeId,docs:readingBodyDocuments,status:setStatus,settings:documents,openRelations:point=>{void openRelations({stamp:point.stamp,edit:true})},
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
@@ -720,22 +923,21 @@ export default function App() {
   const activeBodyReadingIndex = active?.kind === "body" ? readingBodyDocuments.findIndex((document) => document.id === active.id) : -1;
   const previousBodyDocument = activeBodyReadingIndex > 0 ? readingBodyDocuments[activeBodyReadingIndex - 1] : null;
   const nextBodyDocument = activeBodyReadingIndex >= 0 && activeBodyReadingIndex < readingBodyDocuments.length - 1 ? readingBodyDocuments[activeBodyReadingIndex + 1] : null;
-  const visible = useMemo(
-    () =>
-      documents.filter(
-        (document) =>
-          !preview || !["note", "flag"].includes(document.kind),
-      ),
-    [documents, preview],
-  );
+  // Preview the drop in the sidebar only. A rejected write must never replace
+  // the editor's text, revision, or an edit queued while the drop was pending.
+  const visible = useMemo(() => {
+    const items = placement && placement.projectId === project?.id
+      ? placedDocuments(documents, placement) : documents;
+    return preview ? items.filter(d => d.kind !== "note" && d.kind !== "flag") : items;
+  }, [documents, placement, project?.id, preview]);
   const searchResults = useMemo(() => {
     const keyword = query.trim();
     if (!keyword) return [];
     const normalizedKeyword = keyword.toLocaleLowerCase();
     return documents.filter((document) => (!preview || !["note", "flag"].includes(document.kind)) && (searchKind === "all" || document.kind === searchKind)).flatMap((document): SearchResult[] => {
       const titleIndex = document.title.toLocaleLowerCase().indexOf(normalizedKeyword);
-      const content = documentSearchText(document.content);
-      const contentIndex = content.toLocaleLowerCase().indexOf(normalizedKeyword);
+      const {text:content, lower} = searchIndex(document);
+      const contentIndex = lower.indexOf(normalizedKeyword);
       if (titleIndex < 0 && contentIndex < 0) {
         const text=settingText(document);
         const hit=text.toLocaleLowerCase().indexOf(normalizedKeyword);
@@ -757,17 +959,24 @@ export default function App() {
       ),
     [iconQuery],
   );
+  const [selectOthers] = useState(() => otherDocuments());
+  const [selectSettings] = useState(() => otherDocuments("setting"));
+  const settingDocs = useMemo(() => selectSettings(documents, activeId), [documents, activeId, selectSettings]);
+  const others = useMemo(() => selectOthers(documents, activeId), [documents, activeId, selectOthers]);
   const referenceTargets = useMemo(
-    () => documents.filter((document) => document.kind === "setting" && document.id !== activeId).map((document) => { const preview = settingPreview(document, sources, referencePreviewCharacterLimit, typeColors); return { id: document.id, title: document.title, card:preview.card, aliases:document.setting?.aliases, description:typeLabel(document)+" · "+(document.setting?.summary||preview.text), preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId, referencePreviewCharacterLimit, sources, typeColors],
+    () => settingDocs.map((document) => { const preview = settingPreview(document, sources, referencePreviewCharacterLimit, typeColors); return { id: document.id, title: document.title, card:preview.card, aliases:document.setting?.aliases, description:typeLabel(document)+" · "+(document.setting?.summary||preview.text), preview: preview.text, previewParts: preview.parts }; }),
+    [settingDocs, referencePreviewCharacterLimit, sources, typeColors],
   );
+  const targetFor = useMemo(() => manualTargetFor(referencePreviewCharacterLimit), [referencePreviewCharacterLimit]);
   const manualLinkTargets = useMemo(
-    () => documents.filter((document) => document.id !== activeId && (document.kind === "body" || document.kind === "note")).sort((left, right) => Number(right.kind === "note") - Number(left.kind === "note")).map((document) => { const preview = documentPreviewPayload(document.content, referencePreviewCharacterLimit); return { id: document.id, title: document.title, kind: document.kind as "body" | "note", preview: preview.text, previewParts: preview.parts }; }),
-    [documents, activeId, referencePreviewCharacterLimit],
+    () => others.filter(d=>d.kind==="body" || d.kind==="note")
+      .sort((a,b)=>Number(b.kind==="note")-Number(a.kind==="note"))
+      .map(targetFor),
+    [others, targetFor],
   );
   const flagTargets = useMemo(
-    () => documents.filter((document) => document.kind === "flag" && document.id !== activeId),
-    [documents, activeId],
+    () => others.filter((document) => document.kind === "flag"),
+    [others],
   );
   const activeBodyLinks = useMemo(() => {
     if (active?.kind !== "body") return [];
@@ -835,6 +1044,12 @@ export default function App() {
     setImageError("");
     setActiveOutlineIndex(null);
   }, [activeId, preview]);
+  const editorReadOnly = preview || !!promotion;
+  useEffect(() => {
+    // The cancelled session's callbacks can no longer clear their progress.
+    // Leave any newer save or conflict message intact.
+    setStatus(message => message === importingImage || message === fetchingImage ? "已取消图片插入" : message);
+  }, [activeId, editorReadOnly]);
   useEffect(()=>{
     if(!inspectorPreview) return;
     const hide = ()=>setInspectorPreview(null);
@@ -900,7 +1115,7 @@ export default function App() {
     setPreviewReadingHintVisible(false);
   }, [activeId]);
   useEffect(() => {
-    if (!project || !active) { setBacklinks([]); return; }
+    if (!project || !active || active.recovery) { setBacklinks([]); return; }
     void projectApi.listBacklinks(project.id, active.id).then(setBacklinks).catch(() => setBacklinks([]));
   }, [project, active?.id, active?.kind, referenceRevision]);
   useEffect(() => {
@@ -985,7 +1200,7 @@ export default function App() {
       window.removeEventListener("blur", cancelDocumentDrag);
       document.body.classList.remove("is-document-dragging");
     };
-  }, [documents, project, preview, query]);
+  }, [documents, project, preview, query, placement]);
   useEffect(() => {
     const finishDirectoryDrag = () => {
       const drag = directoryDragRef.current;
@@ -1027,7 +1242,7 @@ export default function App() {
       window.removeEventListener("blur", cancelDirectoryDrag);
       document.body.classList.remove("is-directory-dragging");
     };
-  }, [directories, project, preview, query]);
+  }, [directories, project, preview, query, directoryPlacement]);
   function currentScrollTop() {
     return Math.max(0, pageWrapRef.current?.scrollTop ?? 0);
   }
@@ -1037,22 +1252,22 @@ export default function App() {
   function persistCurrentWorkspace(scrollTop = currentScrollTop(), mode = preview) {
     if (!project || !activeId) return scrollTop;
     documentPositionsRef.current[documentPositionKey(project.id, activeId)] = scrollTop;
-    localStorage.setItem(DOCUMENT_POSITIONS_KEY, JSON.stringify(documentPositionsRef.current));
+    cacheWorkspace(DOCUMENT_POSITIONS_KEY, documentPositionsRef.current);
     const workspace = {
       projectId: project.id,
       documentId: activeId,
       scrollTop,
       preview: mode,
     } satisfies WorkspaceState;
-    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(workspace));
+    cacheWorkspace(WORKSPACE_STATE_KEY, workspace);
     const workspaces = readProjectWorkspaces();
     workspaces[project.id] = workspace;
-    localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
+    cacheWorkspace(PROJECT_WORKSPACES_KEY, workspaces);
     return scrollTop;
   }
   function prioritizeProject(projectId: string) {
     const recent = [projectId, ...readProjectRecency().filter((id) => id !== projectId)];
-    localStorage.setItem(PROJECT_RECENCY_KEY, JSON.stringify(recent));
+    cacheWorkspace(PROJECT_RECENCY_KEY, recent);
     setProjects((items) => orderProjectsByRecency(items));
   }
   function onPageScroll() {
@@ -1071,7 +1286,7 @@ export default function App() {
     setNavigationHistory({ entries: [{ documentId, scrollTop, preview: mode }], index: 0 });
   }
   function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean; readingPosition?: "start" | "end" } = {}) {
-    if (!project || !documents.some((document) => document.id === documentId)) return;
+    if (!project || !workspaceDocs.some((document) => document.id === documentId)) return;
     const nextPreview = options.preview ?? preview;
     const currentScroll = persistCurrentWorkspace();
     const targetScroll = options.readingPosition === "start" ? 0 : storedScrollTop(project.id, documentId);
@@ -1092,7 +1307,7 @@ export default function App() {
     setPreview(nextPreview);
     pendingScrollRestoreRef.current = options.readingPosition === "end" ? "end" : targetScroll;
     documentPositionsRef.current[documentPositionKey(project.id, documentId)] = targetScroll;
-    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId, scrollTop: targetScroll, preview: nextPreview } satisfies WorkspaceState));
+    cacheWorkspace(WORKSPACE_STATE_KEY, { projectId: project.id, documentId, scrollTop: targetScroll, preview: nextPreview } satisfies WorkspaceState);
   }
   function setDocumentMode(nextPreview: boolean) {
     if (!activeId) return;
@@ -1110,7 +1325,7 @@ export default function App() {
     const targetIndex = navigationHistory.index + direction;
     if (targetIndex < 0 || targetIndex >= navigationHistory.entries.length) return;
     const target = navigationHistory.entries[targetIndex];
-    if (!documents.some((document) => document.id === target.documentId)) return;
+    if (!workspaceDocs.some((document) => document.id === target.documentId)) return;
     const currentScroll = persistCurrentWorkspace();
     setNavigationHistory((history) => {
       const entries = [...history.entries];
@@ -1122,7 +1337,7 @@ export default function App() {
     setActiveId(target.documentId);
     setPreview(target.preview);
     pendingScrollRestoreRef.current = target.scrollTop;
-    localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: target.documentId, scrollTop: target.scrollTop, preview: target.preview } satisfies WorkspaceState));
+    cacheWorkspace(WORKSPACE_STATE_KEY, { projectId: project.id, documentId: target.documentId, scrollTop: target.scrollTop, preview: target.preview } satisfies WorkspaceState);
   }
   function navigatePreviewBody(direction: -1 | 1) {
     if (!preview || active?.kind !== "body" || previewBoundaryNavigationRef.current === active.id) return;
@@ -1210,27 +1425,47 @@ export default function App() {
       setStatus(`无法读取本地项目：${String(error)}`);
     }
   }
+  function openFromPicker(next: Project) {
+    const task = selectProject(next);
+    const request = selecting.current;
+    void task.catch(error => {
+      if (request === selecting.current) setStatus("打开项目失败 · " + String(error));
+    });
+  }
+  async function loadProjectData(id: string) {
+    const [published, directoryItems, imageAssets, colors, drafts] = await Promise.all([
+      projectApi.listDocuments(id),
+      projectApi.listDirectories(id),
+      projectApi.listImageAssets(id),
+      projectApi.listSettingTypeColors(id),
+      projectApi.listRecoveryDrafts(id),
+    ]);
+    return { rawItems: [...published, ...drafts], directoryItems, imageAssets, colors };
+  }
   async function selectProject(next: Project, workspace: WorkspaceState | null = null) {
-    cloudEditGeneration.current += 1;
+    const request=++selecting.current;
+    const generation = ++workspaceEditGeneration.current;
     persistCurrentWorkspace();
     await flushPendingSave();
+    if (request !== selecting.current) return;
     setMemoryRequest(null);
     setReviewRequest(null);
-    setProject(next);
     setStatus("正在读取文档…");
-    const [rawItems, directoryItems, imageAssets, colors] = await Promise.all([
-      projectApi.listDocuments(next.id),
-      projectApi.listDirectories(next.id),
-      projectApi.listImageAssets(next.id),
-      projectApi.listSettingTypeColors(next.id),
-    ]);
+    const { rawItems, directoryItems, imageAssets, colors } = await loadProjectData(next.id);
+    if (request !== selecting.current) return;
+    await flushPendingSave();
+    if (request !== selecting.current) return;
+    if (next.id === project?.id && generation !== workspaceEditGeneration.current) return;
+    setProject(next);
+    openHealth(false);
     setTypeColors(new Map(Object.entries(colors)));
     const items = hydrateProject(rawItems, imageAssets);
+    try {setRecovery(recoverable(next.id,items));} catch {setRecovery([]);}
     setDocuments(items);
     setDirectories(directoryItems);
     const restoredWorkspace = workspace ?? readProjectWorkspaces()[next.id] ?? null;
     const restoredDocument = items.find((item) => item.id === restoredWorkspace?.documentId) ?? items[0] ?? null;
-    const restoredPreview = Boolean(restoredWorkspace?.preview) && restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag";
+    const restoredPreview = Boolean(restoredWorkspace?.preview) && (!!restoredDocument?.recovery || (restoredDocument?.kind !== "note" && restoredDocument?.kind !== "flag"));
     const restoredScroll = restoredDocument
       ? restoredWorkspace?.documentId === restoredDocument.id ? Math.max(0, restoredWorkspace.scrollTop) : storedScrollTop(next.id, restoredDocument.id)
       : 0;
@@ -1241,10 +1476,10 @@ export default function App() {
     if (restoredDocument) {
       documentPositionsRef.current[documentPositionKey(next.id, restoredDocument.id)] = restoredScroll;
       const restoredState = { projectId: next.id, documentId: restoredDocument.id, scrollTop: restoredScroll, preview: restoredPreview } satisfies WorkspaceState;
-      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(restoredState));
+      cacheWorkspace(WORKSPACE_STATE_KEY, restoredState);
       const workspaces = readProjectWorkspaces();
       workspaces[next.id] = restoredState;
-      localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
+      cacheWorkspace(PROJECT_WORKSPACES_KEY, workspaces);
     }
     prioritizeProject(next.id);
     setStatus(items.length ? "所有更改已保存" : "新建一篇文档开始写作");
@@ -1267,62 +1502,62 @@ export default function App() {
     return () => { window.removeEventListener("loreweave-timeline-changed",timelineChanged); window.removeEventListener("loreweave-review-changed", reviewChanged); window.removeEventListener("loreweave-memory-changed", memoryChanged); };
   });
   const relationPending=relationCount(story.board)
-  async function openRelations(request:RelationRequest={}):Promise<void>{
-    if(!project)return;
-    try{
-      const editor=story.editor
-      const excerpt=editor&&!editor.isDestroyed?editor.state.doc.textBetween(editor.state.selection.from,editor.state.selection.to,"\n"):""
-      await flushPendingSave();await settleLocalWrites()
-      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")
-      const board=await timelineApi.load(project.id)
-      let source
-      if(request.stamp&&!request.stamp.eventId&&active?.kind==="body"){
-        const latest=(await projectApi.listDocuments(project.id)).find(d=>d.id===active.id)
-        if(latest?.revision)source={id:active.id,revision:latest.revision,excerpt}
+  async function openRelations(request: RelationRequest = {}) {
+    if (!project) return;
+    const editor = story.editor;
+    const excerpt = editor && !editor.isDestroyed
+      ? editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to, "\n") : "";
+    await withSavedProject(async current => {
+      const board = await timelineApi.load(project.id);
+      if (!current()) return;
+      let source;
+      if (request.stamp && !request.stamp.eventId && active?.kind === "body") {
+        const latest = await projectApi.readDocument(project.id, active.id);
+        if (!current()) return;
+        if (latest?.revision) source = { id: active.id, revision: latest.revision, excerpt };
       }
-      showRelations({projectId:project.id,board,request:{routeId:active?.kind==="body"&&!request.edit?story.routeId:undefined,...request,source}})
-    }catch(e){setStatus(String(e))}
+      showRelations({
+        projectId: project.id, board,
+        request: { routeId: active?.kind === "body" && !request.edit ? story.routeId : undefined, ...request, source },
+      });
+    });
   }
   async function openTimeline(request?: TimelineRequest) {
-    if(!project)return;
-    try{
-      await flushPendingSave();
-      await settleLocalWrites();
-      if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成");
+    if (!project) return;
+    await withSavedProject(() => {
       setMemoryRequest(null);
       setTimelineSession(current => openTimelineSession(current, project.id, request));
-    }catch(e){setStatus(String(e))}
+    });
   }
-  async function openReviews(selection?:string, reviewId?:string, local = false, inspection?:import("../lib/audit").AuditOpen) {
+  async function openReviews(selection?: string, reviewId?: string, local = false, inspection?: import("../lib/audit").AuditOpen) {
     if (!project) return;
-    try {
-      await flushPendingSave();
-      await settleLocalWrites();
-      if (mcpBusyRef.current()) throw new Error("请先处理草稿或等待同步完成");
+    await withSavedProject(() => {
       reviews.reload();
       setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection });
-    } catch(e) { setStatus(String(e)); }
+    });
   }
   async function openMemory(request: LibraryRequest) {
     setProjectMenuOpen(false);
-    try {
-      await flushPendingSave();
-      await settleLocalWrites();
-      if (project) setMemoryRequest({ ...request, projectId: project.id });
-    } catch (e) { setStatus(String(e)); }
+    if (project) await withSavedProject(() => setMemoryRequest({ ...request, projectId: project.id }), false);
   }
   async function createProject() {
     if (!projectName.trim() || !validProfile(newProfile)) return;
+    const request = selecting.current;
+    try { await flushPendingSave(); } catch { return; }
+    if (!isActiveProject(request)) return;
     const created = await projectApi.createProject(projectName.trim(), newProfile);
-    setNewProfile(initialProfile);
     setProjects((items) => orderProjectsByRecency([...items, created]));
+    if (!isActiveProject(request)) return;
+    setNewProfile(initialProfile);
     setProjectName("");
     setDialog(null);
     await selectProject(created);
   }
   async function renameProject() {
     if (!project || !projectRenameName.trim()) return;
+    const request = selecting.current;
     const renamed = await projectApi.renameProject(project.id, projectRenameName.trim());
+    if (!isActiveProject(request)) return;
     setProjects((items) => orderProjectsByRecency(items.map((item) => item.id === renamed.id ? renamed : item)));
     setProject(renamed);
     setProjectRenameName("");
@@ -1332,14 +1567,17 @@ export default function App() {
   async function deleteProject() {
     if (!project) return;
     const deletedId = project.id;
+    const request = ++selecting.current;
     await flushPendingSave();
+    if (!isActiveProject(request)) return;
     await projectApi.deleteProject(deletedId);
+    if (!isActiveProject(request)) return;
     const remaining = projects.filter((item) => item.id !== deletedId);
     setProjects(remaining);
-    localStorage.setItem(PROJECT_RECENCY_KEY, JSON.stringify(readProjectRecency().filter((id) => id !== deletedId)));
+    cacheWorkspace(PROJECT_RECENCY_KEY, readProjectRecency().filter((id) => id !== deletedId));
     const workspaces = readProjectWorkspaces();
     delete workspaces[deletedId];
-    localStorage.setItem(PROJECT_WORKSPACES_KEY, JSON.stringify(workspaces));
+    cacheWorkspace(PROJECT_WORKSPACES_KEY, workspaces);
     setDeleteProjectOpen(false);
     setProjectMenuOpen(false);
     setDocuments([]);
@@ -1353,45 +1591,94 @@ export default function App() {
   }
   async function exportCurrentProject() {
     if (!project) return;
-    await flushPendingSave();
+    const request = selecting.current;
+    try { await flushPendingSave(); } catch { return; }
+    if (!isActiveProject(request)) return;
     const destination = await saveFileDialog({
       defaultPath: `${project.name}.loreweave`,
       filters: [{ name: "Loreweave 项目备份", extensions: ["loreweave"] }],
     });
-    if (typeof destination !== "string") return;
+    if (typeof destination !== "string" || !isActiveProject(request)) return;
     setStatus("正在导出项目备份…");
     try {
       await projectApi.exportProject(project.id, destination);
-      setStatus("项目备份已导出");
+      if (isActiveProject(request)) setStatus("项目备份已导出");
     } catch (error) {
-      setStatus(`导出备份失败：${String(error)}`);
+      if (isActiveProject(request)) setStatus(`导出备份失败：${String(error)}`);
     }
   }
+  function notify(message: string) {
+    if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
+    setNotification(message);
+    notificationTimer.current = window.setTimeout(() => setNotification(null), 6000);
+  }
   async function importProjectBackup() {
-    const source = await openFileDialog({
-      multiple: false,
-      directory: false,
-      filters: [{ name: "Loreweave 项目备份", extensions: ["loreweave"] }],
-    });
-    if (typeof source !== "string") return;
-    setStatus("正在导入项目备份…");
+    if (importing) return;
+    setImporting(true);
+    const request = selecting.current;
     try {
-      const restored = await projectApi.importProject(source);
-      const items = await projectApi.listProjects();
-      setProjects(orderProjectsByRecency(items));
+      let restored: Project;
+      try {
+        const source = await openFileDialog({
+          multiple: false,
+          directory: false,
+          filters: [{ name: "Loreweave 项目备份", extensions: ["loreweave"] }],
+        });
+        if (typeof source !== "string" || !isActiveProject(request)) return;
+        try {
+          await flushPendingSave();
+          await settleLocalWrites();
+          if (pendingSaveRef.busy) await flushPendingSave();
+        } catch (error) {
+          if (isActiveProject(request)) {
+            setStatus("当前项目保存失败，尚未导入备份 · " + String(error));
+            notify("当前项目保存失败，尚未导入备份");
+          }
+          return;
+        }
+        if (!isActiveProject(request)) return;
+        setStatus("正在导入项目备份…");
+        restored = await projectApi.importProject(source);
+      } catch (error) {
+        if (isActiveProject(request)) {
+          setStatus("导入备份失败 · " + String(error));
+          notify("导入备份失败 · " + String(error));
+        }
+        return;
+      }
+      // Import is committed. Keep the project selectable even if opening it fails.
+      setProjects(items => orderProjectsByRecency([...items.filter(item => item.id !== restored.id), restored]));
+      const imported = `已导入项目「${restored.name}」`;
+      if (!isActiveProject(request)) {
+        notify(imported + "，可从项目列表打开");
+        return;
+      }
       setSettingsOpen(false);
       setProjectMenuOpen(false);
-      await selectProject(restored);
-      setStatus("项目备份已导入");
-      if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
-      setNotification(`已成功导入项目「${restored.name}」`);
-      notificationTimer.current = window.setTimeout(() => setNotification(null), 3600);
-    } catch (error) {
-      setStatus(`导入备份失败：${String(error)}`);
+      const opening = selectProject(restored);
+      const navigation = selecting.current;
+      try {
+        await opening;
+      } catch (error) {
+        if (navigation === selecting.current) {
+          const message = imported + "，暂时无法打开。请从项目列表重试，无需重复导入";
+          setStatus(message + " · " + String(error));
+          notify(message);
+        }
+        return;
+      }
+      if (navigation === selecting.current && activeProjectId.current === restored.id) {
+        setStatus("项目备份已导入");
+        notify(imported);
+      }
+    } finally {
+      setImporting(false);
     }
   }
   async function returnToWelcome() {
+    const request = ++selecting.current;
     await flushPendingSave();
+    if (!isActiveProject(request)) return;
     persistCurrentWorkspace();
     setProjectMenuOpen(false);
     setProjectPickerOpen(false);
@@ -1404,71 +1691,307 @@ export default function App() {
     setQuery("");
     setStatus(projects.length ? "选择一个项目继续创作，或创建新的故事世界" : "创建一个项目，开始编织故事世界");
   }
-  async function editSetting(doc:ProjectDocument) {
-    if(!project || doc.kind!=="setting") return;
-    try{
+  async function editSetting(doc: ProjectDocument) {
+    if (!project || doc.kind !== "setting") return;
+    const navigation = selecting.current;
+    const request = ++profileRequest.current;
+    const editGeneration = workspaceEditGeneration.current;
+    const current = () => isActiveProject(navigation) && request === profileRequest.current &&
+      formContext.current.activeId === doc.id && !formContext.current.dialog;
+    try {
       await flushPendingSave();
       await settleLocalWrites();
-      const [items, assets] = await Promise.all([projectApi.listDocuments(project.id),projectApi.listImageAssets(project.id)]);
-      const fresh=items.find(d=>d.id===doc.id);
-      if(!fresh)throw new Error("设定已删除，请刷新项目");
-      setSources(assetSources(assets));
-      setProfileDraft(fresh);
+      if (!current()) return;
+      const [fresh, assets] = await Promise.all([
+        projectApi.readDocument(project.id, doc.id), projectApi.listImageAssets(project.id),
+      ]);
+      if (!current()) return;
+      if (!fresh || fresh.id !== doc.id || fresh.kind !== "setting") throw Error("设定已删除，请刷新项目");
+      if (editGeneration !== workspaceEditGeneration.current || pendingSaveRef.latest(project.id, doc.id)) {
+        setStatus("正文已继续编辑，请保存后重新打开设定资料");
+        return;
+      }
+      const images = assetSources(assets);
+      const [document] = hydrateDocumentImageSources([fresh], images);
+      setSources(images);
+      setDocuments(items => items.map(item => item.id === doc.id ? document : item));
+      setProfileDraft({ projectId: project.id, navigation, request, editGeneration, document });
       setDocumentName(fresh.title);
       setDialog("setting");
-    }catch(e){setStatus(String(e));}
+    } catch (error) {
+      if (current()) setStatus(String(error));
+    }
   }
-  async function saveSetting(setting:SettingProfile, typeColor?:TypeColor){
-    if(!project||!profileDraft)return;
-    const next={...profileDraft,title:documentName.trim(),setting};
-    const saved=await projectApi.saveDocument(project.id,next,typeColor);
+  async function saveSetting(setting: SettingProfile, typeColor?: TypeColor) {
+    if (!profileDraft || profileDraft.projectId !== project?.id) throw Error("请在原项目中重新打开设定资料");
+    const { projectId, navigation, request, editGeneration, document } = profileDraft;
+    const current = () => isActiveProject(navigation) && request === profileRequest.current;
+    const edited = () => workspaceEditGeneration.current !== editGeneration || !!pendingSaveRef.latest(projectId, document.id);
+    if (!current()) throw Error("项目已切换，请重新打开设定资料");
+    if (edited()) throw Error("正文已继续编辑，请保存后重新打开设定资料");
+    const next = { ...document, title: documentName.trim(), setting };
+    const saved = await projectApi.saveDocument(projectId, next, typeColor);
+    if (!current()) return;
     if (typeColor) setTypeColors(prev => new Map(prev).set(setting.custom, typeColor));
-    setDocuments(items=>items.map(d=>d.id===next.id?{...d,title:saved.title,setting,revision:saved.revision,updatedAt:saved.updatedAt}:d));
-    setReferenceRevision(n=>n+1);
-    setDialog(null);setProfileDraft(null);setStatus("设定已保存");
-    void createAutomaticBackup(project.id);
+    // Never attach a committed revision to a different body. A concurrent edit
+    // keeps its own base revision and goes through the normal conflict check.
+    if (!edited()) {
+      const [complete] = hydrateDocumentImageSources([saved], sources);
+      setDocuments(items => items.map(item => item.id === saved.id ? complete : item));
+      setStatus("设定已保存");
+    } else {
+      setStatus("资料已保存，已保留期间编辑的正文，请核对版本");
+    }
+    setReferenceRevision(n => n + 1);
+    setDialog(null);
+    setProfileDraft(null);
+    void createAutomaticBackup(projectId);
   }
   async function createDocument(setting?:SettingProfile, typeColor?:TypeColor) {
     if (!project) return;
+    const request = selecting.current;
     const title = documentName.trim() || "未命名文档";
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setDocumentTitleError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符`); return; }
     if (documents.some((document) => document.kind === documentKind && document.title === title)) { setDocumentTitleError("同一文档类型下不能使用重复标题"); return; }
     try {
       await flushPendingSave();
+      if (!isActiveProject(request)) return;
       const created = await projectApi.createDocument(project.id, title, documentKind, newDocumentDirectoryId,setting,typeColor);
+      if (!isActiveProject(request)) return;
       if (setting && typeColor) setTypeColors(prev => new Map(prev).set(setting.custom, typeColor));
       setDocuments((items) => [...items, created]);
       setActiveId(created.id);
       setPreview(false);
       pendingScrollRestoreRef.current = 0;
       resetNavigation(created.id);
-      localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify({ projectId: project.id, documentId: created.id, scrollTop: 0, preview: false } satisfies WorkspaceState));
+      cacheWorkspace(WORKSPACE_STATE_KEY, { projectId: project.id, documentId: created.id, scrollTop: 0, preview: false } satisfies WorkspaceState);
       setDocumentName("");
       setNewDocumentDirectoryId(null);
       setDocumentTitleError("");
       setDialog(null);
       setStatus("所有更改已保存");
     } catch (error) {
+      if (!isActiveProject(request)) return;
       if(setting)throw error;
       setDocumentTitleError(String(error));
     }
   }
-  async function persistDocument(projectId: string, document: ProjectDocument) {
-    let saved: ProjectDocument;
-    try { saved = await projectApi.saveDocument(projectId, document); }
-    catch (error) {
-      if (String(error).includes("VERSION_CONFLICT")) {
-        const draft = { projectId, document: pendingSaveRef.current?.document.id === document.id ? pendingSaveRef.current.document : document };
-        try { localStorage.setItem("loreweave-conflict-draft", JSON.stringify(draft)); } catch { /* Keep the in-memory draft even when browser storage is full. */ }
-        setSaveConflict(draft);
+  function dismissRecovery(item: Draft) {
+    // Match the exact snapshot. A late completion must not consume a newer
+    // draft of the same document or the next item in the queue.
+    setRecovery(items => items.filter(candidate => candidate !== item));
+  }
+  async function restoreDraft(item: Draft) {
+    if (draftWrite.current || item.projectId !== activeProjectId.current) return;
+    const request = selecting.current;
+    draftWrite.current = "writing";
+    setDraftAction("restore");
+    try {
+      const [doc] = hydrateDocumentImageSources([item.document], sources);
+      let restored = doc;
+      if (!doc.recovery?.detached && doc.content.includes("flagToken")) {
+        const titles = new Map(documentsRef.current.filter(d => !d.recovery && d.kind === "flag").map(d => [d.id, d.title]));
+        restored = { ...doc, content: alignFlagTokenTitles(doc.content, titles) };
+      }
+      const saved = await persistDocument(item.projectId, restored);
+      clearDraft(item);
+      if (!isActiveProject(request)) return;
+      setDocuments(items => items.map(d => d.id === doc.id ? saved : d));
+      dismissRecovery(item);
+      navigateToDocument(doc.id, { preview: false });
+      setStatus("已恢复草稿");
+    } catch (error) {
+      if (isActiveProject(request) && String(error).includes("VERSION_CONFLICT")) {
+        dismissRecovery(item);
+        showConflict(item);
+        return;
       }
       throw error;
+    } finally {
+      draftWrite.current = null;
+      setDraftAction(null);
     }
-    setDocuments((items) => items.map((item) => item.id === document.id ? { ...item, updatedAt: saved.updatedAt, revision: saved.revision } : item));
-    if (pendingSaveRef.current?.document.id === document.id) pendingSaveRef.current.document.revision = saved.revision;
-
-    setReferenceRevision((revision) => revision + 1);
+  }
+  function openConflictHistory() {
+    setCopyError("");
+    try {
+      const history = conflictRecords();
+      setConflict(history.length ? { draft: history[0].draft, location: "conflict", history } : null);
+      if (!history.length) setStatus("没有保存的冲突草稿");
+    } catch {
+      setStatus("无法读取本机冲突草稿");
+    }
+  }
+  function removeSelectedConflict() {
+    const record = conflict?.history?.find(item => item.draft === conflict.draft);
+    if (!record || !conflict?.removing || draftWrite.current) return;
+    try {
+      removeConflictRecord(record);
+      openConflictHistory();
+    } catch {
+      setCopyError("无法移除此记录，请检查本机存储后重试");
+    }
+  }
+  function showConflict(draft: ConflictDraft) {
+    setCopyError("");
+    setConflict({ draft, location: pendingSaveRef.protectConflict(draft) });
+  }
+  async function finishConflict(draft: ConflictDraft, copied: boolean) {
+    const latest = pendingSaveRef.latest(draft.projectId, draft.document.id);
+    if (latest && latest !== draft) {
+      showConflict(latest);
+      return;
+    }
+    if (copied) pendingSaveRef.markSaved(draft);
+    else if (!pendingSaveRef.keepConflict(draft)) {
+      setConflict({ draft, location: "memory" });
+      setStatus("本机暂存失败，已保留当前窗口中的修改");
+      return;
+    }
+    setConflict(null);
+    await flushPendingSave();
+    await refreshExternalChanges();
+  }
+  async function resolveConflict(item: ConflictDraft, copy: boolean) {
+    if (draftWrite.current) return;
+    draftWrite.current = "writing";
+    setDraftAction(copy ? "copy" : "keep");
+    setCopyError("");
+    let committed = false;
+    let destination: string | undefined;
+    try {
+      if (copy) {
+        // The editable copy may live in a recovery project after the original
+        // was deleted. Flush its actual owner before checking for a duplicate.
+        // Never retry the conflicting write itself as a prerequisite to copying it.
+        const owner = activeProjectId.current;
+        if (owner && pendingSaveRef.hasPendingRecovery(owner) && !pendingSaveRef.latest(item.projectId, item.document.id)) {
+          draftWrite.current = "savingCopies";
+          await flushPendingSave();
+          draftWrite.current = "writing";
+        }
+        const doc = item.document;
+        const suffix = item.at?.toString().slice(-6) ?? doc.id.slice(-6);
+        const title = Array.from(doc.title).slice(0, 10).join("") + "草稿" + suffix;
+        destination = await projectApi.createRecoveryCopy(item.projectId, { ...doc, title }, item.at);
+        committed = true;
+      }
+      await finishConflict(item, copy);
+      if (destination) setStatus(destination === item.projectId ? "副本已保存到项目的「恢复草稿」" : "副本已保存到「恢复草稿」项目，请核对图片与关联");
+    } catch (error) {
+      const message = (committed ? "草稿副本已保存，刷新失败" : copy ? "保存草稿副本失败" : "读取最新版本失败") + " · " + String(error);
+      if (!committed) setCopyError(message);
+      setStatus(message);
+    } finally {
+      draftWrite.current = null;
+      setDraftAction(null);
+    }
+  }
+  async function preparePromotion(doc: ProjectDocument) {
+    if (!project || draftWrite.current) return;
+    const request = selecting.current;
+    try {
+      await flushPendingSave();
+      if (!isActiveProject(request) || formContext.current.activeId !== doc.id || pendingSaveRef.busy) return;
+      const current = documentsRef.current.find(d => d.id === doc.id);
+      if (current?.recovery && current.revision) {
+        setDocumentName(current.title);
+        setPromotion({ doc: current, navigation: request, plain: current.recovery.detached });
+      }
+    } catch { /* The save queue already shows a recoverable error. */ }
+  }
+  async function publishCopy(setting?: SettingProfile, typeColor?: TypeColor) {
+    if (!project || !promotion?.doc.revision || draftWrite.current) return;
+    const { doc, plain, navigation: request } = promotion;
+    if (!isActiveProject(request)) throw Error("项目已切换，请重新打开草稿");
+    const current = documentsRef.current.find(d => d.id === doc.id);
+    if (pendingSaveRef.busy || current?.revision !== doc.revision || formContext.current.activeId !== doc.id) {
+      setPromotion(null);
+      setStatus("草稿已变化，请重新核对后再转正");
+      return;
+    }
+    draftWrite.current = "writing";
+    setDraftAction("publish");
+    try {
+      const profile = setting ? { title: documentName.trim(), setting, typeColor } : undefined;
+      const saved = await projectApi.promoteRecoveryDraft(project.id, doc.id, promotion.doc.revision, plain, profile);
+      if (!isActiveProject(request)) return;
+      if (setting && typeColor) setTypeColors(prev => new Map(prev).set(setting.custom, typeColor));
+      const [published] = hydrateDocumentImageSources([saved], sources);
+      setDocuments(items => [...items.filter(d => d.id !== saved.id && (plain || d.id !== doc.id)), published]);
+      setPromotion(null);
+      setActiveId(saved.id);
+      setPreview(false);
+      resetNavigation(saved.id);
+      setReferenceRevision(v => v + 1);
+      setStatus(plain ? "已生成正式文档，完整草稿仍保留" : "草稿已转为正式文档");
+      void createAutomaticBackup(project.id);
+    } catch (error) {
+      if (setting) throw error;
+      if (isActiveProject(request)) setPromotion({ ...promotion, error: String(error) });
+    } finally {
+      draftWrite.current = null;
+      setDraftAction(null);
+    }
+  }
+  async function persistDocument(projectId: string, document: ProjectDocument) {
+    const { renamedLinks, ...saved } = document.recovery
+      ? await projectApi.saveRecoveryDraft(projectId, document)
+      : await projectApi.saveDocument(projectId, document);
+    if (activeProjectId.current !== projectId) return saved;
+    // Apply only the token title to a newer local draft based on the same
+    // revision. Never give an unrelated, stale draft the new version number.
+    const links = new Map<string, ProjectDocument>();
+    const rebased = new Map<Draft, Draft>();
+    const recovering = new Map(recovery.filter(d => d.projectId === projectId).map(d => [d.document.id, d]));
+    function applyLinkedUpdate(id: string, update: (item: ProjectDocument) => ProjectDocument, fallback: ProjectDocument) {
+      pendingSaveRef.rebase(projectId, id, update);
+      const pending = pendingSaveRef.latest(projectId, id);
+      const waiting = recovering.get(id);
+      if (waiting && !pending) rebased.set(waiting, rebaseRecoveryDraft(waiting, update));
+      links.set(id, pending?.document ?? fallback);
+    }
+    for (const { previousRevision, ...linked } of renamedLinks ?? []) {
+      const rename = (item: ProjectDocument) => item.revision !== previousRevision ? item : {
+        ...item, revision: linked.revision, updatedAt: linked.updatedAt,
+        content: renameFlagTokenTitles(item.content, saved.id, saved.title),
+      };
+      applyLinkedUpdate(linked.id, rename, hydrateDocumentImageSources([linked], sources)[0]);
+    }
+    // Recovery copies never appear in the official reference index. Their Flag
+    // titles are derived on read, without changing the copy's stored revision.
+    if (!saved.recovery && saved.kind === "flag") {
+      const rename = (item: ProjectDocument) => {
+        if (!item.recovery || item.recovery.detached) return item;
+        const content = renameFlagTokenTitles(item.content, saved.id, saved.title);
+        return content === item.content ? item : { ...item, content };
+      };
+      for (const item of documentsRef.current) {
+        if (item.recovery && !item.recovery.detached) applyLinkedUpdate(item.id, rename, rename(item));
+      }
+    }
+    const corrected = saved.content !== document.content && !document.recovery?.detached
+      ? flagTokenTitles(saved.content) : undefined;
+    const align = (item: ProjectDocument) => {
+      if (!corrected?.size || item.revision !== document.revision) return item;
+      const content = alignFlagTokenTitles(item.content, corrected);
+      return content === item.content ? item : { ...item, content };
+    };
+    if (corrected?.size && pendingSaveRef.latest(projectId, document.id)?.document !== document)
+      pendingSaveRef.rebase(projectId, document.id, align);
+    if (rebased.size) setRecovery(items => items.map(item => rebased.get(item) ?? item));
+    setDocuments(items => items.map(item => {
+      if (item.id !== document.id) return links.get(item.id) ?? item;
+      if (item.revision !== document.revision) return item;
+      return {
+        ...align(item), updatedAt: saved.updatedAt, revision: saved.revision,
+        ...(saved.recovery ? { recovery: saved.recovery } : {}),
+        title: pendingSaveRef.latest(projectId, item.id) ? item.title : saved.title,
+      };
+    }));
+    if (!document.recovery) setReferenceRevision((revision) => revision + 1);
     void createAutomaticBackup(projectId);
+    return saved;
   }
   function openDocumentDialog(directoryId: string | null = null) {
     const directory = directoryId ? directories.find((item) => item.id === directoryId) : null;
@@ -1488,14 +2011,14 @@ export default function App() {
       await projectApi.createAutoBackup(projectId, autoBackupRetention);
       autoBackupLastRunRef.current = { ...autoBackupLastRunRef.current, [projectId]: Date.now() };
       localStorage.setItem(AUTO_BACKUP_LAST_RUN_KEY, JSON.stringify(autoBackupLastRunRef.current));
-      if (force) {
+      if (force && projectId === activeProjectId.current) {
         setStatus("本地安全备份已创建");
         if (notificationTimer.current) window.clearTimeout(notificationTimer.current);
         setNotification("已在项目 backups 文件夹中创建安全备份");
         notificationTimer.current = window.setTimeout(() => setNotification(null), 3600);
       }
     } catch (error) {
-      if (force) setStatus(`创建本地备份失败：${String(error)}`);
+      if (projectId === activeProjectId.current) setStatus(`创建本地备份失败：${String(error)}`);
     } finally {
       autoBackupInProgressRef.current = false;
     }
@@ -1503,45 +2026,46 @@ export default function App() {
   async function flushPendingSave() {
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = null;
-    const pending = pendingSaveRef.current;
-    pendingSaveRef.current = null;
-    if (!pending) return;
+    // A drag changes the base revision even if the text hasn't changed.
+    if (placementWrite.current) await placementWrite.current;
+    if (!pendingSaveRef.busy) return;
+    setStatus("正在保存…");
     try {
-      await persistDocument(pending.projectId, pending.document);
+      await pendingSaveRef.flush(persistDocument);
+      if(!pendingSaveRef.busy)setStatus("所有更改已保存");
     } catch (error) {
-      pendingSaveRef.current ??= pending;
-      setStatus(`保存失败：${String(error)}`);
+      // During a Settings retry, a conflict saving the edited copy must not
+      // replace the original in the dialog or the shared conflict slot.
+      if (error instanceof SaveFailures && draftWrite.current !== "savingCopies") {
+        const first = error.failures.find(f => String(f.error).includes("VERSION_CONFLICT"));
+        if (first) {
+          const latest = pendingSaveRef.latest(first.draft.projectId, first.draft.document.id);
+          if (latest) showConflict(latest);
+        }
+      }
+      setStatus("保存失败 · "+String(error));
       throw error;
     }
   }
   function scheduleSave(next: ProjectDocument) {
     if (!project) return;
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    setStatus("等待保存…");
-    pendingSaveRef.current = { projectId: project.id, document: next };
-    saveTimer.current = window.setTimeout(async () => {
-      const pending = pendingSaveRef.current;
-      pendingSaveRef.current = null;
-      saveTimer.current = null;
-      if (!pending) return;
-      setStatus("正在保存…");
-      try {
-        await persistDocument(pending.projectId, pending.document);
-        setStatus("所有更改已保存");
-      } catch (error) {
-        pendingSaveRef.current ??= pending;
-        setStatus(`保存失败：${String(error)}`);
-      }
-    }, autoSaveDelay);
+    const protectedDraft=pendingSaveRef.enqueue(project.id,next);
+    setStatus(protectedDraft?"等待保存…":"草稿空间不足，正在立即保存…");
+    saveTimer.current = window.setTimeout(()=>void flushPendingSave().catch(()=>{}), protectedDraft?autoSaveDelay:0);
   }
   function updateActive(patch: Partial<ProjectDocument>) {
-    cloudEditGeneration.current += 1;
+    workspaceEditGeneration.current += 1;
     if (!active) return;
-    const next = { ...active, ...patch };
+    if (activeProjectId.current !== project?.id) return;
+    const current = documentsRef.current.find(item => item.id === active.id);
+    if (!current) return;
+    const base = current.revision !== active.revision && current.content !== active.content ? active : current;
+    const next = { ...base, ...patch };
     if (patch.title !== undefined) {
       const title = patch.title.trim();
       if(active.kind==="setting"){const message=nameConflict(documents,active.id,title,active.setting);if(message){setStatus(message);return;}}
-      if (!title || title.length > MAX_DOCUMENT_TITLE_LENGTH || documents.some((document) => document.id !== active.id && document.kind === active.kind && document.title === title)) {
+      if (!title || title.length > MAX_DOCUMENT_TITLE_LENGTH || (!active.recovery && documents.some((document) => document.id !== active.id && document.kind === active.kind && document.title === title))) {
         setStatus(!title ? "文档标题不能为空" : title.length > MAX_DOCUMENT_TITLE_LENGTH ? `文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。` : "同一文档类型下不能使用重复标题。");
         return;
       }
@@ -1551,45 +2075,125 @@ export default function App() {
     );
     scheduleSave(next);
   }
-  function requestImageInsert(src: string, assetId: string | null, title: string) {
-    const id = imageInsertSequence + 1;
-    setImageInsertSequence(id);
-    setImageInsertRequest({ id, src, assetId, title });
-    setImagePickerOpen(false);
+  // Update the same asset map used by the cover picker, once per import.
+  // Call only after checking the project and the target of the async import.
+  function rememberImages(images: Pick<ImportedImage, "assetId" | "src">[]) {
+    setSources(previous => {
+      const next = new Map(previous);
+      for (const { assetId, src } of images) next.set(assetId, src);
+      return next;
+    });
+  }
+  function rememberImage(asset: ImageAsset) {
+    const src = convertFileSrc(asset.path);
+    rememberImages([{ assetId: asset.id, src }]);
+    return src;
+  }
+  // Project clones can share document IDs. Leaving and returning to the
+  // same document also starts a new editor session, including after preview.
+  function imageDestination() {
+    const request = selecting.current;
+    const target = imagePickerRef.current;
+    return () => !!target && target === imagePickerRef.current && isActiveProject(request)
+      && target.projectId === project?.id && target.documentId === activeId && formContext.current.activeId === activeId;
+  }
+  function resetImagePickerFeedback() {
+    imagePickerRevision.current++;
     setImageError("");
   }
-  async function chooseLocalImage() {
+  function insertPickedImage(title: string, load: (current: () => boolean) => Promise<ImageAsset | URL | null>) {
+    const current = imageDestination();
+    if (!current()) return;
+    const request = ++imagePickerRevision.current;
+    setImageError("");
+    imagePickerRef.current?.insert(async () => {
+      try {
+        const source = await load(current);
+        if (!source || !current()) return [];
+        const image = source instanceof URL
+          ? { src: source.href, assetId: null, title }
+          : { src: rememberImage(source), assetId: source.id, title };
+        // Every request owns a queue entry. Only the latest submission may
+        // dismiss the picker, and only if its form hasn't changed meanwhile.
+        if (request === imagePickerRevision.current) {
+          setImagePickerOpen(false);
+          if (imageMode === "url") setImageUrl("");
+        }
+        return [image];
+      } catch (error) {
+        if (current()) {
+          const message = (imageMode === "url" ? "获取在线图片失败 " : "导入图片失败 ") + String(error);
+          if (request === imagePickerRevision.current) setImageError(message);
+          else setStatus(message);
+        }
+        return [];
+      }
+    });
+  }
+  function chooseLocalImage() {
     if (!project) return;
-    try {
-      setImageError("");
+    insertPickedImage("本地图片", async current => {
       const selected = await openFileDialog({
         multiple: false,
         directory: false,
         filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "gif", "webp", "avif"] }],
       });
-      if (typeof selected !== "string") return;
-      const asset = await projectApi.importLocalImage(project.id, selected);
-      requestImageInsert(convertFileSrc(asset.path), asset.id, "本地图片");
-    } catch (error) {
-      setImageError(`导入图片失败 ${String(error)}`);
-    }
+      if (typeof selected !== "string" || !current()) return null;
+      return projectApi.importLocalImage(project.id, selected);
+    });
   }
+  const importClipboardImages: ImportClipboardImages = async requests => {
+    if (!project) return null;
+    const current = imageDestination();
+    if (!current()) return null;
+    const results: (ImageAsset | null)[] = [];
+    setStatus(importingImage);
+    for (const request of requests) {
+      if (!current()) return null;
+      try {
+        if (request.kind === "project") {
+          if (!request.projectId || !request.assetId) throw Error("缺少来源素材编号");
+          results.push(await projectApi.copyProjectImage(project.id, request.projectId, request.assetId));
+        } else {
+          results.push(await importEmbeddedImage(request, async ({ bytes, extension }) => {
+            if (!current()) return null;
+            return projectApi.importImageBytes(project.id, Array.from(bytes), extension);
+          }));
+        }
+      } catch {
+        // Preserve all text and the remaining pictures even if one file is missing.
+        results.push(null);
+      }
+    }
+    if (!current()) return null;
+    const images = results.map(asset => asset && ({ assetId: asset.id, src: convertFileSrc(asset.path) }));
+    const imported = images.filter(image => image !== null);
+    if (imported.length) rememberImages(imported);
+    if (images.includes(null)) {
+      notify("有图片无法导入，请检查来源后重新插入");
+      setStatus(previous => previous === importingImage ? "" : previous);
+    } else setStatus("图片已导入");
+    return images;
+  };
   async function importImageFiles(files: File[]): Promise<ImportedImage[]> {
     if (!project || !files.length) return [];
+    const current = imageDestination();
     try {
       setImageError("");
-      setStatus("正在导入图片…");
+      setStatus(importingImage);
       const imported: ImportedImage[] = [];
       for (const file of files) {
-        const extension = imageExtensionForFile(file);
-        if (!extension) throw new Error("仅支持 PNG、JPG、GIF、WEBP 或 AVIF 图片");
-        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
-        const asset = await projectApi.importImageBytes(project.id, bytes, extension);
+        const { bytes, extension } = await readClipboardFile(file);
+        if (!current()) return [];
+        const asset = await projectApi.importImageBytes(project.id, Array.from(bytes), extension);
+        if (!current()) return [];
         imported.push({ src: convertFileSrc(asset.path), assetId: asset.id, title: file.name || "粘贴图片" });
       }
-      setStatus(imported.length === 1 ? "图片已插入" : `${imported.length} 张图片已插入`);
+      rememberImages(imported);
+      setStatus("图片已导入");
       return imported;
     } catch (error) {
+      if (!current()) return [];
       setImageError(`导入图片失败：${String(error)}`);
       setStatus("图片导入失败");
       return [];
@@ -1597,17 +2201,27 @@ export default function App() {
   }
   async function importImageUrls(urls: string[]): Promise<ImportedImage[]> {
     if (!project || !urls.length) return [];
+    const current = imageDestination();
     try {
       setImageError("");
-      setStatus("正在获取图片…");
+      setStatus(fetchingImage);
       const imported: ImportedImage[] = [];
+      // Reuse the download within this paste, keeping one node per occurrence.
+      const assets = new Map<string, ImageAsset>();
       for (const url of urls) {
-        const asset = await projectApi.importRemoteImage(project.id, url);
+        let asset = assets.get(url);
+        if (!asset) {
+          asset = await projectApi.importRemoteImage(project.id, url);
+          if (!current()) return [];
+          assets.set(url, asset);
+        }
         imported.push({ src: convertFileSrc(asset.path), assetId: asset.id, title: "粘贴图片副本" });
       }
-      setStatus(imported.length === 1 ? "图片已插入" : `${imported.length} 张图片已插入`);
+      rememberImages(imported);
+      setStatus("图片已导入");
       return imported;
     } catch (error) {
+      if (!current()) return [];
       setImageError(`获取图片失败：${String(error)}`);
       setStatus("图片导入失败");
       return [];
@@ -1625,58 +2239,96 @@ export default function App() {
       setDirectoryTitleError("同一文档类型下不能使用重复目录标题");
       return;
     }
+    const request = selecting.current;
     try {
       const created = await projectApi.createDirectory(project.id, title, documentKind);
+      if (!isActiveProject(request)) return;
       setDirectories((items) => [...items, created]);
       setDirectoryName("");
       setDirectoryTitleError("");
       setDialog(null);
       setStatus("所有更改已保存");
     } catch (error) {
-      setDirectoryTitleError(String(error));
+      if (isActiveProject(request)) setDirectoryTitleError(String(error));
     }
   }
-  async function deleteDirectory() {
-    if (!project || !deleteDirectoryId) return;
-    const directory = directories.find((item) => item.id === deleteDirectoryId);
-    if (!directory) return;
-    const removedIds = new Set(documents.filter((document) => document.directoryId === directory.id).map((document) => document.id));
+  function cancelChangedDeletion() {
+    setDeleteTarget(null);
+    setDeleteError("");
+    setStatus("删除对象已变化或已不存在，本次删除已取消。请核对后重新确认");
+  }
+  async function requestDeletion(scope: DeleteTarget["scope"], id: string) {
+    if (!project || deleting) return;
+    const request = selecting.current;
+    // Finish local edits before taking the snapshot. Never advance the version
+    // shown in an already open confirmation dialog.
+    if (pendingSaveRef.busy || placementWrite.current) {
+      try { await flushPendingSave(); } catch { return; }
+    }
+    if (!isActiveProject(request)) return;
+    const docs = documentsRef.current;
+    setDeleteError("");
+    if (scope === "document") {
+      const doc = docs.find(item => item.id === id);
+      if (!doc?.revision) return cancelChangedDeletion();
+      setDeleteTarget({ projectId: project.id, scope, id, kind: doc.kind, title: doc.title, revision: doc.revision });
+    } else {
+      const folder = directories.find(item => item.id === id);
+      const members = docs.filter(item => item.directoryId === id);
+      if (!folder || members.some(item => !item.revision)) return cancelChangedDeletion();
+      const revisions = Object.fromEntries(members.map(item => [item.id, item.revision!]));
+      setDeleteTarget({ projectId: project.id, scope, id, kind: folder.kind, title: folder.title, revisions });
+    }
+  }
+  async function deleteSelection(target: DeleteTarget) {
+    if (!project || deleting || target.projectId !== project.id || !deletionValid) return;
+    const directory = target.scope === "directory";
+    const request = selecting.current;
+    setDeleting(true);
+    setDeleteError("");
     try {
-      const cleanedDocuments = documents.map((document) => {
-        if (removedIds.has(document.id)) return document;
-        let content = document.content;
-        for (const deletedId of removedIds) {
-          const deleted = documents.find((item) => item.id === deletedId);
-          if (deleted?.kind === "flag") content = removeFlagReferences(content, deletedId);
-          content = removeDocumentReferences(content, deletedId);
-          content = removeManualDocumentLinks(content, deletedId);
-        }
-        return content === document.content ? document : { ...document, content };
-      });
-      const cleanedChanges = cleanedDocuments.filter((document, index) => document !== documents[index]);
-      if (cleanedChanges.length) {
-        setDocuments(cleanedDocuments);
-        await Promise.all(cleanedChanges.map(async (document) => {
-          const saved = await projectApi.saveDocument(project.id, document);
-          Object.assign(document, { revision: saved.revision, updatedAt: saved.updatedAt });
-
-        }));
-        setReferenceRevision((revision) => revision + 1);
-      }
-      await projectApi.deleteDirectory(project.id, directory.id);
-      const remaining = cleanedDocuments.filter((document) => !removedIds.has(document.id));
+      await flushPendingSave();
+      await settleLocalWrites();
+      if (!isActiveProject(request)) return;
+      if (pendingSaveRef.busy) throw Error("请等待当前编辑保存完成");
+      if (!matchesDeleteTarget(target, documentsRef.current, directories) ||
+          (!directory && formContext.current.activeId !== target.id)) return cancelChangedDeletion();
+      // The database commits reference cleanup, deletion and review pruning
+      // together. Never show a partial cleanup, even if the author retries.
+      const result = directory
+        ? await projectApi.deleteDirectory(target.projectId, target.id, target.title, target.revisions)
+        : documentsRef.current.some(d => d.id === target.id && d.recovery)
+          ? await projectApi.deleteRecoveryDraft(target.projectId, target.id, target.revision)
+          : await projectApi.deleteDocument(target.projectId, target.id, target.revision);
+      if (!isActiveProject(request)) return;
+      const removed = new Set(result.removedIds);
+      const updated = new Map(hydrateDocumentImageSources(result.updated, sources).map(doc => [doc.id, doc]));
+      const remaining = documentsRef.current.filter(item => !removed.has(item.id)).map(item =>
+        pendingSaveRef.latest(project.id, item.id) ? item : updated.get(item.id) ?? item);
       setDocuments(remaining);
-      setDirectories((items) => items.filter((item) => item.id !== directory.id));
-      if (activeId && removedIds.has(activeId)) {
-        const nextActiveId = remaining.find((document) => document.kind === directory.kind)?.id ?? remaining[0]?.id ?? null;
-        setActiveId(nextActiveId);
-        pendingScrollRestoreRef.current = nextActiveId ? storedScrollTop(project.id, nextActiveId) : 0;
-        resetNavigation(nextActiveId, false, pendingScrollRestoreRef.current);
+      if (directory) setDirectories(items => items.filter(item => item.id !== target.id));
+      if (activeId && removed.has(activeId)) {
+        const nextId = remaining.find(item => item.kind === target.kind)?.id ?? remaining[0]?.id ?? null;
+        setActiveId(nextId);
+        pendingScrollRestoreRef.current = nextId ? storedScrollTop(project.id, nextId) : 0;
+        resetNavigation(nextId, false, pendingScrollRestoreRef.current);
       }
-      setDeleteDirectoryId(null);
-      setStatus("目录及其中的文档已删除");
+      setReferenceRevision(value => value + 1);
+      setDeleteTarget(null);
+      setStatus(directory ? "目录及其中的文档已删除" : "文档已删除");
     } catch (error) {
-      setStatus(`删除目录失败：${String(error)}`);
+      if (!isActiveProject(request)) return;
+      if (String(error).includes("DELETE_TARGET_CHANGED")) {
+        setDeleteTarget(null);
+        try { await refreshExternalChanges(); } catch { /* Keep the confirmation closed even if refresh fails. */ }
+        if (isActiveProject(request)) cancelChangedDeletion();
+        return;
+      }
+      const message = (directory ? "删除目录失败" : "删除文档失败") + " · " + String(error);
+      setDeleteError(message);
+      setStatus(message);
+    } finally {
+      setDeleting(false);
     }
   }
   function beginRenameDirectory(directoryId: string) {
@@ -1695,19 +2347,22 @@ export default function App() {
     const directory = directories.find((item) => item.id === renameDirectoryId);
     if (!directory) return;
     if (directories.some((item) => item.id !== directory.id && item.kind === directory.kind && item.title === title)) { setRenameDirectoryError("同一文档类型下不能使用重复目录标题"); return; }
+    const request = selecting.current;
     try {
       const renamed = await projectApi.renameDirectory(project.id, directory.id, title);
+      if (!isActiveProject(request)) return;
       setDirectories((items) => items.map((item) => item.id === renamed.id ? renamed : item));
       setRenameDirectoryId(null);
       setRenameDirectoryTitle("");
       setRenameDirectoryError("");
       setStatus("所有更改已保存");
     } catch (error) {
-      setRenameDirectoryError(String(error));
+      if (isActiveProject(request)) setRenameDirectoryError(String(error));
     }
   }
   async function reorderDirectories(kind: DocumentKind, sourceId: string, targetId: string) {
-    if (!project || sourceId === targetId || preview || query) return;
+    if (!project || sourceId === targetId || preview || query || directoryPlacement) return;
+    const request = selecting.current;
     const group = directories.filter((directory) => directory.kind === kind).sort((left, right) => left.sortOrder - right.sortOrder);
     const sourceIndex = group.findIndex((directory) => directory.id === sourceId);
     const targetIndex = group.findIndex((directory) => directory.id === targetId);
@@ -1715,18 +2370,24 @@ export default function App() {
     const reordered = [...group];
     const [moved] = reordered.splice(sourceIndex, 1);
     reordered.splice(targetIndex, 0, moved);
-    const order = Object.fromEntries(reordered.map((directory, index) => [directory.id, index]));
-    setDirectories((items) => items.map((directory) => directory.kind === kind ? { ...directory, sortOrder: order[directory.id] ?? directory.sortOrder } : directory));
+    const order = new Map(reordered.map((directory, index) => [directory.id, index]));
+    const next = { projectId: project.id, order };
+    setDirectoryPlacement(next);
     setStatus("正在保存目录排序…");
     try {
       await projectApi.reorderDirectories(project.id, kind, reordered.map((directory) => directory.id));
-      setStatus("所有更改已保存");
+      if (!isActiveProject(request)) return;
+      setDirectories(items => items.map(item => order.has(item.id) ? { ...item, sortOrder: order.get(item.id)! } : item));
+      story.refresh();
+      setReferenceRevision(value => value + 1);
+      if (!pendingSaveRef.busy) setStatus("所有更改已保存");
     } catch (error) {
-      setStatus(`目录排序失败：${String(error)}`);
-      setDirectories(await projectApi.listDirectories(project.id));
+      if (isActiveProject(request)) setStatus("目录排序失败 · " + String(error));
+    } finally {
+      setDirectoryPlacement(current => current === next ? null : current);
     }
   }
-  async function insertOnlineImage() {
+  function insertOnlineImage() {
     if (!project) return;
     let parsed: URL;
     try {
@@ -1736,18 +2397,8 @@ export default function App() {
       setImageError(error instanceof Error && error.message ? error.message : "请输入有效的图片地址");
       return;
     }
-    try {
-      setImageError("");
-      if (saveRemoteImage) {
-        const asset = await projectApi.importRemoteImage(project.id, parsed.href);
-        requestImageInsert(convertFileSrc(asset.path), asset.id, "在线图片副本");
-      } else {
-        requestImageInsert(parsed.href, null, "在线图片");
-      }
-      setImageUrl("");
-    } catch (error) {
-      setImageError(`获取在线图片失败 ${String(error)}`);
-    }
+    insertPickedImage(saveRemoteImage ? "在线图片副本" : "在线图片",
+      async () => saveRemoteImage ? projectApi.importRemoteImage(project.id, parsed.href) : parsed);
   }
   function openSearchResult(result: SearchResult) {
     navigateToDocument(result.document.id, { preview: false });
@@ -1773,7 +2424,7 @@ export default function App() {
   function showDocumentPreview(event: React.MouseEvent<HTMLElement>, document: ProjectDocument) {
     const payload = document.kind === "setting"
       ? settingPreview(document, sources, referencePreviewCharacterLimit, typeColors)
-      : documentPreviewPayload(document.content, referencePreviewCharacterLimit);
+      : linkPreview(document, referencePreviewCharacterLimit);
     showInspectorPreview(event, document, payload);
   }
   function showInspectorPreview(event: React.MouseEvent<HTMLElement>, document: ProjectDocument, preview: string | (PreviewPayload & {card?:SettingCardData})) {
@@ -1801,44 +2452,6 @@ export default function App() {
       y: top,
     });
   }
-  async function deleteActive() {
-    if (!project || !active) return;
-    const deletedId = active.id;
-    try {
-      const cleanedDocuments = documents.map((document) => {
-        if (document.id === deletedId) return document;
-        let content = document.content;
-        if (active.kind === "flag") content = removeFlagReferences(content, deletedId);
-        content = removeDocumentReferences(content, deletedId);
-        content = removeManualDocumentLinks(content, deletedId);
-        return content === document.content ? document : { ...document, content };
-      });
-      const cleanedChanges = cleanedDocuments.filter((document, index) => document !== documents[index]);
-      if (cleanedChanges.length) {
-        setDocuments(cleanedDocuments);
-        await Promise.all(cleanedChanges.map(async (document) => {
-          const saved = await projectApi.saveDocument(project.id, document);
-          Object.assign(document, { revision: saved.revision, updatedAt: saved.updatedAt });
-
-        }));
-        setReferenceRevision((revision) => revision + 1);
-      }
-      await projectApi.deleteDocument(project.id, deletedId);
-      setDirectories(await projectApi.listDirectories(project.id));
-      const remaining = cleanedDocuments.filter(
-        (document) => document.id !== deletedId,
-      );
-      setDocuments(remaining);
-      const nextActiveId = remaining.find((document) => document.kind === active.kind)?.id ?? remaining[0]?.id ?? null;
-      setActiveId(nextActiveId);
-      pendingScrollRestoreRef.current = nextActiveId ? storedScrollTop(project.id, nextActiveId) : 0;
-      resetNavigation(nextActiveId, false, pendingScrollRestoreRef.current);
-      setDeleteDialogOpen(false);
-      setStatus("文档已删除");
-    } catch (error) {
-      setStatus(`删除失败：${String(error)}`);
-    }
-  }
   function beginRename(documentId: string) {
     const document = documents.find((item) => item.id === documentId);
     if (!document) return;
@@ -1849,32 +2462,34 @@ export default function App() {
     setContextMenu(null);
   }
   async function renameDocument() {
-    if (!renameDocumentId || !renameTitle.trim()) return;
+    if (!project || renaming || !renameDocumentId || !renameTitle.trim()) return;
+    const request = selecting.current;
+    try { await flushPendingSave(); await settleLocalWrites(); }
+    catch (error) { if (isActiveProject(request)) setRenameDocumentError(String(error)); return; }
+    if (!isActiveProject(request) || pendingSaveRef.busy) return;
+    const documents = documentsRef.current.filter(item => !item.recovery);
     const document = documents.find((item) => item.id === renameDocumentId);
     if (!document) return;
     const title = renameTitle.trim();
     if(document.kind==="setting"){const message=nameConflict(documents,document.id,title,document.setting);if(message){setRenameDocumentError(message);return;}}
     if (title.length > MAX_DOCUMENT_TITLE_LENGTH) { setRenameDocumentError(`文档标题最多 ${MAX_DOCUMENT_TITLE_LENGTH} 个字符。`); return; }
     if (documents.some((item) => item.id !== document.id && item.kind === document.kind && item.title === title)) { setRenameDocumentError("同一文档类型下不能使用重复标题。"); return; }
-    const renamedDocuments = documents.map((item) => {
-      const content = document.kind === "flag" ? renameFlagTokenTitles(item.content, document.id, title) : item.content;
-      if (item.id === document.id) return { ...item, title, content };
-      return content === item.content ? item : { ...item, content };
-    });
-    const changedDocuments = renamedDocuments.filter((item, index) => item !== documents[index]);
-    setDocuments(renamedDocuments);
-    setRenameDocumentId(null);
-    setRenameTitle("");
-    setRenameDocumentError("");
     try {
-      await Promise.all(changedDocuments.map((item) => persistDocument(project!.id, item)));
-      setStatus("所有更改已保存");
+      setRenaming(true);
+      await persistDocument(project.id, { ...document, title });
+      if (!isActiveProject(request)) return;
+      setRenameDocumentId(null);
+      setRenameTitle("");
+      setRenameDocumentError("");
+      if (!pendingSaveRef.busy) setStatus("所有更改已保存");
     } catch (error) {
-      setStatus(`保存失败：${String(error)}`);
+      if (isActiveProject(request)) setRenameDocumentError("重命名失败 · " + String(error));
+    } finally {
+      setRenaming(false);
     }
   }
   function startDocumentDrag(event: React.PointerEvent, item: ProjectDocument) {
-    if (preview || query || event.button !== 0) return;
+    if (preview || query || placement || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     dragRef.current = {
@@ -1886,7 +2501,7 @@ export default function App() {
     };
   }
   function startDirectoryDrag(event: React.PointerEvent, directory: ProjectDirectory) {
-    if (preview || query || event.button !== 0) return;
+    if (preview || query || directoryPlacement || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     directoryDragRef.current = {
@@ -1896,6 +2511,45 @@ export default function App() {
       startY: event.clientY,
       dragging: false,
     };
+  }
+  async function savePlacement(
+    next: Placement, action: string,
+    write: (expected: Record<string, string>) => Promise<PlacementChange[]>,
+  ) {
+    if (placement || placementWrite.current || activeProjectId.current !== next.projectId) return;
+    const request = selecting.current;
+    setPlacement(next);
+    setStatus(`正在${action}…`);
+    try {
+      await flushPendingSave();
+      if (!isActiveProject(request)) return;
+      const expected = Object.fromEntries(documentsRef.current
+        .filter(item => next.order.has(item.id) && item.revision)
+        .map(item => [item.id, item.revision!]));
+      if (Object.keys(expected).length !== next.order.size) throw Error("文档版本已变化，请刷新后重试");
+      const commit = write(expected).then(changes => {
+        // Navigation waits for this write too. Rebase drafts for the original
+        // project even when a switch was requested while the move was in flight.
+        for (const change of changes) {
+          pendingSaveRef.rebase(next.projectId, change.id, doc => applyPlacementChange(doc, change));
+        }
+        if (activeProjectId.current !== next.projectId) return;
+        const byId = new Map(changes.map(change => [change.id, change]));
+        setDocuments(items => items.map(item => applyPlacementChange(item, byId.get(item.id))));
+      });
+      // A failed move leaves the old base valid for independent edits.
+      placementWrite.current = commit.catch(() => {});
+      await commit;
+      if (!isActiveProject(request)) return;
+      story.refresh();
+      setReferenceRevision(value => value + 1);
+      if (!pendingSaveRef.busy) setStatus("所有更改已保存");
+    } catch (error) {
+      if (isActiveProject(request)) setStatus(`${action}失败：${String(error)}`);
+    } finally {
+      placementWrite.current = null;
+      setPlacement(current => current === next ? null : current);
+    }
   }
   async function reorderDocuments(
     kind: DocumentKind,
@@ -1916,58 +2570,23 @@ export default function App() {
     const reordered = [...group];
     const [moved] = reordered.splice(sourceIndex, 1);
     reordered.splice(targetIndex, 0, moved);
-    const order = Object.fromEntries(
-      reordered.map((document, index) => [document.id, index]),
-    );
-    setDocuments((items) =>
-      items.map((document) =>
-        document.kind === kind && order[document.id] !== undefined
-          ? { ...document, directoryId: destinationDirectoryId, sortOrder: order[document.id] }
-          : document,
-      ),
-    );
-    setDraggedId(null);
-    setStatus("正在保存排序…");
-    try {
-      await flushPendingSave();
-      await projectApi.reorderDocuments(
-        project.id,
-        kind,
-        destinationDirectoryId,
-        reordered.map((document) => document.id),
-      );
-      setDirectories(await projectApi.listDirectories(project.id));
-      await refreshExternalChanges();
-      setStatus("所有更改已保存");
-    } catch (error) {
-      setStatus(`排序失败：${String(error)}`);
-      const refreshed = await projectApi.listDocuments(project.id);
-      setDocuments(hydrateDocumentImageSources(refreshed,sources));
-    }
+    const ids = reordered.map(d => d.id);
+    const order = new Map(ids.map((id, index) => [id, index]));
+    await savePlacement({ projectId: project.id, directoryId: destinationDirectoryId, order }, "排序",
+      expected => projectApi.reorderDocuments(project.id, kind, destinationDirectoryId, ids, expected));
   }
   async function moveDocumentToDirectory(documentId: string, directoryId: string | null) {
     if (!project || preview || query) return;
-    const source = documents.find((document) => document.id === documentId);
+    const source = documents.find(d => d.id === documentId);
     if (!source || source.directoryId === directoryId) return;
-    const currentDestination = documents.filter((document) => document.kind === source.kind && document.directoryId === directoryId);
-    const nextOrder = currentDestination.length;
-    setDocuments((items) => items.map((document) => document.id === documentId ? { ...document, directoryId, sortOrder: nextOrder } : document));
-    setStatus("正在移动文档…");
-    try {
-      await flushPendingSave();
-      await projectApi.moveDocument(project.id, documentId, directoryId);
-      await refreshExternalChanges();
-      const directoryItems = await projectApi.listDirectories(project.id);
-      setDirectories(directoryItems);
-      setStatus("所有更改已保存");
-    } catch (error) {
-      setStatus(`移动文档失败：${String(error)}`);
-      const refreshed = await projectApi.listDocuments(project.id);
-      setDocuments(hydrateDocumentImageSources(refreshed,sources));
-    }
+    const nextOrder = documents.reduce((order, d) =>
+      d.kind === source.kind && d.directoryId === directoryId ? Math.max(order, d.sortOrder + 1) : order, 0);
+    const order = new Map([[documentId, nextOrder]]);
+    await savePlacement({ projectId: project.id, directoryId, order }, "移动文档",
+      expected => projectApi.moveDocument(project.id, documentId, directoryId, expected[documentId]));
   }
   function enterPreview() {
-    if (active && ["note", "flag"].includes(active.kind)) {
+    if (active && !active.recovery && ["note", "flag"].includes(active.kind)) {
       const bodyDocument = documents.find((item) => item.kind === "body");
       if (bodyDocument) navigateToDocument(bodyDocument.id, { preview: true });
       return;
@@ -2073,32 +2692,33 @@ export default function App() {
       setCheckingForUpdates(false);
     }
   }
-  const renderSidebarDocument = (item: ProjectDocument) => (
-    <div
-      key={item.id}
-      role="button"
-      tabIndex={0}
-      data-document-id={item.id}
-      data-document-kind={item.kind}
-      onMouseEnter={event=>{if(item.kind==="setting" && !draggedId && !contextMenu) showDocumentPreview(event,item)}}
-      onMouseLeave={()=>setInspectorPreview(null)}
-      className={`${item.id === activeId ? "active " : ""}document-item ${draggedId === item.id ? "is-dragging" : ""} ${dragOverId === item.id ? "is-drag-over" : ""}`}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        setKindContextMenu(null);
-        setDirectoryContextMenu(null);
-        setContextMenu({ documentId: item.id, x: Math.min(event.clientX, window.innerWidth - 176), y: Math.min(event.clientY, window.innerHeight - 150) });
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") navigateToDocument(item.id, { scrollSidebar: false });
-      }}
-      onClick={() => navigateToDocument(item.id, { scrollSidebar: false })}
-    >
-      <DocumentIcon icon={item.icon} kind={item.kind} color={item.iconColor} />
-      {byType&&item.kind==="setting"?<span className="lw-subtitle">{item.title}<small>{item.setting?.summary||"待补充介绍"}</small></span>:<span>{item.title}</span>}
-      {!preview && !query && !(byType&&item.kind==="setting") && <span className="drag-handle" title="拖动以调整顺序" onPointerDown={(event) => startDocumentDrag(event, item)}><GripVertical size={14} strokeWidth={1.7} /></span>}
-    </div>
-  );
+  const actions: RowActions = {
+    hover: (event, item) => {
+      if (item.kind === "setting" && !draggedId && !contextMenu)
+        showDocumentPreview(event as React.MouseEvent<HTMLElement>, item);
+    },
+    leave: () => setInspectorPreview(null),
+    select: id => navigateToDocument(id, { scrollSidebar: false }),
+    drag: startDocumentDrag,
+    menu: (event, documentId) => {
+      event.preventDefault();
+      setKindContextMenu(null);
+      setDirectoryContextMenu(null);
+      setContextMenu({ documentId, x: Math.min(event.clientX, window.innerWidth - 176), y: Math.min(event.clientY, window.innerHeight - 150) });
+    },
+  };
+  const rowActions = useRef(actions);
+  rowActions.current = actions;
+  const renderSidebarDocuments = (items: ProjectDocument[]) => {
+    const detailed = byType && items[0]?.kind === "setting";
+    const groups = [];
+    for (let offset = 0; offset < items.length; offset += 80) {
+      groups.push(<SidebarGroup key={offset} items={items.slice(offset, offset + 80)} actions={rowActions}
+        detailed={detailed} draggable={!preview && !query && !detailed} large={documents.length > 300}
+        active={activeId} dragging={draggedId} over={dragOverId} />);
+    }
+    return groups;
+  };
   if (loading)
     return (
       <main className={`startup-screen ${entering ? "is-leaving" : ""}`}>
@@ -2124,9 +2744,9 @@ export default function App() {
             >
               ＋ 创建项目
             </button>
-            <button className="welcome-import-action" onClick={() => void importProjectBackup()}>导入项目备份</button>
+            <button className="welcome-import-action" disabled={importing} onClick={() => void importProjectBackup()}>导入项目备份</button>
           </div>
-          {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small><label className="welcome-project-search"><Search size={14} strokeWidth={1.8} /><input value={welcomeProjectQuery} onChange={(event) => setWelcomeProjectQuery(event.target.value)} placeholder="搜索项目" /></label>{welcomeProjectMatches.map((item) => <button key={item.id} onClick={() => void selectProject(item)}>{item.name}<i>›</i></button>)}{!welcomeProjectMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
+          {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small><label className="welcome-project-search"><Search size={14} strokeWidth={1.8} /><input value={welcomeProjectQuery} onChange={(event) => setWelcomeProjectQuery(event.target.value)} placeholder="搜索项目" /></label>{welcomeProjectMatches.map((item) => <button key={item.id} onClick={() => openFromPicker(item)}>{item.name}<i>›</i></button>)}{!welcomeProjectMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
         {dialog === "project" && (
           <Dialog title="创建项目" onClose={() => setDialog(null)}>
@@ -2147,13 +2767,26 @@ export default function App() {
         )}
       </main>
     );
+  const promotingSetting = promotion?.doc.recovery?.kind === "setting";
+  const promotionOptions = promotion?.doc.recovery && <>
+    {promotingSetting
+      ? <p>{promotion.doc.setting?.summary?.trim() ? "请核对新设定的资料。" : "请补全主类型、名称和简短介绍。"}原设定保持不变，别名需重新添加。</p>
+      : <p>将《{promotion.doc.title}》作为新文档加入项目，原文档保持不变。</p>}
+    {!promotion.doc.recovery.detached && <label><input type="checkbox" checked={promotion.plain} disabled={!!draftAction}
+      onChange={e => setPromotion({ ...promotion, plain: e.target.checked, error: undefined })} /> 仅保留文字、格式和可用图片</label>}
+    <p>{promotion.plain
+      ? "新文档会去掉剧情标记、伏笔计划和文档链接，缺失的图片会留下文字提示。完整草稿仍会保留。"
+      : "转正时会重新编号并核对剧情标记。成功后，这份副本将从恢复草稿中移出。"}</p>
+  </>;
   return (
     <main
       className={`workbench ${inspectorOpen ? "" : "inspector-collapsed"} ${entering ? "is-entering" : ""}`}
     >
       {inspectorPreview?.card && <SettingCard card={inspectorPreview.card} x={inspectorPreview.x} right={inspectorPreview.right} y={inspectorPreview.y} />}
       {inspectorPreview && !inspectorPreview.card && <div className="reference-preview flag-source-preview" style={{ left: inspectorPreview.x, top: inspectorPreview.y }}><b><i className={`reference-kind kind-${inspectorPreview.kind}`}>{kindLabel(inspectorPreview.kind)}</i>{inspectorPreview.title}</b>{inspectorPreview.previewParts.length ? <div className="reference-preview-content">{inspectorPreview.previewParts.map((part, index) => part.type === "image" ? <img key={`${part.value}-${index}`} src={part.value} alt="文档预览图片" /> : <p key={`${part.value}-${index}`}>{part.value}</p>)}</div> : <p>文档内容为空</p>}</div>}
-      {notification && <div className="app-notification" role="status">✓　{notification}</div>}
+      {notification && (statusTone(notification) === "is-error"
+        ? <div className="app-notification is-error" role="alert">{notification}</div>
+        : <div className="app-notification" role="status">✓　{notification}</div>)}
       {previewReadingHint && <div className={`preview-reading-hint ${previewReadingHintVisible ? "is-visible" : ""}`} role="status" onTransitionEnd={(event) => { if (event.propertyName === "opacity" && !previewReadingHintVisible) setPreviewReadingHint(null); }}>{previewReadingHint}</div>}
       <button
         className="inspector-toggle"
@@ -2173,8 +2806,9 @@ export default function App() {
           {projectMenuOpen && <div className="project-management-menu" onClick={(event) => event.stopPropagation()}>
             <button onClick={() => { setProjectMenuOpen(false); setProjectName(""); setNewProfile(initialProfile); setDialog("project"); }}>＋　新建项目</button>
             <button onClick={() => void openMemory({ tab: "profile" })}>⚙　项目设置</button>
+            <button onClick={() => { setProjectMenuOpen(false); void flushPendingSave().then(()=>openHealth(true)).catch(()=>{}); }}>✓　项目健康检查</button>
             <button onClick={() => void exportCurrentProject()}>⇧　导出项目备份</button>
-            <button onClick={() => void importProjectBackup()}>⇩　导入项目备份</button>
+            <button disabled={importing} onClick={() => void importProjectBackup()}>⇩　导入项目备份</button>
             <button onClick={() => { setProjectMenuOpen(false); setProjectRenameName(project.name); setRenameProjectOpen(true); }}>✎　重命名项目</button>
             <button onClick={() => void returnToWelcome()}>⌂　返回欢迎页</button>
             <button onClick={() => { setProjectMenuOpen(false); setSettingsTab("appearance"); setSettingsOpen(true); }}>⚙　应用设置</button>
@@ -2184,7 +2818,7 @@ export default function App() {
         </header>
         <div className="project-switcher">
           <button className="project-select" onClick={(event) => { event.stopPropagation(); setProjectPickerOpen((open) => { if (!open) setProjectPickerQuery(""); return !open; }); }}><span>{project.name}</span><ChevronDown size={16} strokeWidth={2} /></button>
-          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); void selectProject(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
+          {projectPickerOpen && <div className="project-options" onClick={(event) => event.stopPropagation()}><label className="project-options-search"><Search size={14} strokeWidth={1.8} /><input autoFocus value={projectPickerQuery} onChange={(event) => setProjectPickerQuery(event.target.value)} placeholder="搜索项目" /></label>{projectPickerMatches.map((item) => <button key={item.id} className={item.id === project.id ? "active" : ""} onClick={() => { setProjectPickerOpen(false); setProjectPickerQuery(""); openFromPicker(item); }}>{item.name}</button>)}{!projectPickerMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
         <div className="sidebar-actions">
           <button className="new-document" onClick={() => openDocumentDialog()}>
@@ -2213,6 +2847,15 @@ export default function App() {
           />
         </label>
         <nav ref={sidebarNavRef}>
+          {!!copies.length && !query.trim() && <section className="lw-drafts" aria-label="恢复草稿">
+            <div className="section-heading"><span>恢复草稿</span><small>{copies.length}</small></div>
+            {copies.map(doc => <button key={doc.id} title={doc.title} className={"document-item" + (activeId === doc.id ? " active" : "")}
+              onClick={() => navigateToDocument(doc.id)}>
+              <DocumentIcon kind={doc.recovery!.kind} icon={doc.icon} color={doc.iconColor} />
+              <span className="lw-subtitle">{doc.title}{repeatedCopyTitles.has(doc.title) &&
+                <small>{linkPreview(doc, 48).text || kindLabel(doc.recovery!.kind)}</small>}</span>
+            </button>)}
+          </section>}
           {query.trim() ? <>
             <div className="search-kind-filters">
               <button className={searchKind === "all" ? "active" : ""} onClick={() => setSearchKind("all")}>全部</button>
@@ -2231,9 +2874,10 @@ export default function App() {
               const entries = visible
                 .filter((item) => item.kind === kind.value)
                 .sort((left, right) => left.sortOrder - right.sortOrder);
+              const pendingOrder = directoryPlacement?.projectId === project.id ? directoryPlacement.order : undefined;
               const kindDirectories = directories
                 .filter((directory) => directory.kind === kind.value)
-                .sort((left, right) => left.sortOrder - right.sortOrder);
+                .sort((left, right) => (pendingOrder?.get(left.id) ?? left.sortOrder) - (pendingOrder?.get(right.id) ?? right.sortOrder));
               const collapsed = collapsedKinds.has(kind.value);
               return (
                 <section key={kind.value} data-directory-dropzone data-directory-kind={kind.value} data-directory-id="" className={dragOverRootKind === kind.value ? "is-directory-drop-target" : ""}>
@@ -2276,10 +2920,10 @@ export default function App() {
                           <strong title={label}>{label}</strong>
                           <small>{group.length}</small>
                         </summary>
-                        {group.map(renderSidebarDocument)}
+                        {renderSidebarDocuments(group)}
                       </details>
                     }):<>
-                    {entries.filter((item) => !item.directoryId).map(renderSidebarDocument)}
+                    {renderSidebarDocuments(entries.filter((item) => !item.directoryId))}
                   {kindDirectories.map((directory) => {
                     const directoryEntries = entries.filter((item) => item.directoryId === directory.id);
                     const directoryCollapsed = collapsedDirectories.has(directory.id);
@@ -2289,7 +2933,7 @@ export default function App() {
                           {directoryCollapsed ? <Folder size={15} /> : <FolderOpen size={15} />}<span>{directory.title}</span><small>{directoryEntries.length}</small>{!preview && !query && <i className="directory-drag-handle" title="拖动以调整目录顺序" onPointerDown={(event) => startDirectoryDrag(event, directory)}><GripVertical size={14} strokeWidth={1.7} /></i>}
                         </button>
                       </div>
-                      {!directoryCollapsed && directoryEntries.map(renderSidebarDocument)}
+                      {!directoryCollapsed && renderSidebarDocuments(directoryEntries)}
                     </div>;
                   })}
                   </>}
@@ -2320,8 +2964,8 @@ export default function App() {
                 <ChevronRight size={16} strokeWidth={1.9} />
               </button>
             </div>
-            <p className="breadcrumb" title={active ? `${project.name} / ${kindLabel(active.kind)} / ${active.title}` : project.name}>
-              <span>{project.name}</span><i>/</i>{active ? <><span>{kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
+            <p className="breadcrumb" title={active ? `${project.name} / ${active.recovery ? "恢复草稿" : kindLabel(active.kind)} / ${active.title}` : project.name}>
+              <span>{project.name}</span><i>/</i>{active ? <><span>{active.recovery ? "恢复草稿" : kindLabel(active.kind)}</span><i>/</i><b>{active.title}</b></> : <b>文档</b>}
             </p>
           </div>
           {active?.kind==="body"&&!preview&&<TimeChip model={story}/>}
@@ -2414,12 +3058,22 @@ export default function App() {
             }}
           >
             <article>
-              <div className={`tag kind-${active.kind}`}>{kindLabel(active.kind)}</div>
+              {active.recovery ? <div className="lw-recovery-banner">
+                <div><b>恢复草稿 · {kindLabel(active.recovery.kind)}</b>
+                  <small>仅保存在本地项目和完整备份中，暂不参与剧情计算。</small>
+                  {active.setting && <small>{active.setting.summary}</small>}
+                  {active.recovery.detached && <small>已与原项目隔离，转正时将移除原有剧情标记和文档链接。</small>}
+                  {!!active.recovery.missingImages && <small role="alert" data-type-color="orange">缺少 {active.recovery.missingImages} 张图片，请重新插入。</small>}
+                </div>
+                {!preview && <button className="primary-action" disabled={!!draftAction} onClick={() => void preparePromotion(active)}>
+                  转为正式{kindLabel(active.recovery.kind)}
+                </button>}
+              </div> : <div className={`tag kind-${active.kind}`}>{kindLabel(active.kind)}</div>}
               <div className="document-heading">
                 <button
                   className="document-icon-trigger"
                   title="更改文档图标"
-                  disabled={preview}
+                  disabled={preview || !!promotion}
                   onClick={() => setIconPickerOpen((open) => !open)}
                 >
                   <DocumentIcon
@@ -2436,7 +3090,7 @@ export default function App() {
                   onChange={(event) =>
                     updateActive({ title: event.target.value })
                   }
-                  disabled={preview}
+                  disabled={preview || !!promotion}
                 />
                 {iconPickerOpen && !preview && (
                   <div className="icon-popover">
@@ -2510,26 +3164,28 @@ export default function App() {
                 </details>}</div>
               </div>}
               {!preview&&active.kind==="setting"&&story.board&&<SettingRelations key={"relation-"+active.id} id={active.id} board={story.board} docs={documents} open={r=>void openRelations(r)}/>}
-              <RichEditor key={active.id} story={active.kind==="body"?story:undefined}
-                onEvent={selection=>void openTimeline({selection})}
-                onReview={openReviews} reviewThreads={reviews.marks && !preview ? reviews.board.threads : undefined}
-                onRemember={selection => void openMemory({ tab: "current", selection })}
+              <RichEditor key={project.id + ":" + active.id} story={active.kind==="body"?story:undefined}
+                onEvent={active.recovery ? undefined : selection=>void openTimeline({selection})}
+                onReview={active.recovery ? undefined : openReviews} reviewThreads={reviews.marks && !preview && !active.recovery ? reviews.board.threads : undefined}
+                onRemember={active.recovery ? undefined : selection => void openMemory({ tab: "current", selection })}
                 documentId={active.id}
                 content={active.content}
-                preview={preview}
+                preview={editorReadOnly}
                 spacing={editorSpacing}
                 textScale={editorTextScale}
                 font={editorFont}
-                referenceTargets={referenceTargets}
-                linkTargets={manualLinkTargets}
-                flagPreviewTargets={flagTargets}
+                referenceTargets={active.recovery?.detached ? [] : referenceTargets}
+                linkTargets={active.recovery?.detached ? [] : manualLinkTargets}
+                flagPreviewTargets={active.recovery?.detached ? [] : flagTargets}
                 flagContext={active.kind === "body" ? {
                   projectId: project.id, chapters: readingBodyDocuments, saved: referenceRevision,
                   previewLimit: referencePreviewCharacterLimit,
                 } : undefined}
                 attachFlag={active.kind==="flag"?attachFlag:undefined}
-                imageInsertRequest={imageInsertRequest}
-                onImageInserted={() => setImageInsertRequest(null)}
+                projectId={project.id}
+                imagePickerRef={imagePickerRef}
+                onImageCancelled={() => setStatus("编辑状态或选区已变化，图片未插入")}
+                onClipboardImages={importClipboardImages}
                 onImageFiles={importImageFiles}
                 onImageUrls={importImageUrls}
                 flagFocusRequest={flagFocusRequest}
@@ -2563,7 +3219,7 @@ export default function App() {
               {preview && active.kind === "body" && story.board && (
                 <PreviewRoutes key={active.id} projectId={project.id} board={story.board} content={active.content} />
               )}
-              {!preview && (
+              {!preview && !active.recovery && (
                 <>
                   {active.kind === "body" && <><BodyRoute editor={story.editor} board={story.board}/><TimePanel model={story} /></>}
                   <button className="memory-inspector-link" onClick={() => void openTimeline({ documentId: active.id })}>
@@ -2585,16 +3241,16 @@ export default function App() {
               {!preview && active.kind === "body" ? <section className="backlinks-section">
                 <h2>↗　本文关联 <small>{activeBodyLinks.length}</small></h2>
                 {activeBodyLinks.length ? <div className="backlink-list">{activeBodyLinks.map((document) => <button key={document.id} className="backlink-item" onClick={() => { setInspectorPreview(null); navigateToDocument(document.id, { preview: false }); }} onMouseEnter={(event) => showDocumentPreview(event, document)} onMouseLeave={() => setInspectorPreview(null)}><DocumentIcon icon={document.icon} kind={document.kind} color={document.iconColor} /><span>{document.title}</span><small className="backlink-count">{countReferenceOccurrences(active.content, document.id) + countManualDocumentLinkOccurrences(active.content, document.id)} 次</small></button>)}</div> : <p className="empty-copy">本文档尚未引用其他项目文档。</p>}
-              </section> : !preview && active.kind !== "flag" ? <section className="backlinks-section">
+              </section> : !preview && !active.recovery && active.kind !== "flag" ? <section className="backlinks-section">
                 <h2>⌁　相关提及 <small>{backlinkItems.length}</small></h2>
                 {backlinkItems.length ? <div className="backlink-list">{backlinkItems.map((backlink) => <button key={backlink.id} className="backlink-item" onClick={() => navigateToDocument(backlink.id, { preview: false })}><DocumentIcon icon={backlink.icon} kind={backlink.kind} color={backlink.iconColor} /><span>{backlink.title}</span><small className="backlink-count">{backlink.count} 次</small></button>)}</div> : <p className="empty-copy">尚未有文档链接到此处。</p>}
               </section> : null}
               {!preview && (active.kind==="flag"||active.kind==="body") && <FlagInspector key={active.id} active={active} projectId={project.id} board={story.board} docs={documents} chapters={readingBodyDocuments} saved={referenceRevision} editor={active.kind==="flag"?flagEditor:story.editor} navigate={navigateToFlag} focus={focusBodyFlagReference}/>}
               {!preview && <section className="image-insert-section">
                 <h2>▧　图片</h2>
-                <button className="image-insert-trigger" title="图片将作为独立段落插入到当前光标处" onClick={(event) => { event.stopPropagation(); setImagePickerOpen((open) => !open); setImageError(""); }}>＋　插入图片</button>
-                {imagePickerOpen && <div className="image-insert-picker" onClick={(event) => event.stopPropagation()}>
-                  <div className="image-insert-modes"><button className={imageMode === "local" ? "active" : ""} onClick={() => { setImageMode("local"); setImageError(""); }}>本地图片</button><button className={imageMode === "url" ? "active" : ""} onClick={() => { setImageMode("url"); setImageError(""); }}>在线图片</button></div>
+                <button className="image-insert-trigger" title="图片将作为独立段落插入到当前光标处" onClick={(event) => { event.stopPropagation(); setImagePickerOpen((open) => !open); resetImagePickerFeedback(); }}>＋　插入图片</button>
+                {imagePickerOpen && <div className="image-insert-picker" onChange={resetImagePickerFeedback} onClick={(event) => event.stopPropagation()}>
+                  <div className="image-insert-modes"><button className={imageMode === "local" ? "active" : ""} onClick={() => { setImageMode("local"); resetImagePickerFeedback(); }}>本地图片</button><button className={imageMode === "url" ? "active" : ""} onClick={() => { setImageMode("url"); resetImagePickerFeedback(); }}>在线图片</button></div>
                   {imageMode === "local" ? <><p>导入后将复制到当前项目的素材文件夹</p><button className="image-file-picker" onClick={() => void chooseLocalImage()}>选择本地图片</button></> : <><input autoFocus value={imageUrl} onChange={(event) => setImageUrl(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void insertOnlineImage(); }} placeholder="https://example.com/image.png" /><label className="image-local-copy"><input type="checkbox" checked={saveRemoteImage} onChange={(event) => setSaveRemoteImage(event.target.checked)} /> 保存一份本地副本</label><button className="image-file-picker" onClick={() => void insertOnlineImage()}>插入在线图片</button></>}
                   {imageError && <small className="image-insert-error">{imageError}</small>}
                 </div>}
@@ -2615,7 +3271,7 @@ export default function App() {
                   </section>
                 )}
                 <section className="document-actions">
-                  <button onClick={() => setDeleteDialogOpen(true)}>
+                  <button onClick={() => void requestDeletion("document", active.id)}>
                     <Trash2 size={14} strokeWidth={1.8} /> 删除文档
                   </button>
                 </section>
@@ -2641,7 +3297,7 @@ export default function App() {
                 <button className={settingsTab === "about" ? "active" : ""} onClick={() => setSettingsTab("about")}>关于与更新</button>
                 <button className={settingsTab === "ai" ? "active" : ""} onClick={() => setSettingsTab("ai")}>AI 功能</button>
               </nav>
-              <div className="settings-panel">
+              <div className="settings-panel"><Suspense fallback={<p role="status">正在读取设置…</p>}>
                 {settingsTab === "appearance" && <>
                   <div className="settings-panel-heading"><b>外观与界面</b><p>字体与行距仍可通过顶部的 Aa 快捷按钮随时调整</p></div>
                   <label className="settings-row"><span><b>颜色主题</b><small>{themeMode === "auto" ? `根据本地时间自动切换，当前为${isDayTheme ? "日间模式" : "夜间模式"}` : "日间模式以白色为主，夜间模式沿用当前深色外观"}</small></span><select value={themeMode} onChange={(event) => updateThemeMode(event.target.value as ThemeMode)}><option value="dark">夜间模式</option><option value="light">日间模式</option><option value="auto">跟随时间</option></select></label>
@@ -2663,7 +3319,7 @@ export default function App() {
                     <label className="settings-row"><span><b>自动备份保留数量</b><small>超过数量后会自动清理最早的备份文件</small></span><select value={autoBackupRetention} disabled={!autoBackupInterval} onChange={(event) => updateAutoBackupRetention(Number(event.target.value))}>{autoBackupRetentionOptions.map((count) => <option key={count} value={count}>保留 {count} 份</option>)}</select></label>
                     <div className="settings-actions"><button className="settings-primary-button" disabled={!project} onClick={() => project && void createAutomaticBackup(project.id, true)}>立即创建本地安全备份</button></div>
                   </section>
-                  <section className="settings-info-card storage-card"><b>项目导入与导出</b><small>导出包含项目数据库和图片素材；导入会恢复为新项目，不会覆盖已有数据。</small><div className="settings-actions"><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button onClick={() => void importProjectBackup()}>导入项目备份</button></div>{!project && <small>打开项目后可导出或创建安全备份。</small>}</section>
+                  <section className="settings-info-card storage-card"><b>项目导入与导出</b><small>导出包含项目数据库和图片素材；导入会恢复为新项目，不会覆盖已有数据。</small><div className="settings-actions"><button disabled={!project} onClick={() => void exportCurrentProject()}>导出当前项目</button><button disabled={importing} onClick={() => void importProjectBackup()}>导入项目备份</button></div>{!project && <small>打开项目后可导出或创建安全备份。</small>}</section>
                   <CloudSettings synchronize={synchronizeCloud} />
                 </div>}
                 {settingsTab === "about" && <>
@@ -2675,32 +3331,94 @@ export default function App() {
                   {updateCheckError && <p className="update-check-error">检查更新失败：{updateCheckError}</p>}
                   <div className="settings-info-card about-links"><b>项目与反馈</b><small>问题反馈、版本记录和安装程序均发布在 GitHub Releases</small><button onClick={() => void openUrl("https://github.com/husterhyx/Loreweave")}>打开 Loreweave GitHub 仓库</button></div>
                 </>}
-                {settingsTab === "ai" && <McpSettings projects={projects} beforeRestore={async () => { if (pendingSaveRef.current || hasLocalWrites()) throw new Error("请先保存或处理本地草稿，再恢复项目"); }} onChanged={refreshExternalChanges} onRestoreDraft={() => { try { const draft = JSON.parse(localStorage.getItem("loreweave-conflict-draft") ?? "null"); if (typeof draft?.projectId === "string" && typeof draft?.document?.content === "string") setSaveConflict(draft); else setStatus("没有保存的冲突草稿"); } catch { setStatus("无法读取上次冲突草稿"); } }} />}
-              </div>
+                {settingsTab === "ai" && <McpSettings projects={projects} beforeRestore={async () => { if (pendingSaveRef.current || hasLocalWrites()) throw new Error("请先保存或处理本地草稿，再恢复项目"); }} onChanged={refreshExternalChanges} onRestoreDraft={openConflictHistory} />}
+              </Suspense></div>
             </div>
           </section>
         </div>
       )}
-      {saveConflict && <Dialog title="文档已被其他操作修改" onClose={() => setSaveConflict(null)}>
-        <p>你的草稿已保存在本机。复制草稿后可读取最新版本，或将草稿保存为独立文档。</p>
-        <textarea aria-label="冲突草稿" readOnly rows={8} value={saveConflict.document.content} style={{ width: "100%" }} />
-        <div className="mcp-actions">
-          <button onClick={() => void navigator.clipboard.writeText(saveConflict.document.content).then(() => setStatus("已复制草稿 JSON"))}>复制草稿</button>
-          <button onClick={() => { if (saveTimer.current) window.clearTimeout(saveTimer.current); pendingSaveRef.current = null; setSaveConflict(null); void refreshExternalChanges(); }}>保留草稿并读取最新版本</button>
-          <button onClick={() => void (async () => {
-            try {
-              const draft = saveConflict;
-              const title = Array.from(draft.document.title).slice(0, 10).join("") + "草稿" + Date.now().toString().slice(-6);
-              const available = await projectApi.listProjects();
-              const destination = available.some(p => p.id === draft.projectId) ? draft.projectId : (await projectApi.createProject("恢复草稿")).id;
-              const copied=draft.document.kind==="setting"?{...(draft.document.setting??blankSetting()),summary:draft.document.setting?.summary||"恢复的本地草稿",aliases:[]}:undefined;
-              if (copied?.coverAssetId && (destination!==draft.projectId || !(await projectApi.listImageAssets(destination)).some(a=>a.id===copied.coverAssetId))) delete copied.coverAssetId;
-              const created = await projectApi.createDocument(destination, title, draft.document.kind,null,copied);
-              await projectApi.saveDocument(destination, { ...created, content: draft.document.content });
-              if (saveTimer.current) window.clearTimeout(saveTimer.current);
-              pendingSaveRef.current = null; setSaveConflict(null); await refreshExternalChanges();
-            } catch (error) { setStatus(String(error)); }
-          })()}>保存为草稿副本</button>
+      {healthOpen && project && <Dialog title="项目健康检查" className="lw-safety-dialog" onClose={()=>openHealth(false)}>
+        <ProjectHealth key={project.id} pid={project.id} retention={autoBackupRetention} onRebuild={()=>setReferenceRevision(r=>r+1)}/>
+      </Dialog>}
+      {draft && project && draft.projectId === project.id && !saveConflict && (
+        <Dialog title="发现尚未保存的修改" className="lw-safety-dialog" busy={!!draftAction}
+          onClose={() => dismissRecovery(draft)}>
+          <Recovery key={JSON.stringify([draft.projectId, draft.document.id, draft.at])} draft={draft}
+            busy={!!draftAction} current={workspaceDocs.find(d => d.id === draft.document.id)}
+            discard={() => { clearDraft(draft); dismissRecovery(draft); }}
+            copy={() => {
+              setCopyError("");
+              setConflict({ draft, location: "document" });
+              dismissRecovery(draft);
+            }}
+            restore={() => restoreDraft(draft)} />
+        </Dialog>
+      )}
+      {promotion && promotion.doc.recovery && project && <Dialog title={"转为正式" + kindLabel(promotion.doc.recovery.kind)}
+        className={promotingSetting ? "lw-profile-dialog" : "lw-safety-dialog"}
+        busy={!!draftAction || savingDocumentForm} onClose={() => setPromotion(null)}>
+        {promotingSetting ? <SettingForm key={promotion.doc.id} projectId={project.id} docs={documents}
+          typeColors={typeColors} sources={sources} maxLength={MAX_DOCUMENT_TITLE_LENGTH}
+          doc={{ ...promotion.doc, setting: promotion.doc.setting && { ...promotion.doc.setting, aliases: [] } }}
+          title={documentName} onTitle={setDocumentName} save={publishCopy} submitLabel="确认转正"
+          onBusyChange={busy => { if (isActiveProject(promotion.navigation)) setSavingDocumentForm(busy); }}
+          onImported={asset => {
+            if (isActiveProject(promotion.navigation)) rememberImage(asset);
+          }}>
+          <div className="lw-promotion-options">{promotionOptions}</div>
+        </SettingForm> : <div className="lw-safety profile-fields">
+          {promotionOptions}
+          {promotion.error && <p role="alert">{promotion.error}</p>}
+          <div className="lw-safety-bar">
+            <button disabled={!!draftAction} onClick={() => setPromotion(null)}>继续核对</button>
+            <button className="lw-main" disabled={!!draftAction} onClick={() => void publishCopy()}>{draftAction === "publish" ? "正在转正…" : "确认转正"}</button>
+          </div>
+        </div>}
+      </Dialog>}
+      {conflict && saveConflict && <Dialog className="lw-safety-dialog" title={conflict.history ? "本机冲突草稿" : "文档已被其他操作修改"} busy={!!draftAction}
+        onClose={() => { setCopyError(""); setConflict(null); }}>
+        <div className="lw-safety lw-conflict">
+          {conflict.history && conflict.history.length > 1
+            ? <label>选择草稿 · 共 {conflict.history.length} 份
+                <select aria-label="本机冲突草稿" disabled={!!draftAction || conflict.removing}
+                  value={conflict.history.findIndex(item => item.draft === saveConflict)}
+                  onChange={event => {
+                    const item = conflict.history?.[Number(event.target.value)];
+                    if (item) {
+                      setCopyError("");
+                      setConflict({ ...conflict, draft: item.draft });
+                    }
+                  }}>
+                  {conflict.history.map(({ draft }, i) => <option key={i} value={i}>
+                    {i + 1}. {draft.document.title} · {projects.find(p => p.id === draft.projectId)?.name ?? "原项目不可用"}
+                    {draft.at != null ? " · " + new Date(draft.at).toLocaleString() : ""}
+                  </option>)}
+                </select>
+              </label>
+            : <p>「{saveConflict.document.title}」</p>}
+          {conflict.location === "memory"
+            ? <p role="alert">本机暂存失败，最新草稿仅保留在当前窗口。请复制草稿或另存副本，也可以释放空间后重试。</p>
+            : <p>{conflict.location === "document" ? "草稿已暂存在本机，重新打开项目时可恢复。" : "你的草稿已保存在本机，可在 AI 设置中切换查看各份冲突草稿。"}另存的副本可在「恢复草稿」中编辑，转正前不参与剧情计算。</p>}
+          <textarea aria-label="冲突草稿" readOnly rows={8} value={saveConflict.document.content} />
+          {copyError && <p role="alert" className="form-error">{copyError}</p>}
+          {conflict.removing ? <>
+            <p>确认从本机冲突记录移除「{saveConflict.document.title}」？移除后无法从这里恢复。自动暂存和项目中的副本不受影响。</p>
+            <div className="delete-dialog-actions">
+              <button onClick={() => setConflict({ ...conflict, removing: false })}>取消</button>
+              <button className="danger-action" onClick={removeSelectedConflict}>确认移除</button>
+            </div>
+          </> : <div className="lw-safety-bar">
+            {conflict.history && <button className="lw-remove-record" disabled={!!draftAction} onClick={() => setConflict({ ...conflict, removing: true })}>
+              移除此记录
+            </button>}
+            <button disabled={!!draftAction} onClick={() => void navigator.clipboard.writeText(saveConflict.document.content).then(() => setStatus("已复制草稿 JSON"))}>复制草稿</button>
+            <button disabled={!!draftAction} onClick={() => void resolveConflict(saveConflict, false)}>
+              {conflict.location === "memory" ? "重试暂存并读取最新版本" : "保留草稿并读取最新版本"}
+            </button>
+            <button className="lw-main" disabled={!!draftAction} onClick={() => void resolveConflict(saveConflict, true)}>
+              {draftAction === "copy" ? "正在保存副本…" : "保存为草稿副本"}
+            </button>
+          </div>}
         </div>
       </Dialog>}
       {updateNoticeOpen && updateInfo && (
@@ -2727,7 +3445,7 @@ export default function App() {
         <div className="document-context-menu directory-context-menu" style={{ left: directoryContextMenu.x, top: directoryContextMenu.y }} onClick={(event) => event.stopPropagation()}>
           <button onClick={() => openDocumentDialog(directoryContextMenu.directoryId)}>＋　新建文档</button>
           <button onClick={() => beginRenameDirectory(directoryContextMenu.directoryId)}>重命名目录</button>
-          <button className="danger" onClick={() => { setDeleteDirectoryId(directoryContextMenu.directoryId); setDirectoryContextMenu(null); }}>删除目录及文档</button>
+          <button className="danger" onClick={() => { void requestDeletion("directory", directoryContextMenu.directoryId); setDirectoryContextMenu(null); }}>删除目录及文档</button>
         </div>
       )}
       {contextMenu && (
@@ -2751,19 +3469,24 @@ export default function App() {
             onClick={() => {
               navigateToDocument(contextMenu.documentId);
               setContextMenu(null);
-              setDeleteDialogOpen(true);
+              void requestDeletion("document", contextMenu.documentId);
             }}
           >
             删除文档
           </button>
         </div>
       )}
-      {project && (dialog==="setting" || dialog==="document") && (
+      {project && ((dialog==="setting" && profileDraft?.projectId === project.id) || dialog==="document") && (
         <Dialog className="lw-profile-dialog" busy={savingDocumentForm}
           title={dialog==="setting"?"编辑设定":documentKind==="setting"?"新建设定":"新建文档"}
-          onClose={()=>{setDialog(null);setNewDocumentDirectoryId(null);setProfileDraft(null)}}>
-          <SettingForm typeColors={typeColors} onBusyChange={setSavingDocumentForm} projectId={project.id} docs={documents} doc={dialog==="setting"?profileDraft??undefined:undefined}
-            sources={sources} onImported={asset=>setSources(prev=>new Map(prev).set(asset.id,convertFileSrc(asset.path)))}
+          onClose={()=>{profileRequest.current++;setDialog(null);setNewDocumentDirectoryId(null);setProfileDraft(null)}}>
+          <SettingForm key={project.id} typeColors={typeColors} projectId={project.id} docs={documents}
+            doc={dialog==="setting" ? profileDraft?.document : undefined}
+            onBusyChange={busy => { if (project.id === activeProjectId.current) setSavingDocumentForm(busy); }}
+            sources={sources} onImported={asset => {
+              if (project.id === activeProjectId.current && (!profileDraft || isActiveProject(profileDraft.navigation)))
+                rememberImage(asset);
+            }}
             maxLength={MAX_DOCUMENT_TITLE_LENGTH} title={documentName}
             basic={dialog==="document"&&documentKind!=="setting"?{create:()=>createDocument(),error:documentTitleError}:undefined}
             onTitle={name=>{setDocumentName(name);setDocumentTitleError("")}}
@@ -2818,8 +3541,8 @@ export default function App() {
         close={()=>showRelations(undefined)} saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
         onEvent={id=>{showRelations(undefined);void openTimeline(id.startsWith("pending:")?{proposalId:id.slice(8)}:{eventId:id})}}/>}
       {timelineSession?.projectId === project.id && (
-        <Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
-          docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={activeId}
+        <Suspense fallback={<div role="status" className="lw-opening">正在打开时间线…</div>}><Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
+          docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={active?.recovery ? null : activeId}
           request={timelineSession.request} paused={timelineSession.paused}
           audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
@@ -2829,12 +3552,12 @@ export default function App() {
             navigateToDocument(id, { preview: false });
             if (q) setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, query: q, exact: true });
           }}
-        />
+        /></Suspense>
       )}
       {reviewRequest?.projectId === project.id && <ReviewCenter key={project.id} {...reviewRequest} storyBoard={story.board}
         openEvent={eventId=>{setReviewRequest(null);void openTimeline({eventId})}}
         previewPath={seed=>{setReviewRequest(null);setBranchView({projectId:project.id,active:true,seed})}}
-        routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={activeId}
+        routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={active?.recovery ? null : activeId}
         ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
         locate={(id, excerpt) => {
           setReviewRequest(null);
@@ -2844,18 +3567,21 @@ export default function App() {
         memory={draft=>{setReviewRequest(null); void openMemory({tab:"all",draft});}}
         reviewMemory={reviewMemoryId=>void openMemory({tab:"all",reviewMemoryId})}
         onSaved={async data=>{
+          const request = selecting.current;
+          if (!isActiveProject(request)) return;
           reviews.update(data);
           void createAutomaticBackup(project.id);
           if (data.document) {
             const doc = data.document;
             const assets = await projectApi.listImageAssets(project.id).catch(() => []);
+            if (!isActiveProject(request) || pendingSaveRef.latest(project.id, doc.id)) return;
             const [hydrated] = hydrateDocumentImageSources([doc],assetSources(assets));
             setDocuments(items=>items.map(d=>d.id===doc.id ? hydrated : d));
             setReferenceRevision(r=>r+1);
           }
         }}/>}
       {memoryRequest?.projectId === project.id && <MemoryCenter key={project.id} projectId={project.id} projectName={project.name}
-        documents={documents} activeId={activeId} request={memoryRequest}
+        documents={documents} activeId={active?.recovery ? null : activeId} request={memoryRequest}
         onEvent={m=>{setReviewRequest(null);void openTimeline(m.event?{eventId:m.event.eventId}:{memory:m})}}
         onClose={() => setMemoryRequest(null)} onSaved={() => { if(memoryRequest.reviewMemoryId)setMemoryRequest(null); reviews.reload(); void createAutomaticBackup(project.id); }}
         onSource={(id, excerpt) => {
@@ -2905,9 +3631,10 @@ export default function App() {
         </Dialog>
       )}
       {renameDocumentId && (
-        <Dialog title="重命名文档" onClose={() => setRenameDocumentId(null)}>
+        <Dialog title="重命名文档" busy={renaming} onClose={() => setRenameDocumentId(null)}>
           <input
             autoFocus
+            disabled={renaming}
             value={renameTitle}
             maxLength={MAX_DOCUMENT_TITLE_LENGTH}
             onChange={(event) => { setRenameTitle(event.target.value); setRenameDocumentError(""); }}
@@ -2918,8 +3645,8 @@ export default function App() {
           />
           {renameDocumentError && <p className="form-error">{renameDocumentError}</p>}
           <div className="delete-dialog-actions">
-            <button onClick={() => setRenameDocumentId(null)}>取消</button>
-            <button className="primary-action" onClick={renameDocument}>
+            <button disabled={renaming} onClick={() => setRenameDocumentId(null)}>取消</button>
+            <button disabled={renaming} className="primary-action" onClick={renameDocument}>
               保存
             </button>
           </div>
@@ -2935,32 +3662,23 @@ export default function App() {
           </div>
         </Dialog>
       )}
-      {deleteDirectoryId && (() => {
-        const directory = directories.find((item) => item.id === deleteDirectoryId);
-        if (!directory) return null;
-        const documentCount = documents.filter((document) => document.directoryId === directory.id).length;
-        return <Dialog title="删除目录" onClose={() => setDeleteDirectoryId(null)}>
-          <p className="delete-copy">确定删除“{directory.title}”吗？目录中的 {documentCount} 篇文档也会被一并永久删除，此操作无法撤销</p>
-          {directory.kind==="setting"&&project&&<SettingUsage remove projectId={project.id} ids={documents.filter(d=>d.directoryId===directory.id).map(d=>d.id)}/>}
-          <div className="delete-dialog-actions">
-            <button onClick={() => setDeleteDirectoryId(null)}>取消</button>
-            <button className="danger-action" onClick={() => void deleteDirectory()}>删除目录及文档</button>
-          </div>
-        </Dialog>;
-      })()}
-      {deleteDialogOpen && active && (
-        <Dialog title="删除文档" onClose={() => setDeleteDialogOpen(false)}>
+      {deleteTarget && deletionValid && (
+        <Dialog title={deleteTarget.scope === "directory" ? "删除目录" : "删除文档"}
+          busy={deleting} onClose={() => setDeleteTarget(null)}>
           <p className="delete-copy">
-            确定删除“{active.title}”吗？{active.kind==="flag"&&"这会同时移除所有正文中对应的铺垫与回收标记。"}此操作无法撤销。
+            确定删除“{deleteTarget.title}”吗？
+            {deleteTarget.scope === "directory"
+              ? `目录中的 ${Object.keys(deleteTarget.revisions).length} 篇文档也会被一并永久删除。`
+              : deleteTarget.kind === "flag" && "这会同时移除所有正文中对应的铺垫与回收标记。"}
+            此操作无法撤销。
           </p>
-          {active.kind==="setting"&&project&&<SettingUsage remove projectId={project.id} ids={[active.id]}/>}
+          {deleteTarget.kind === "setting" && <SettingUsage remove projectId={deleteTarget.projectId}
+            ids={deleteTarget.scope === "directory" ? Object.keys(deleteTarget.revisions) : [deleteTarget.id]} />}
+          {deleteError && <p className="form-error" role="alert">{deleteError}</p>}
           <div className="delete-dialog-actions">
-            <button onClick={() => setDeleteDialogOpen(false)}>取消</button>
-            <button
-              className="danger-action"
-              onClick={() => void deleteActive()}
-            >
-              删除文档
+            <button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button>
+            <button className="danger-action" disabled={deleting} onClick={() => void deleteSelection(deleteTarget)}>
+              {deleteTarget.scope === "directory" ? "删除目录及文档" : "删除文档"}
             </button>
           </div>
         </Dialog>

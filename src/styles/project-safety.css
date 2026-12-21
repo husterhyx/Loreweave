@@ -1,0 +1,208 @@
+.workbench .app-notification.is-error {
+  max-width: min(460px, 90vw);
+  overflow-wrap: anywhere;
+  background: #422e29;
+  border-color: #a5654e;
+  color: #ffcfb7;
+}
+html.light-theme .workbench .app-notification.is-error {
+  background: #fff5ed;
+  border-color: #e4b593;
+  color: #8f4118;
+}
+.sidebar nav > section > .lw-doc-group {
+  order: 2;
+}
+.directory-node > .lw-doc-group {
+  margin-left: 11px;
+}
+.sidebar nav .lw-drafts {
+  padding: 4px;
+  border: 1px solid var(--lw-hair);
+  border-radius: 10px;
+}
+.lw-drafts .document-item {
+  gap: 8px;
+}
+.lw-drafts .document-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lw-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: var(--lw-tint);
+  color: var(--lw-active);
+  font: 14px/1.65 system-ui;
+}
+.lw-recovery-banner small {
+  display: block;
+  color: var(--lw-muted);
+}
+.lw-recovery-banner [role="alert"] {
+  color: var(--type-ink, var(--lw-active));
+}
+.lw-recovery-banner .primary-action {
+  margin: 0;
+  width: auto;
+  padding: 8px 14px;
+  background: var(--lw-active);
+  color: var(--lw-panel);
+  border-radius: 8px;
+}
+/* In a draft stamps remain visible and selectable without running story time. */
+article:has(.lw-recovery-banner) .rich-editor:not(.is-preview) .story-stamp {
+  display: block;
+  cursor: text;
+}
+article:has(.lw-recovery-banner) .rich-editor:not(.is-preview) .story-stamp.is-inline {
+  display: inline;
+}
+.overlay.lw-safety-dialog .settings.create-dialog {
+  width: min(560px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+}
+.lw-safety {
+  display: grid;
+  gap: 16px;
+  color: var(--mc-ink);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.lw-safety :is(p, ul) {
+  margin: 0;
+}
+.lw-safety small {
+  display: block;
+  color: var(--mc-muted);
+  font-size: 12px;
+}
+.lw-safety ul {
+  max-height: 180px;
+  overflow: auto;
+  padding-inline-start: 20px;
+}
+.lw-safety li + li {
+  margin-top: 6px;
+}
+.lw-safety-bar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.lw-safety .lw-safety-bar button,
+.lw-safety .lw-compare {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--mc-line);
+  background: var(--mc-bg);
+  color: var(--mc-ink);
+  padding: 6px 12px;
+  font-size: 13px;
+}
+.lw-safety .lw-safety-bar:first-child {
+  justify-content: flex-start;
+}
+.lw-safety .lw-safety-bar button:is(:hover, [aria-pressed="true"]),
+.lw-safety .lw-compare:hover {
+  background: var(--mc-soft);
+  color: var(--mc-accent);
+}
+.lw-safety .lw-safety-bar button.lw-main {
+  background: var(--mc-accent);
+  color: var(--mc-bg);
+  font-weight: 650;
+}
+.lw-safety button:disabled {
+  opacity: 0.6;
+}
+.lw-conflict,
+.lw-conflict label {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.lw-conflict label {
+  display: grid;
+  gap: 6px;
+}
+.lw-conflict textarea {
+  width: 100%;
+  border: 1px solid var(--mc-line);
+  border-radius: 8px;
+  background: var(--mc-card);
+  color: inherit;
+  padding: 10px;
+  resize: vertical;
+}
+.lw-conflict .lw-safety-bar button.lw-remove-record {
+  color: var(--mc-warning);
+  margin-right: auto;
+}
+.lw-check-result {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--mc-accent);
+}
+.lw-check-result[data-warning="true"],
+.lw-safety [role="alert"] {
+  color: var(--mc-warning);
+}
+.lw-check-counts,
+.lw-compare-text {
+  display: flex;
+  gap: 10px;
+}
+.lw-check-counts > div,
+.lw-compare-text > section {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--mc-line);
+  background: var(--mc-card);
+  padding: 12px;
+  border-radius: 10px;
+}
+.lw-check-counts b {
+  font-size: 20px;
+}
+.lw-opening {
+  position: fixed;
+  inset: auto 20px 20px auto;
+  z-index: 90;
+  background: #67519a;
+  color: white;
+  padding: 8px 18px;
+  border-radius: 8px;
+}
+.pl-step:not(:focus-within):not(:has(.pl-menu)):not(:hover) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 112px;
+}
+.br-node {
+  content-visibility: auto;
+}
+.rw-record,
+.rw-change {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+.lw-compare-text p {
+  max-height: 34vh;
+  overflow: auto;
+  margin-top: 10px;
+  white-space: pre-wrap;
+}

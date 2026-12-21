@@ -19,7 +19,7 @@ const prefix = "MCP_SAMPLE=";
 const lines = result.stdout.split(/\r?\n/);
 const reports = lines.filter(line => line.startsWith(prefix));
 if (result.status !== 0 || reports.length !== 1) {
-  console.error(lines.filter(line => !line.startsWith(prefix)).join("\n"));
+  console.error(lines.filter(line => !/^MCP_[A-Z_]+=/.test(line)).join("\n"));
   throw new Error("MCP 示例测试失败或未返回唯一的基准样本");
 }
 
@@ -64,6 +64,15 @@ const timing = lines.find(line => line.startsWith("MCP_TIMING="));
 if (!timing) throw new Error("未返回千篇文档性能样本");
 console.log("1,000 篇合成文档 · 预热后 20 次 · 微秒");
 console.table(JSON.parse(timing.slice("MCP_TIMING=".length)));
+const workflow = JSON.parse(lines.find(line => line.startsWith("MCP_WORKFLOW=")).slice("MCP_WORKFLOW=".length));
+const cost = field => workflow.reduce((n, call) => n + encoding.encode(JSON.stringify(call[field]), [], []).length, 0);
+const scopes = workflow.map(({name, input: { knownDigest, ...scope }}) => JSON.stringify([name,scope]));
+console.log("千篇审阅 → 读取一篇 → 复查 → 修改后复查两次（仅参数和返回值）", {
+  calls: workflow.length, requestTokens: cost("input"), responseTokens: cost("output"),
+  repeats: scopes.length - new Set(scopes).size,
+  unchanged: workflow.filter(call => call.output.unchanged).length,
+  localMs: +(workflow.reduce((n, call) => n + call.us, 0) / 1000).toFixed(2),
+});
 const budgets = {compact:875, text:2636, semantic:3954, read_documents:3954};
 for (const [name, limit] of Object.entries(budgets)) {
   const sample = rows.find(row => row.name === name);

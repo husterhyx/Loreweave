@@ -1,4 +1,5 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
+import type { EditorView } from "@tiptap/pm/view";
 
 export type ReferenceTarget = { id: string; title: string; aliases?: {name:string;auto:boolean}[]; description?:string; card?:import("../lib/settings").SettingCardData; preview: string; previewParts?: { type: "text" | "image"; value: string }[] };
 type ContentNode = { type?: string; text?: string; marks?: { type: string; attrs?: Record<string, unknown> }[]; content?: ContentNode[]; [key: string]: unknown };
@@ -20,7 +21,7 @@ export const IgnoreReference = Mark.create({
 
 function escapeExpression(value: string) { return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 
-export function addDocumentReferences(content: ContentNode, targets: ReferenceTarget[]): ContentNode {
+function referenceMatcher(targets: ReferenceTarget[]) {
   // Imported or externally edited data may predate uniqueness checks.
   const targetByTitle = new Map<string,ReferenceTarget|null>();
   for (const target of targets) {
@@ -30,16 +31,51 @@ export function addDocumentReferences(content: ContentNode, targets: ReferenceTa
     }
   }
   const words=[...targetByTitle.keys()].filter(k=>targetByTitle.get(k)).sort((a,b)=>b.length-a.length);
-  if(!words.length)return content;
+  if (!words.length) return null;
   const expression = new RegExp(words.map(escapeExpression).join("|"),"g");
+  return function* matches(text: string, marks?: readonly { type: string | { name: string } }[]) {
+    if (marks?.some(mark => {
+      const type = typeof mark.type === "string" ? mark.type : mark.type.name;
+      return type === "documentReference" || type === "manualLink" || type === "ignoreReference";
+    })) return;
+    for (const match of text.matchAll(expression)) {
+      const target = targetByTitle.get(match[0]);
+      if (target) yield { from: match.index, to: match.index + match[0].length, targetId: target.id };
+    }
+  };
+}
+
+export const autoReferenceMeta = "loreweaveAutoReferences";
+
+// A reference is derived formatting. Keep document positions, selection,
+// typing marks and pending asynchronous edits intact.
+export function markDocumentReferences(view: EditorView, targets: ReferenceTarget[]) {
+  const matches = referenceMatcher(targets);
+  if (!matches) return;
+  const { doc, schema, tr, storedMarks } = view.state;
+  const reference = schema.marks.documentReference;
+  doc.descendants((node, pos, parent) => {
+    if (!node.isText || !node.text || !parent?.type.allowsMarkType(reference)) return;
+    for (const { from, to, targetId } of matches(node.text, node.marks)) {
+      tr.addMark(pos + from, pos + to, reference.create({ targetId }));
+    }
+  });
+  if (!tr.docChanged) return;
+  if (storedMarks) tr.setStoredMarks(storedMarks);
+  view.dispatch(tr.setMeta(autoReferenceMeta, true).setMeta("addToHistory", false));
+}
+
+export function addDocumentReferences(content: ContentNode, targets: ReferenceTarget[]): ContentNode {
+  const matches = referenceMatcher(targets);
+  if (!matches) return content;
   const transform = (node: ContentNode): ContentNode[] => {
-    if (node.type === "text" && node.text && !node.marks?.some((mark) => mark.type === "documentReference" || mark.type === "manualLink" || mark.type === "ignoreReference")) {
-      const parts: ContentNode[] = []; let cursor = 0; let match: RegExpExecArray | null;
-      while ((match = expression.exec(node.text)) !== null) {
-        if (match.index > cursor) parts.push({ ...node, text: node.text.slice(cursor, match.index) });
-        const target = targetByTitle.get(match[0]);
-        parts.push({ ...node, text: match[0], marks: [...(node.marks ?? []), { type: "documentReference", attrs: { targetId: target?.id } }] });
-        cursor = match.index + match[0].length;
+    if (node.type === "text" && node.text) {
+      const parts: ContentNode[] = [];
+      let cursor = 0;
+      for (const { from, to, targetId } of matches(node.text, node.marks)) {
+        if (from > cursor) parts.push({ ...node, text: node.text.slice(cursor, from) });
+        parts.push({ ...node, text: node.text.slice(from, to), marks: [...(node.marks ?? []), { type: "documentReference", attrs: { targetId } }] });
+        cursor = to;
       }
       if (!parts.length) return [node];
       if (cursor < node.text.length) parts.push({ ...node, text: node.text.slice(cursor) });

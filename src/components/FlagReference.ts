@@ -172,17 +172,38 @@ export function removeFlagReferences(content: string, flagId: string): string {
   }
 }
 
+// On save the store may have corrected stale titles. Merge just these
+// derived fields so typing during the write cannot be overwritten.
+export function flagTokenTitles(content: string): Map<string, string> {
+  const titles = new Map<string, string>();
+  if (!content.includes("flagToken")) return titles;
+  function visit(node: ContentNode) {
+    const { targetId, title } = node.attrs ?? {};
+    if (node.type === "flagToken" && typeof targetId === "string" && typeof title === "string")
+      titles.set(targetId, title);
+    node.content?.forEach(visit);
+  }
+  try { visit(JSON.parse(content)); } catch { titles.clear(); }
+  return titles;
+}
+
 export function renameFlagTokenTitles(content: string, flagId: string, title: string): string {
-  if (!extractFlagReferences(content).some((reference) => reference.targetId === flagId)) return content;
+  return alignFlagTokenTitles(content, new Map([[flagId, title]]));
+}
+
+export function alignFlagTokenTitles(content: string, titles: ReadonlyMap<string, string>): string {
+  if (!content.includes("flagToken") || !titles.size) return content;
   try {
+    let changed = false;
     const transform = (node: ContentNode): ContentNode => {
-      const attrs = node.type === "flagToken" && node.attrs?.targetId === flagId
-        ? { ...node.attrs, title }
-        : node.attrs;
+      const title = node.type === "flagToken" ? titles.get(String(node.attrs?.targetId)) : undefined;
+      const attrs = title && title !== node.attrs?.title ? { ...node.attrs, title } : node.attrs;
+      if (attrs !== node.attrs) changed = true;
       const children = node.content?.map(transform);
       return { ...node, ...(attrs ? { attrs } : {}), ...(children ? { content: children } : {}) };
     };
-    return JSON.stringify(transform(JSON.parse(content)));
+    const tree = transform(JSON.parse(content));
+    return changed ? JSON.stringify(tree) : content;
   } catch {
     return content;
   }

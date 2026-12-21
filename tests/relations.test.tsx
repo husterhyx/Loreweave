@@ -5,6 +5,7 @@ import { blank, timelineApi, type Board } from "../src/lib/timeline";
 import {
   type Change,
   snapshot,
+  projectState,
   emptyWorld,
   cardState,
   describe,
@@ -80,6 +81,56 @@ it("resolves initial facts, stages and inherited schedules without revealing lat
   expect(describe(b.world!.initial[1], labels(b, docs), "p1")).toContain("哥哥");
   b.events[0].start = "11";
   expect(cardState(b, times, "p1", docs).facts).toEqual(["伙伴 · 阿禾"]);
+});
+it("restores nearby event checkpoints without leaking later phases, route changes or concurrent conflicts", () => {
+  const b = board();
+  b.events = Array.from({ length: 650 }, (_, i) => ({
+    ...blank("main"),
+    title: "旅店" + i,
+    id: "event" + i,
+    start: String(i + 1),
+    changes: [
+      { ...f, value: "伙伴" + i, phase: "during" as const },
+      {
+        ...f,
+        id: "y",
+        phase: "after" as const,
+        ended: i % 3 === 0,
+        value: "同行" + i,
+      },
+    ],
+  }));
+  for (const i of [600, 610, 595, 130, 640, 300])
+    for (const phase of ["before", "during", "after"] as const) {
+      const points = [{ eventId: "event" + i, timelineId: "main", phase }];
+      expect(snapshot(b, points)).toEqual(projectState(b, points));
+    }
+  const revised = structuredClone(b);
+  revised.events[619].relations = [{ kind: "same", target: "event620" }];
+  const point = [{ timelineId: "main", eventId: "event620" }];
+  expect(snapshot(revised, point).conflicts.has("x")).toBe(true);
+  expect(snapshot(b, point).conflicts.has("x")).toBe(false);
+  const duplicate = structuredClone(b);
+  duplicate.events[610].changes.push({ ...f, value: "分歧", phase: "during" });
+  expect(snapshot(duplicate, point)).toEqual(projectState(duplicate, point));
+});
+it("limits a dense graph by default and permits a third layer and full view", () => {
+  const b = board();
+  b.world!.initial = Array.from({ length: 125 }, (_, i) => ({
+    ...f,
+    id: "r" + i,
+    subject: "p" + i,
+    target: "p" + (i + 1),
+  }));
+  mount(b, { line: "main", tab: "graph" });
+  expect(screen.getByText(/自动聚焦 · 1 \/ 125/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("关系层数"), {
+    target: { value: "3" },
+  });
+  expect(screen.getByText(/3 \/ 125/)).toBeTruthy();
+  fireEvent.click(screen.getByText("查看全部关系"));
+  expect(screen.getByText("125 条关系")).toBeTruthy();
+  expect(document.querySelectorAll(".rw-node").length).toBeLessThan(126);
 });
 it("checks simultaneous contradictions, duplicates and multi-clock disagreements", () => {
   const b = board();

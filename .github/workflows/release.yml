@@ -59,6 +59,11 @@ jobs:
           path: ${{ runner.temp }}/Loreweave-help-*.loreweave
           if-no-files-found: error
       - run: npm run tauri build -- --bundles nsis
+      - name: Check Windows in-place upgrade from the published 1.10.1 installer
+        shell: pwsh
+        env:
+          LOREWEAVE_INSTALLER_TEST_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-windows-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

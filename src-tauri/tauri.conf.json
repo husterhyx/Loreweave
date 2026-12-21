@@ -40,7 +40,13 @@
       "resources/help-project"
     ],
     "windows": {
+      "allowDowngrades": false,
       "nsis": {
+        "template": "./windows/installer.nsi",
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "installerIcon": "./icons/icon.ico",
+        "uninstallerIcon": "./icons/icon.ico",
         "installerHooks": "./windows/hooks.nsh"
       }
     },

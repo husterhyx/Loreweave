@@ -197,6 +197,9 @@ try {
   if (pos >= 0 && textOf(settings[pos + 1]).includes('自动检查更新')) {
     settings[pos + 1] = p('开启「自动检查更新」后，安装版启动时最多每 24 小时检查一次。只有 GitHub 正式版高于当前版本时才会提示更新。开发模式下可手动检查。检查更新不会上传项目内容。');
   }
+  const upgrade = p('从 2.0.0 起，下载新版 Windows 安装包后，先备份重要作品，等待正文保存完成并退出 Loreweave。双击安装包，核对版本与原安装目录，点击「立即升级」。无需卸载，原有项目、图片和设置会保留。运行同版本安装包可修复程序。');
+  if (pos >= 0 && textOf(settings[pos + 2] ?? {}).startsWith('从 2.0.0 起，下载新版 Windows 安装包')) settings[pos + 2] = upgrade;
+  else if (pos >= 0) settings.splice(pos + 2, 0, upgrade);
   // Replace the addendum on subsequent runs instead of duplicating it.
   const existing = settings.findIndex(n => textOf(n) === '云同步与 AI 接入');
   if (existing >= 0) settings.splice(existing, pos - existing);

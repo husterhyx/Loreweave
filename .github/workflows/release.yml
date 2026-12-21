@@ -45,6 +45,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Verify published 1.10.1 installation and Start menu shortcut
+        shell: pwsh
+        env:
+          LOREWEAVE_INSTALLER_TEST_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-windows-installer.ps1 -InstallPrevious
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - run: npm test

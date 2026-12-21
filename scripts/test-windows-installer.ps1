@@ -1,27 +1,18 @@
 # Exercise the actual release EXE in a clean, disposable Windows user profile.
 # Never run the previous release (which can close a running editor) on a developer PC.
+param([switch]$InstallPrevious)
+
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:LOREWEAVE_INSTALLER_TEST_ENVIRONMENT -ne 'github-hosted') {
     throw 'Requires a disposable GitHub-hosted Windows runner'
 }
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Loreweave'
 $userData = Join-Path $env:APPDATA 'Loreweave'
-if ((Test-Path $key) -or (Test-Path $userData) -or (Get-Process loreweave -ErrorAction SilentlyContinue)) {
-    throw 'Expected an unused Windows profile'
-}
-$version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-$release = (Resolve-Path 'src-tauri/target/release').Path
-$setup = Join-Path $release "bundle/nsis/Loreweave_${version}_x64-setup.exe"
-$work = (New-Item -Type Directory -Path (Join-Path $env:RUNNER_TEMP 'installer-check')).FullName
+$work = Join-Path $env:RUNNER_TEMP 'installer-check'
 $location = Join-Path $work '写作 工作台'
 $binary = Join-Path $location 'loreweave.exe'
 $help = Join-Path $location 'resources/help-project'
-$previous = Join-Path $work 'previous.exe'
-Invoke-WebRequest -Uri 'https://github.com/husterhyx/Loreweave/releases/download/v1.10.1/Loreweave_1.10.1_x64-setup.exe' `
-    -OutFile $previous -MaximumRetryCount 2
-if ((Get-FileHash $previous).Hash -ne '5041c51bbb67c356d28c5625e603dfc30b36d9df18a5f5252c61adfd03f47bc9') {
-    throw 'Unexpected installer for v1.10.1'
-}
+$programs = [Environment]::GetFolderPath('Programs', 'Create')
 
 function Invoke-TestInstaller([string]$File, [int]$Expected = 0, [string[]]$Options = @()) {
     $process = Start-Process -FilePath $File -ArgumentList (@('/S') + $Options) -WindowStyle Hidden -PassThru
@@ -37,13 +28,36 @@ function Assert-Installation([string]$Expected) {
         !(Test-Path (Join-Path $location 'uninstall.exe'))) {
         throw "Expected $Expected at $location with an uninstaller"
     }
-    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Loreweave.lnk'
-    if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $binary) {
-        throw 'Broken Start menu shortcut'
-    }
+    # Read the Unicode target through the Windows shell. WScript.Shell may
+    # expose a legacy path when the folder name is outside the system code page.
+    $link = Get-Item -LiteralPath (Join-Path $programs 'Loreweave.lnk')
+    $target = (New-Object -ComObject Shell.Application).NameSpace($programs).ParseName($link.Name).GetLink.Path
+    $legacy = (New-Object -ComObject WScript.Shell).CreateShortcut($link.FullName).TargetPath
+    Write-Host "v$Expected Start menu target '$target' (WScript '$legacy'), expected '$binary'"
+    if (!$target) { throw 'Missing shortcut target' }
+    node -e "const path=require('node:fs').realpathSync.native; require('node:assert/strict').equal(path(process.argv[1]).toLowerCase(),path(process.argv[2]).toLowerCase())" "$target" "$binary"
+    if ($LASTEXITCODE) { throw "Broken Start menu shortcut for v$Expected" }
 }
 
-Invoke-TestInstaller $previous -Options @("/D=$location")
+if ($InstallPrevious) {
+    if ((Test-Path $key) -or (Test-Path $userData) -or (Get-Process loreweave -ErrorAction SilentlyContinue)) {
+        throw 'Expected an unused Windows profile'
+    }
+    New-Item -Type Directory -Path $work | Out-Null
+    $previous = Join-Path $work 'previous.exe'
+    Invoke-WebRequest -Uri 'https://github.com/husterhyx/Loreweave/releases/download/v1.10.1/Loreweave_1.10.1_x64-setup.exe' `
+        -OutFile $previous -MaximumRetryCount 2
+    if ((Get-FileHash $previous).Hash -ne '5041c51bbb67c356d28c5625e603dfc30b36d9df18a5f5252c61adfd03f47bc9') {
+        throw 'Unexpected installer for v1.10.1'
+    }
+    Invoke-TestInstaller $previous -Options @("/D=$location")
+    Assert-Installation '1.10.1'
+    return
+}
+
+$version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+$release = (Resolve-Path 'src-tauri/target/release').Path
+$setup = Join-Path $release "bundle/nsis/Loreweave_${version}_x64-setup.exe"
 Assert-Installation '1.10.1'
 $project = Join-Path $userData 'local-projects/old-help'
 New-Item -Type Directory -Path $project -Force | Out-Null

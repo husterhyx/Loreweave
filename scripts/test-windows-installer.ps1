@@ -14,8 +14,9 @@ $binary = Join-Path $location 'loreweave.exe'
 $help = Join-Path $location 'resources/help-project'
 $programs = [Environment]::GetFolderPath('Programs', 'Create')
 
-function Invoke-TestInstaller([string]$File, [int]$Expected = 0, [string[]]$Options = @()) {
-    $process = Start-Process -FilePath $File -ArgumentList (@('/S') + $Options) -WindowStyle Hidden -PassThru
+function Invoke-TestInstaller([string]$File, [int]$Expected = 0, [string[]]$Options = @(), [switch]$Passive) {
+    $mode = if ($Passive) { '/P' } else { '/S' }
+    $process = Start-Process -FilePath $File -ArgumentList (@($mode) + $Options) -WindowStyle Hidden -PassThru
     if (!$process.WaitForExit(120000) -or $process.ExitCode -ne $Expected) {
         throw "Installer expected exit $Expected, received $($process.ExitCode)"
     }
@@ -91,7 +92,9 @@ try {
     $lock.Dispose()
 }
 
-Invoke-TestInstaller $setup
+# Use the updater's passive installation path. Omit /R so the restarted
+# application cannot import help or change the test profile before comparison.
+Invoke-TestInstaller $setup -Passive -Options @('/UPDATE')
 Assert-Installation $version
 # Tauri patches the bundle type while building NSIS, then restores the original
 # EXE on disk. Reproduce that one change in memory and verify every other byte.

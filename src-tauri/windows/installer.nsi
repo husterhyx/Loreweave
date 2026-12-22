@@ -1,4 +1,4 @@
-; Adapted from tauri-apps/tauri, tauri-cli-v2.11.4, installer.nsi.
+; Adapted from tauri-apps/tauri, tauri-cli-v2.11.4, updated for v2.13.1.
 ; Copyright (c) 2017 - Present Tauri Apps Contributors. See TAURI-LICENSE-MIT.txt.
 ; Loreweave: per-user NSIS installation, Chinese upgrade/repair, no forced exit.
 ; See docs/release-checklist.md before changing Tauri CLI versions.
@@ -21,13 +21,18 @@ ManifestDPIAwareness PerMonitorV2
 ; see https://github.com/tauri-apps/tauri/pull/15422#discussion_r3289239624
 {{#if signed_plugins_path}}
 !addplugindir "{{signed_plugins_path}}"
+{{else}}
+{{#each additional_plugins_paths}}
+!addplugindir "{{this}}"
+{{/each}}
 {{/if}}
 
 !include MUI2.nsh
 !include FileFunc.nsh
 !include x64.nsh
 !include WordFunc.nsh
-!include "utils.nsh"
+!include "context.nsh"
+!include "shell.nsh"
 !include "FileAssociation.nsh"
 !include "Win\COM.nsh"
 !include "Win\Propkey.nsh"
@@ -55,7 +60,6 @@ ManifestDPIAwareness PerMonitorV2
 !define COPYRIGHT "{{copyright}}"
 !define OUTFILE "{{out_file}}"
 !define ARCH "{{arch}}"
-!define ADDITIONALPLUGINSPATH "{{additional_plugins_path}}"
 !define ALLOWDOWNGRADES "{{allow_downgrades}}"
 !define DISPLAYLANGUAGESELECTOR "{{display_language_selector}}"
 !define INSTALLWEBVIEW2MODE "{{install_webview2_mode}}"
@@ -71,12 +75,15 @@ ManifestDPIAwareness PerMonitorV2
 !define STARTMENUFOLDER "{{start_menu_folder}}"
 
 Var PassiveMode
+Var InstallerArgs
 Var UpdateMode
 Var NoShortcutMode
 Var InstalledVersion
 Var Maintenance
 Var PageFont
 Var OldMainBinaryName
+Var Webview2DownloadResult
+Var Webview2InstallExitCode
 
 Name "${PRODUCTNAME}"
 BrandingText "Loreweave"
@@ -95,9 +102,6 @@ VIAddVersionKey "FileDescription" "${PRODUCTNAME}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-
-# additional plugins
-!addplugindir "${ADDITIONALPLUGINSPATH}"
 
 ; Uninstaller signing command
 !if "${UNINSTALLERSIGNCOMMAND}" != ""
@@ -261,17 +265,18 @@ FunctionEnd
 {{/each}}
 
 Function .onInit
-  ${GetOptions} $CMDLINE "/P" $PassiveMode
+  ${GetParameters} $InstallerArgs
+  ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/NS" $NoShortcutMode
+  ${GetOptions} $InstallerArgs "/NS" $NoShortcutMode
   ${IfNot} ${Errors}
     StrCpy $NoShortcutMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ${GetOptions} $InstallerArgs "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
@@ -290,6 +295,9 @@ FunctionEnd
 Function SelectInstallation
   ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
   ${If} $0 != "${PRODUCTNAME}"
+    ${If} $UpdateMode == 1
+      Goto invalid_registration
+    ${EndIf}
     ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
       StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
     ${EndIf}
@@ -341,7 +349,6 @@ Function SelectInstallation
     StrCpy $0 "无法核对已安装版本或安装目录。请先备份重要作品，再检查原有安装。"
   refuse_install:
     ${IfNot} ${Silent}
-    ${AndIf} $PassiveMode != 1
       MessageBox MB_OK|MB_ICONEXCLAMATION "$0"
     ${EndIf}
     SetErrorLevel 1638
@@ -394,12 +401,19 @@ FunctionEnd
 ; Tauri's stock check can kill the writer in passive/silent mode. Never
 ; terminate a process while the editor might still have an unsaved draft.
 !macro RequireClosed
+  ; The updater launches setup just before exiting. Allow time for teardown.
+  StrCpy $1 30
   retry_close:
     nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
     Pop $0
     ${If} $0 == 0
+      ${If} $PassiveMode == 1
+      ${AndIf} $1 > 0
+        IntOp $1 $1 - 1
+        Sleep 200
+        Goto retry_close
+      ${EndIf}
       ${IfNot} ${Silent}
-      ${AndIf} $PassiveMode != 1
         MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "${PRODUCTNAME} 仍在运行。请保存作品并退出程序，然后点击「重试」。" IDRETRY retry_close
       ${EndIf}
       SetErrorLevel 32
@@ -431,8 +445,8 @@ Section WebView2
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         DetailPrint "$(webview2Downloading)"
         NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Pop $0
-        ${If} $0 == "success"
+        Pop $Webview2DownloadResult
+        ${If} $Webview2DownloadResult == "success"
           DetailPrint "$(webview2DownloadSuccess)"
         ${Else}
           DetailPrint "$(webview2DownloadError)"
@@ -463,8 +477,8 @@ Section WebView2
       install_webview2:
         DetailPrint "$(installingWebview2)"
         ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
-        ${If} $1 = 0
+        ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $Webview2InstallExitCode
+        ${If} $Webview2InstallExitCode = 0
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
           DetailPrint "$(webview2InstallError)"
@@ -489,8 +503,8 @@ Section WebView2
           ${If} $R1 != ""
             ; Chromium updater docs: https://source.chromium.org/chromium/chromium/src/+/main:docs/updater/user_manual.md
             ; Modified from "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView\ModifyPath"
-            ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $1
-            ${If} $1 = 0
+            ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $Webview2InstallExitCode
+            ${If} $Webview2InstallExitCode = 0
               DetailPrint "$(webview2InstallSuccess)"
             ${Else}
               MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(webview2InstallError)" IDIGNORE ignore IDRETRY update_webview
@@ -523,7 +537,6 @@ Function CheckWritable
       Goto check
     ${EndIf}
     ${IfNot} ${Silent}
-    ${AndIf} $PassiveMode != 1
       MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "无法写入文件，请关闭占用它的程序或检查目录权限，然后点击「重试」。$\r$\n$0" IDRETRY retry
     ${EndIf}
     SetErrorLevel 32
@@ -641,9 +654,9 @@ Function .onInstSuccess
   ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
-    ${GetOptions} $CMDLINE "/R" $R0
+    ${GetOptions} $InstallerArgs "/R" $R0
     ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $R0
+      ${GetOptions} $InstallerArgs "/ARGS" $R0
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
     ${EndIf}
   ${EndIf}

@@ -253,8 +253,12 @@ it("reuses only verified preference changes and reloads a newer story when revis
   const { result, rerender } = renderHook((projectId: string) => useStoryTime({
     projectId, activeId: "d", docs, status, navigate: vi.fn(), backup: vi.fn(), prepare: async () => {},
   }), { initialProps: "p" });
-  await waitFor(() => expect(result.current.routeStatus).toBe("ready"));
-  await waitFor(() => expect(result.current.board?.revision).toBe("v"));
+  // Before the board arrives, no route is requested yet and the initial
+  // routeStatus is also "ready". Capture only the loaded projection.
+  await waitFor(() => {
+    expect(result.current.board?.revision).toBe("v");
+    expect(result.current.routeStatus).toBe("ready");
+  });
   const current = result.current.board!;
   const views = result.current.chapters;
   const calls = vi.mocked(branches.previewRoute).mock.calls.length;

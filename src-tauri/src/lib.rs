@@ -4,12 +4,15 @@ mod mcp_service;
 mod project_store;
 mod setting;
 mod cloud_sync;
+mod updates;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().pubkey(updates::public_key()).build())
+        .manage(updates::Downloads::default())
         .setup(|app| {
             project_store::configure_resource_directory(app.handle());
             project_store::configure_local_projects(app.handle());
@@ -17,6 +20,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::can_install_update, updates::download_update, updates::cancel_update, updates::install_update,
             mcp::mcp_status, mcp::mcp_configure, mcp::mcp_connection_config, mcp::mcp_reset_token,
             mcp::mcp_editor_ack, mcp::mcp_history, mcp::mcp_restore, mcp::mcp_clear_history,
             project_store::save_document_versioned,

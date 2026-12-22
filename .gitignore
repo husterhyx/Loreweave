@@ -16,6 +16,7 @@ src-tauri/target/
 *.db-wal
 .env
 .env.*
+*.key
 !.env.example
 local-projects/
 /initialization.json

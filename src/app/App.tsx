@@ -21,6 +21,7 @@ import { NewLayout, WorkbenchSettings, useWorkbench, withLayout, layoutFor } fro
 import { ScenePanel, SceneEditor, SceneList } from "../components/ScenePanel";
 import { goToScene } from "../components/SceneBoundary";
 import SceneBoard from "../components/SceneBoard";
+import { UpdateNotice, useUpdateDownload, type UpdateInfo } from "../components/AppUpdate";
 import type { SceneMutation } from "../lib/scenes";
 import { invoke as invokeProject } from "../lib/project-api";
 import { PanelsTopLeft, PanelLeftClose, PanelLeftOpen, SlidersHorizontal as WorkbenchIcon } from "lucide-react";
@@ -245,7 +246,6 @@ const PREVIEW_BOUNDARY_IDLE_MS = 520;
 type SearchResult = { document: ProjectDocument; snippet: string };
 type SettingsTab = "appearance" | "writing" | "storage" | "about" | "ai";
 type ThemeMode = "dark" | "light" | "auto";
-type UpdateInfo = { version: string; title: string; url: string; publishedAt: string; notes: string };
 type NavigationEntry = { documentId: string; scrollTop: number; preview: boolean };
 type NavigationHistory = { entries: NavigationEntry[]; index: number };
 type WorkspaceState = { projectId: string; documentId: string; scrollTop: number; preview: boolean };
@@ -693,13 +693,16 @@ export default function App() {
   const [checkingForUpdates, setCheckingForUpdates] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState("");
   const [updateNoticeOpen, setUpdateNoticeOpen] = useState(false);
+  const transfer = useUpdateDownload(updateInfo?.version);
+  const upgrading = useRef(false);
+  const closingWindow = useRef(false);
   const [navigationHistory, setNavigationHistory] = useState<NavigationHistory>({ entries: [], index: -1 });
   const [notification, setNotification] = useState<string | null>(null);
   const [previewReadingHint, setPreviewReadingHint] = useState<string | null>(null);
   const [previewReadingHintVisible, setPreviewReadingHintVisible] = useState(false);
   const notificationTimer = useRef<number | null>(null);
   const saveTimer = useRef<number | null>(null);
-  const autoBackupInProgressRef = useRef(false);
+  const autoBackupInProgressRef = useRef<Promise<string> | null>(null);
   const autoBackupLastRunRef = useRef<Record<string, number>>((() => {
     try {
       const stored = JSON.parse(localStorage.getItem(AUTO_BACKUP_LAST_RUN_KEY) ?? "{}");
@@ -744,17 +747,17 @@ export default function App() {
   closeFlush.current=flushPendingSave;
   useEffect(()=>{
     if (!("__TAURI_INTERNALS__" in window)) return;
-    let disposed=false, closing=false;
+    let disposed=false;
     const win=getCurrentWindow();
     const listener=win.onCloseRequested(async e=>{
       if(disposed)return;
       e.preventDefault();
-      if(closing)return;
-      closing=true;
+      if(closingWindow.current || upgrading.current)return;
+      closingWindow.current=true;
       try {
-        do { await closeFlush.current(); await settleLocalWrites(); } while(pendingSaveRef.busy);
+        await saveBeforeExit();
         await win.destroy();
-      } catch(e){setStatus("尚未关闭，保存失败 · "+String(e));closing=false;}
+      } catch(e){setStatus("尚未关闭，保存失败 · "+String(e));closingWindow.current=false;}
     });
     return ()=>{disposed=true;void listener.then(stop=>stop());};
   },[pendingSaveRef]);
@@ -773,7 +776,7 @@ export default function App() {
     const removers: (() => void)[] = [];
     const register = async () => {
       const preflight = await listen<{ requestId: string }>("loreweave-mcp-preflight", e => {
-        void waitForMcpEditor(() => disposed ? "local_write" : mcpBusyRef.current())
+        void waitForMcpEditor(() => disposed || upgrading.current ? "local_write" : mcpBusyRef.current())
           .then(reason => { if (!disposed) return mcpApi.ack(e.payload.requestId, reason !== null, reason); })
           .catch(error => setStatus(String(error)));
       });
@@ -872,7 +875,7 @@ export default function App() {
   }, []);
   async function synchronizeCloud() {
     const request = selecting.current;
-    if (cloudBusyRef.current || !isActiveProject(request)) return;
+    if (upgrading.current || cloudBusyRef.current || !isActiveProject(request)) return;
     cloudBusyRef.current = true;
     try {
       await flushPendingSave();
@@ -2076,9 +2079,9 @@ export default function App() {
     if (autoBackupInProgressRef.current || (!force && !autoBackupInterval)) return;
     const lastRun = autoBackupLastRunRef.current[projectId] ?? 0;
     if (!force && Date.now() - lastRun < autoBackupInterval) return;
-    autoBackupInProgressRef.current = true;
     try {
-      await projectApi.createAutoBackup(projectId, autoBackupRetention);
+      autoBackupInProgressRef.current = projectApi.createAutoBackup(projectId, autoBackupRetention);
+      await autoBackupInProgressRef.current;
       autoBackupLastRunRef.current = { ...autoBackupLastRunRef.current, [projectId]: Date.now() };
       localStorage.setItem(AUTO_BACKUP_LAST_RUN_KEY, JSON.stringify(autoBackupLastRunRef.current));
       if (force && projectId === activeProjectId.current) {
@@ -2090,7 +2093,7 @@ export default function App() {
     } catch (error) {
       if (projectId === activeProjectId.current) setStatus(`创建本地备份失败：${String(error)}`);
     } finally {
-      autoBackupInProgressRef.current = false;
+      autoBackupInProgressRef.current = null;
     }
   }
   async function flushPendingSave() {
@@ -2713,8 +2716,42 @@ export default function App() {
     setAutoUpdateCheck(value);
     localStorage.setItem("loreweave.auto-update-check", String(value));
   }
+  async function saveBeforeExit() {
+    do {
+      await closeFlush.current();
+      await settleLocalWrites();
+      await autoBackupInProgressRef.current;
+    } while (pendingSaveRef.busy || hasLocalWrites());
+  }
+  const unfinishedForm = useRef(false);
+  unfinishedForm.current = !!(dialog || profileDraft || promotion || draftAction || importing || imagePickerOpen
+    || savingDocumentForm || renameProjectOpen || renameDirectoryId || sceneTarget || boardOpen || configuring
+    || reviewRequest || memoryRequest || relationRequest || timelineSession?.paused === false || branchView?.active
+    || (settingsOpen && settingsTab !== "about"));
+  function upgradeBlocked() {
+    // Scene, Flag and time forms can hold unsaved input outside SaveQueue.
+    // A paused timeline stays mounted but its native dialog is closed.
+    return closingWindow.current || unfinishedForm.current ||
+      !!document.querySelector("dialog[open]:not(.update-notice-overlay), .overlay.lw-setup");
+  }
+  async function prepareUpgrade() {
+    if (upgradeBlocked()) throw Error("请先完成当前操作或关闭其他编辑窗口。");
+    if (mcpBusyRef.current() === "save_conflict") throw Error("请先处理冲突或恢复草稿。");
+    try { await saveBeforeExit(); }
+    catch (error) { throw Error("保存失败，请检查草稿后重试 · " + String(error)); }
+    if (upgradeBlocked() || draftWrite.current || mcpBusyRef.current())
+      throw Error("请先处理草稿或等待同步和本地写入完成。");
+  }
+  async function installUpgrade() {
+    if (!updateInfo?.inApp || upgrading.current || transfer.value.stage !== "verified") return;
+    upgrading.current = true;
+    try {
+      await prepareUpgrade();
+      await invokeProject("install_update", { version: updateInfo.version });
+    } finally { upgrading.current = false; }
+  }
   async function checkForUpdates(manual = true) {
-    if (checkingForUpdates || appVersion === null) return;
+    if (checkingForUpdates || transfer.busy || appVersion === null) return;
     setCheckingForUpdates(true);
     setUpdateCheckError("");
     try {
@@ -2723,6 +2760,7 @@ export default function App() {
       const response = await fetch(GITHUB_LATEST_RELEASE_URL, {
         headers: { Accept: "application/vnd.github+json" },
         cache: "no-store",
+        signal: AbortSignal.timeout(25000),
       });
       if (response.status === 404) {
         const checkedAt = Date.now();
@@ -2737,7 +2775,7 @@ export default function App() {
         return;
       }
       if (!response.ok) throw new Error(`更新服务返回 ${response.status}`);
-      const release = await response.json() as { tag_name?: string; name?: string; html_url?: string; published_at?: string; body?: string; prerelease?: boolean; draft?: boolean };
+      const release = await response.json() as { tag_name?: string; name?: string; html_url?: string; published_at?: string; body?: string; prerelease?: boolean; draft?: boolean; assets?: { name: string }[] };
       const version = release.tag_name?.trim().replace(/^v/i, "");
       if (!version || !/^\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(version) || !release.html_url || release.draft || release.prerelease) throw new Error("暂时没有可用的正式版更新");
       const checkedAt = Date.now();
@@ -2745,7 +2783,10 @@ export default function App() {
       localStorage.setItem(UPDATE_CHECK_LAST_RUN_KEY, String(checkedAt));
       const comparison = compareVersions(version, currentVersion);
       if (comparison > 0) {
-        const nextUpdate = { version, title: release.name?.trim() || `Loreweave ${version}`, url: release.html_url, publishedAt: release.published_at ?? "", notes: release.body?.trim() || "本次发布未提供更新说明" };
+        const inApp = !import.meta.env.DEV && /^\d+\.\d+\.\d+$/.test(version)
+          && !!release.assets?.some(asset => asset.name === "latest.json")
+          && await invokeProject<boolean>("can_install_update").catch(() => false) === true;
+        const nextUpdate = { version, inApp, title: release.name?.trim() || `Loreweave ${version}`, publishedAt: release.published_at ?? "", notes: release.body?.trim() || "本次发布未提供更新说明" };
         setUpdateInfo(nextUpdate);
         setUpdateNoticeOpen(true);
       } else {
@@ -2791,6 +2832,9 @@ export default function App() {
     }
     return groups;
   };
+  const updateNotice = updateNoticeOpen && updateInfo && <UpdateNotice key={updateInfo.version}
+    info={updateInfo} date={updatePublishedLabel(updateInfo.publishedAt)} transfer={transfer}
+    prepare={prepareUpgrade} install={installUpgrade} close={() => setUpdateNoticeOpen(false)} />;
   if (loading)
     return (
       <main className={`startup-screen ${entering ? "is-leaving" : ""}`}>
@@ -2817,9 +2861,11 @@ export default function App() {
               ＋ 创建项目
             </button>
             <button className="welcome-import-action" disabled={importing} onClick={() => void importProjectBackup()}>导入项目备份</button>
+            {updateInfo && <button onClick={() => setUpdateNoticeOpen(true)}>发现新版本 {updateInfo.version}</button>}
           </div>
           {projects.length > 0 && <div className="welcome-projects"><small>本地项目</small><label className="welcome-project-search"><Search size={14} strokeWidth={1.8} /><input value={welcomeProjectQuery} onChange={(event) => setWelcomeProjectQuery(event.target.value)} placeholder="搜索项目" /></label>{welcomeProjectMatches.map((item) => <button key={item.id} onClick={() => openFromPicker(item)}>{item.name}<i>›</i></button>)}{!welcomeProjectMatches.length && <p className="empty-copy">没有匹配的项目</p>}</div>}
         </div>
+        {updateNotice}
         {dialog === "project" && (
           <Dialog title="创建项目" onClose={() => setDialog(null)}>
             <input
@@ -3408,8 +3454,8 @@ export default function App() {
                   <div className="settings-panel-heading"><b>关于与更新</b><p>更新检查只会读取当前版本、系统平台与发布信息，不会上传你的项目内容</p></div>
                   <div className="settings-info-card about-version-card"><b>Loreweave {appVersion === null ? "正在读取版本…" : appVersion || "版本未知"}</b><small>当前安装的应用版本</small></div>
                   <label className="settings-row"><span><b>自动检查更新</b><small>{import.meta.env.DEV ? "开发模式下仅手动检查更新" : "启动应用后最多每 24 小时检查一次 GitHub 正式发布版本"}</small></span><input type="checkbox" checked={autoUpdateCheck} onChange={(event) => updateAutoUpdateCheck(event.target.checked)} /></label>
-                  <div className="update-check-row"><span>{lastUpdateCheck ? `上次检查：${new Date(lastUpdateCheck).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", year: "numeric", month: "2-digit", day: "2-digit" })}` : "尚未检查更新"}</span><button disabled={checkingForUpdates || appVersion === null} onClick={() => void checkForUpdates(true)}>{checkingForUpdates ? "正在检查…" : "检查更新"}</button></div>
-                  {updateInfo && <div className="settings-info-card update-available-card"><b>发现新版本 {updateInfo.version}</b><small>{updatePublishedLabel(updateInfo.publishedAt)}</small><button onClick={() => setUpdateNoticeOpen(true)}>查看更新说明</button></div>}
+                  <div className="update-check-row"><span>{lastUpdateCheck ? `上次检查：${new Date(lastUpdateCheck).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", year: "numeric", month: "2-digit", day: "2-digit" })}` : "尚未检查更新"}</span><button disabled={checkingForUpdates || transfer.busy || appVersion === null} onClick={() => void checkForUpdates(true)}>{checkingForUpdates ? "正在检查…" : "检查更新"}</button></div>
+                  {updateInfo && <div className="settings-info-card update-available-card"><b>发现新版本 {updateInfo.version}</b><small>{updatePublishedLabel(updateInfo.publishedAt)}</small><button disabled={checkingForUpdates} onClick={() => setUpdateNoticeOpen(true)}>{transfer.label}</button></div>}
                   {updateCheckError && <p className="update-check-error">检查更新失败：{updateCheckError}</p>}
                   <div className="settings-info-card about-links"><b>项目与反馈</b><small>问题反馈、版本记录和安装程序均发布在 GitHub Releases</small><button onClick={() => void openUrl("https://github.com/husterhyx/Loreweave")}>打开 Loreweave GitHub 仓库</button></div>
                 </>}
@@ -3503,21 +3549,7 @@ export default function App() {
           </div>}
         </div>
       </Dialog>}
-      {updateNoticeOpen && updateInfo && (
-        <Dialog
-          title={`发现新版本 ${updateInfo.version}`}
-          className="update-notice-overlay"
-          onClose={() => setUpdateNoticeOpen(false)}
-        >
-          <p className="update-dialog-summary">{updateInfo.title}　·　{updatePublishedLabel(updateInfo.publishedAt)}</p>
-          <div className="update-release-notes">{updateInfo.notes}</div>
-          <p className="update-dialog-copy">更新将在浏览器中从 GitHub Releases 下载。安装前请确保当前内容已保存。</p>
-          <div className="delete-dialog-actions update-dialog-actions">
-            <button onClick={() => setUpdateNoticeOpen(false)}>稍后再说</button>
-            <button className="primary-action" onClick={() => { void openUrl(updateInfo.url); setUpdateNoticeOpen(false); }}>前往下载</button>
-          </div>
-        </Dialog>
-      )}
+      {updateNotice}
       {kindContextMenu && (
         <div className="document-context-menu kind-context-menu" style={{ left: kindContextMenu.x, top: kindContextMenu.y }} onClick={(event) => event.stopPropagation()}>
           <button onClick={() => { setDocumentKind(kindContextMenu.kind); setDirectoryName(""); setDirectoryTitleError(""); setKindContextMenu(null); setDialog("directory"); }}>＋　新建目录</button>

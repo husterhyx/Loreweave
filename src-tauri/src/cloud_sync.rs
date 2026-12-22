@@ -17,6 +17,9 @@ use std::{
 
 pub static DATA_LOCK: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
 static RUNNING: AtomicBool = AtomicBool::new(false);
+pub fn sync_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 pub fn root() -> Result<PathBuf> {
     #[cfg(test)]
@@ -717,7 +720,7 @@ pub fn cloud_status() -> Result<Status> {
     }
     Ok(Status {
         settings: settings(&s)?,
-        running: RUNNING.load(Ordering::SeqCst),
+        running: sync_running(),
         pending,
         last_success: s.meta("last_success")?.and_then(|v| v.parse().ok()),
         error: LAST_ERROR.lock().map_err(err)?.clone(),

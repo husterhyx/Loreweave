@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import App from "../src/app/App";
 import { projectApi, type ProjectDocument } from "../src/lib/project-api";
 import { cloudApi } from "../src/lib/cloud-api";
@@ -12,6 +13,8 @@ import { recoverable } from "../src/lib/workspace";
 import type { Editor } from "@tiptap/core";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+const updates = vi.hoisted(() => ({ download: vi.fn(), cancel: vi.fn(), install: vi.fn(), enabled: vi.fn() }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
@@ -22,7 +25,12 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => path,
-  invoke: async (command: string) => {
+  Channel: class {},
+  invoke: async (command: string, args: unknown) => {
+    if (command === "can_install_update") return updates.enabled();
+    if (command === "download_update") return updates.download(args);
+    if (command === "cancel_update") return updates.cancel();
+    if (command === "install_update") return updates.install(args);
     if (command === "list_projects") return [{ id: "p", name: "示例" }];
     if (command === "consume_initial_welcome_state") return false;
     if (command === "mcp_status") return { settings: { enabled: false, port: 12345, projects: {}, allowCreate: false } };
@@ -44,11 +52,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const releases = vi.fn();
-function release(tag: string) {
+function release(tag: string, signed = false) {
   releases.mockResolvedValue({
     ok: true,
     status: 200,
-    json: async () => ({ tag_name: tag, html_url: "https://github.com/husterhyx/Loreweave/releases" }),
+    json: async () => ({ tag_name: tag, html_url: "https://github.com/husterhyx/Loreweave/releases",
+      assets: signed ? [{ name: "latest.json" }] : [] }),
   });
 }
 beforeEach(() => {
@@ -57,6 +66,8 @@ beforeEach(() => {
   vi.stubEnv("DEV", false);
   vi.stubGlobal("fetch", releases);
   vi.mocked(getVersion).mockResolvedValue("1.6.0");
+  vi.mocked(openUrl).mockResolvedValue(undefined);
+  updates.enabled.mockResolvedValue(true);
   release("v1.2.0");
 });
 afterEach(() => {
@@ -144,6 +155,111 @@ it("still announces a newer stable release on startup", async () => {
   await start();
   expect(screen.getByText("发现新版本 1.10.0")).toBeTruthy();
   expect(releases).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText("下载并验证")).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByText("手动下载")); });
+  expect(openUrl).toHaveBeenCalledWith("https://github.com/husterhyx/Loreweave/releases/tag/v1.10.0");
+});
+
+it("offers only manual downloads on builds without an embedded key or NSIS marker", async () => {
+  updates.enabled.mockResolvedValue(false);
+  release("v2.0.2", true);
+  await start();
+  expect(screen.getByText("手动下载")).toBeTruthy();
+  expect(screen.queryByText("下载并验证")).toBeNull();
+});
+
+it("shows progress, lets the author keep writing and saves before asking to restart", async () => {
+  release("v2.0.2", true);
+  vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("原稿")]);
+  const save = vi.spyOn(projectApi, "saveDocument").mockImplementation(async (_, doc) => doc);
+  let finish!: () => void;
+  updates.download.mockImplementation(({ progress }) => new Promise<void>(resolve => {
+    progress.onmessage({ stage: "downloading", received: 12, total: 24 });
+    finish = resolve;
+  }));
+  await start();
+  expect(updates.download).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+  expect(screen.getByText("正在下载 50%")).toBeTruthy();
+  expect(updates.download).toHaveBeenCalledWith({ version: "2.0.2", progress: expect.anything() });
+  fireEvent.click(screen.getByText("后台继续"));
+  act(() => { editor().commands.setContent("<p>下载期间写的正文</p>"); });
+  await act(async () => finish());
+  expect(updates.install).not.toHaveBeenCalled();
+  openAbout();
+  await act(async () => { fireEvent.click(screen.getByText("已验证，查看升级选项")); });
+  expect(save).toHaveBeenCalledWith("p", expect.objectContaining({ content: expect.stringContaining("下载期间写的正文") }));
+  expect(updates.install).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByText("退出并升级")); });
+  expect(updates.install).toHaveBeenCalledWith({ version: "2.0.2" });
+});
+
+it("cannot install a rejected update and permits a clean retry", async () => {
+  release("v2.0.2", true);
+  updates.download.mockRejectedValueOnce("签名验证失败").mockResolvedValueOnce(undefined);
+  await start();
+  await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+  expect(screen.getByText("签名验证失败")).toBeTruthy();
+  expect(screen.queryByText("退出并升级")).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByText("重新下载")); });
+  expect(screen.getByText("退出并升级")).toBeTruthy();
+  expect(updates.install).not.toHaveBeenCalled();
+});
+
+it("cancels a transfer without making the package installable", async () => {
+  release("v2.0.2", true);
+  updates.download.mockImplementation(() => new Promise((_, reject) => {
+    updates.cancel.mockImplementation(() => reject("已取消下载。"));
+  }));
+  await start();
+  await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+  await act(async () => { fireEvent.click(screen.getByText("取消下载")); });
+  expect(screen.getByText("下载并验证")).toBeTruthy();
+  expect(screen.queryByText("退出并升级")).toBeNull();
+});
+
+it("keeps a verified update available while a separate scene form is open", async () => {
+  release("v2.0.2", true);
+  await start();
+  const form = document.createElement("section");
+  form.className = "overlay lw-setup sc-layer";
+  document.body.appendChild(form);
+  try {
+    await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+    expect(screen.getByText(/请先完成当前操作/)).toBeTruthy();
+    expect(screen.queryByText("退出并升级")).toBeNull();
+  } finally { form.remove(); }
+  await act(async () => { fireEvent.click(screen.getByText("重新检查")); });
+  expect(screen.getByText("退出并升级")).toBeTruthy();
+  expect(updates.download).toHaveBeenCalledTimes(1);
+});
+
+it("allows an upgrade after a timeline has closed and retains its view", async () => {
+  release("v2.0.2", true);
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  await start();
+  fireEvent.click(screen.getByText("稍后再说"));
+  vi.useRealTimers();
+  fireEvent.click(screen.getByRole("button", { name: "时间线" }));
+  fireEvent.click(await screen.findByLabelText("关闭时间线", {}, { timeout: 3000 }));
+  openAbout();
+  fireEvent.click(screen.getByText("查看更新说明"));
+  await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+  expect(screen.getByText("退出并升级")).toBeTruthy();
+});
+
+it.each(["disk full", "VERSION_CONFLICT"])("does not exit after a late save failure (%s)", async reason => {
+  release("v2.0.2", true);
+  vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("原稿")]);
+  vi.spyOn(projectApi, "saveDocument").mockRejectedValue(Error(reason));
+  await start();
+  await act(async () => { fireEvent.click(screen.getByText("下载并验证")); });
+  act(() => { editor().commands.setContent("<p>最后写下的正文</p>"); });
+  await act(async () => { fireEvent.click(screen.getByText("退出并升级")); });
+  expect(updates.install).not.toHaveBeenCalled();
+  expect(screen.getByText("重新检查")).toBeTruthy();
+  expect(editor().getText()).toBe("最后写下的正文");
 });
 
 it("does not check automatically on a development server, but permits manual checks", async () => {

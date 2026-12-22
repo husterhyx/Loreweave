@@ -5,6 +5,7 @@ Loreweave 使用开源软件组件构建。各组件的版权、许可条件与�
 主要直接依赖包括：
 
 - [Tauri](https://tauri.app/)：桌面应用框架
+- [Tauri Updater](https://v2.tauri.app/plugin/updater/) 用于读取更新清单、验证带版本的签名和启动安装程序。
 - [Windows 安装模板](../src-tauri/windows/installer.nsi) 基于 [Tauri CLI 2.11.4 的 NSIS 模板](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.4/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi) 修改，保留[原作者版权和 MIT 许可](../src-tauri/windows/TAURI-LICENSE-MIT.txt)。
 - [React](https://react.dev/)：用户界面框架
 - [TipTap](https://tiptap.dev/)：富文本编辑器框架

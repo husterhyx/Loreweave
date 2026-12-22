@@ -17,6 +17,8 @@ Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧�
 3. 同版本安装包提供「立即修复」。检测到已安装更高版本时，向导会停止安装。如提示程序正在运行，请保存并退出后点「重试」。
 4. 以后可在「应用设置 → 关于与更新」检查版本。安装版启用自动检查后，每 24 小时最多检查一次 GitHub 正式版，发现更高版本才提示。
 
+**2.0.1 开发版进展**　从 2.0.0 或更早版本升级到 2.0.1 仍需手动运行一次安装包。装好 2.0.1 正式版后，后续有签名的 Windows x64 更新可在应用内下载。签名和版本验证通过、草稿保存完成后，点击「退出并升级」即可原地安装并重启。详见[升级说明](docs/releases/2.0.1.md)。
+
 **项目首页**　可以直接打开本地作品、创建新项目，或从备份恢复作品。
 
 ![Loreweave 项目首页，创建项目和导入备份按钮下方列出了帮助项目与示例短篇。](docs/imgs/1785765143139.png)
@@ -164,7 +166,9 @@ cargo test --workspace --locked
 npm run tauri build -- --bundles nsis -- --locked
 ```
 
-内置帮助模板位于 `src-tauri/resources/help-project/`。修改指南或更新版本号后运行 `node scripts/update-bundled-help.mjs`，脚本会用 `package.json` 的版本号更新帮助项目名称。发布前请核对[发布清单](docs/release-checklist.md)。
+本地构建默认只提供手动更新。打包后在 PowerShell 7 中运行 `pwsh -File scripts/package-update.ps1` 可用临时密钥检验签名、版本和安装包内容，不会启动安装程序。正式发布所需的密钥配置见[发布清单](docs/release-checklist.md)。
+
+内置帮助模板位于 `src-tauri/resources/help-project/`。修改指南或更新版本号后运行 `node scripts/update-bundled-help.mjs`，脚本会用 `package.json` 的版本号更新帮助项目名称。
 
 [架构说明](docs/architecture.md) · [开发路线图](docs/development-roadmap.md) · [第三方组件](docs/third-party-notices.md) · [MIT 许可](LICENSE)
 

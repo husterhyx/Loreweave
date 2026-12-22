@@ -2,7 +2,7 @@
 
 **在 Windows 上写长篇故事，随时查清人物在这一刻经历过什么、知道什么。**
 
-[下载 Windows x64 安装包](https://github.com/husterhyx/Loreweave/releases/download/v2.0.0/Loreweave_2.0.0_x64-setup.exe) · [2.0.0 更新说明](https://github.com/husterhyx/Loreweave/releases/tag/v2.0.0) · [写作指南](docs/writing-guide.md) · [连接 AI](docs/mcp.md) · [反馈问题](https://github.com/husterhyx/Loreweave/issues)
+[下载 Windows x64 安装包](https://github.com/husterhyx/Loreweave/releases/download/v2.0.1/Loreweave_2.0.1_x64-setup.exe) · [2.0.1 更新说明](https://github.com/husterhyx/Loreweave/releases/tag/v2.0.1) · [写作指南](docs/writing-guide.md) · [连接 AI](docs/mcp.md) · [反馈问题](https://github.com/husterhyx/Loreweave/issues)
 
 Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧本和动画剧本创作。正文、设定、补充说明和伏笔放在同一项目里。无需账号、服务器或 AI 即可写作、检索和备份。
 
@@ -12,12 +12,12 @@ Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧�
 
 ## 安装与升级
 
-1. 下载 [Loreweave_2.0.0_x64-setup.exe](https://github.com/husterhyx/Loreweave/releases/download/v2.0.0/Loreweave_2.0.0_x64-setup.exe)。首次安装可以自选目录。启动后打开「帮助 2.0.0｜开始你的第一篇故事」或示例短篇即可开始。
+1. 下载 [Loreweave_2.0.1_x64-setup.exe](https://github.com/husterhyx/Loreweave/releases/download/v2.0.1/Loreweave_2.0.1_x64-setup.exe)。首次安装可以自选目录。启动后打开「帮助 2.0.1｜开始你的第一篇故事」或示例短篇即可开始。
 2. **从旧版升级无需卸载。** 等待保存完成，建议先在「应用设置 → 本地存储 → 导出当前项目」备份重要作品。退出 Loreweave，双击新安装包，核对版本和原安装目录，点击「立即升级」。项目、图片、设置和已有快捷方式都会保留。
 3. 同版本安装包提供「立即修复」。检测到已安装更高版本时，向导会停止安装。如提示程序正在运行，请保存并退出后点「重试」。
 4. 以后可在「应用设置 → 关于与更新」检查版本。安装版启用自动检查后，每 24 小时最多检查一次 GitHub 正式版，发现更高版本才提示。
 
-**2.0.1 开发版进展**　从 2.0.0 或更早版本升级到 2.0.1 仍需手动运行一次安装包。装好 2.0.1 正式版后，后续有签名的 Windows x64 更新可在应用内下载。签名和版本验证通过、草稿保存完成后，点击「退出并升级」即可原地安装并重启。详见[升级说明](docs/releases/2.0.1.md)。
+**从 2.0.0 或更早版本升级，请手动运行一次安装包。** 安装 2.0.1 后，后续的 Windows x64 正式版可在应用内「下载并验证」。下载时可以继续写作。签名和版本验证通过、草稿保存完成后，点击「退出并升级」即可原地安装并重启。详见[升级说明](docs/releases/2.0.1.md)。
 
 **项目首页**　可以直接打开本地作品、创建新项目，或从备份恢复作品。
 
@@ -25,7 +25,7 @@ Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧�
 
 **升级会改动我写过的帮助项目吗？** 从 1.10.1 起，新版首次启动时会把有变化的内置帮助作为独立项目导入。原项目和笔记保留。已经导入的同一版帮助，即使改名或删除，也不会在每次启动时重新出现。
 
-需要找回帮助时，下载 [帮助项目备份](https://github.com/husterhyx/Loreweave/releases/download/v2.0.0/Loreweave-help-2.0.0.loreweave)，在「应用设置 → 本地存储 → 导入项目备份」中选择它。手动导入每次都会新建项目，已有新版帮助时无需重复导入。
+需要找回帮助时，下载 [帮助项目备份](https://github.com/husterhyx/Loreweave/releases/download/v2.0.1/Loreweave-help-2.0.1.loreweave)，在「应用设置 → 本地存储 → 导入项目备份」中选择它。手动导入每次都会新建项目，已有新版帮助时无需重复导入。
 
 ## 2.0.0 · 工作台与场景
 
@@ -39,7 +39,7 @@ Loreweave 是一款本地优先的富文本编辑器，适合小说、游戏剧�
 
 AI 客户端可通过现有文档工具读取场景范围、改写首段、调整场景资料或整场移动。分路线审阅会按试读中可见的正文和引用判断是否需要复查。详见 [MCP 场景读写](docs/mcp.md#读写正文场景)。
 
-跨设备写作时请先统一至 2.0.0。旧版编辑器无法保留新增的场景标记。详见 [2.0.0 升级说明](docs/releases/2.0.0.md)。
+跨设备写作时，请先将所有设备升级到 2.0.0 或更高版本。旧版编辑器无法保留新增的场景标记。详见 [2.0.0 升级说明](docs/releases/2.0.0.md)。
 
 ## 1.14.0 · 大型项目与草稿恢复
 

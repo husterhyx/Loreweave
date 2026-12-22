@@ -10,7 +10,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+$' -or $source.VersionInfo.ProductVersion 
     throw 'Expected an NSIS installer for this stable version'
 }
 if ($Release) {
-    if ($env:GITHUB_REF -cne "refs/tags/v$version" -or !$env:LOREWEAVE_UPDATER_PUBLIC_KEY -or
+    if ($env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cne "refs/tags/v$version" -or !$env:LOREWEAVE_UPDATER_PUBLIC_KEY -or
         !$env:TAURI_SIGNING_PRIVATE_KEY -or !$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
         throw 'Expected a matching release tag, updater public key, private key and password'
     }
@@ -44,7 +44,8 @@ try {
     @{ version = $version; platforms = @{ 'windows-x86_64' = $asset } } |
         ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM -LiteralPath "$dir/latest.json"
     $env:LOREWEAVE_UPDATE_DIR = $dir
-    cargo test --manifest-path src-tauri/Cargo.toml --locked --lib updates::tests::signed_bundle -- --ignored --exact
+    $profileArgs = @(if ($Release) { '--release' })
+    node scripts/test-artifact.mjs signature @profileArgs
     if ($LASTEXITCODE) { throw 'Updater rejected the signed release or accepted invalid data' }
 } finally {
     if (!$Release) {

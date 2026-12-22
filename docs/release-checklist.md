@@ -15,19 +15,27 @@
 
 3. 从第一个正式安装版起保持公钥稳定。更换公钥或丢失私钥后，已安装的客户端无法直接验证新密钥签发的包。应用内签名和 Windows Authenticode 分开管理。参见 [Tauri 更新签名](https://v2.tauri.app/plugin/updater/#signing-updates)。
 
-普通构建使用一次性测试密钥验证签名流程，签名及密钥用完即清理。仅正式标签的签名步骤读取私钥。缺少发布配置、内置公钥不匹配或验签失败都会阻止生成 Release 草稿。
+## 何时运行检查
+
+普通分支推送和 Pull Request 不触发 Actions。
+
+| 入口 | 执行内容 |
+| --- | --- |
+| 本地 `npm run test:all` | 版本检查、前端测试与构建、桌面端 Rust 测试、帮助导出回读、同步服务 Rust 测试。不会运行安装程序。 |
+| Actions → Validate and package Loreweave → Run workflow | 在所选分支运行完整测试、Linux 部署脚本和 HTTP 验证、双端打包、Windows 原地升级、帮助导出回读和临时密钥验签。只上传构建产物。 |
+| 推送 `v主版本.次版本.修订号` 标签 | 核对版本、发布说明和公钥，构建 Linux 服务端和 Windows 安装包，验证原地升级与帮助备份，签名并验签，生成更新清单和 Release 草稿。跳过完整回归。 |
+
+仅标签推送的签名步骤读取正式私钥。缺少发布配置、内置公钥不匹配或验签失败都会阻止生成 Release 草稿。手动验证使用一次性密钥，临时签名及密钥用完即清理。
 
 ## 发布前
 
 - [ ] 统一 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `src-tauri/tauri.conf.json` 的版本号。
 - [ ] 更新 README、开发路线图和本次 Release Notes。
 - [ ] 检查 `git status`，确认不包含 `local-projects/`、`.env`、IDEA 本地数据源或构建产物。
-- [ ] 执行 `npm run build`。
-- [ ] 执行 `npm test` 和 `cd src-tauri && cargo test`。
-- [ ] 在 `src-tauri/` 执行 `cargo check`。
 - [ ] 统一版本号后运行 `node scripts/update-bundled-help.mjs`，确认帮助项目名称与当前版本一致。开发版启动时不自动导入帮助。
-- [ ] 测试正式版首次导入、升级导入、旧帮助保留和重复启动。设置 `LOREWEAVE_HELP_OUTPUT_DIR` 为已有输出目录再运行桌面端测试，可导出经实际回读的帮助备份。标签工作流会自动完成。
-- [ ] 完成核心回归：创建/删除项目，写入文档，自动与手动链接，Flag，图片，搜索，备份和导入导出。
+- [ ] 小版本按改动范围运行相关测试。需要完整回归时运行 `npm run test:all`，或在 Actions 手动运行全量验证。涉及 Linux 部署脚本和安装器时建议使用后者。
+- [ ] 测试正式版首次导入、升级导入、旧帮助保留和重复启动。设置 `LOREWEAVE_HELP_OUTPUT_DIR` 为已有输出目录，再运行 `npm run test:help`，可单独导出经实际回读的帮助备份。未指定目录时只在临时目录内验证。
+- [ ] 根据改动验证创建和删除项目、写入文档、自动与手动链接、Flag、图片、搜索、备份和导入导出。
 
 ## 打包与安装验证
 

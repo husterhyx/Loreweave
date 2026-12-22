@@ -156,15 +156,14 @@ npm run tauri dev
 
 开发模式下的项目位于仓库根目录的 `local-projects/`。`npm run tauri dev` 启动时跳过帮助导入，已有帮助仍可打开。正式版首次启动时会导入帮助，升级后仅在内容有变化时另建项目。
 
-在仓库根目录运行以下检查和打包命令。
+在仓库根目录运行 `npm run test:all`，依次检查版本号、前端测试与构建、桌面端 Rust 测试、帮助备份导出与回读、同步服务 Rust 测试。日常修改也可以只运行相关测试。
 
 ```powershell
-npm test
-npm run build
-cargo test --manifest-path src-tauri/Cargo.toml --locked
-cargo test --workspace --locked
+npm run test:all
 npm run tauri build -- --bundles nsis -- --locked
 ```
+
+普通推送和 Pull Request 不触发 GitHub Actions。需要在干净的 Windows 和 Linux 环境中做全量验证时，在 Actions 中手动运行「Validate and package Loreweave」。推送正式版本标签时只做发布检查和打包，生成签名更新和 Release 草稿。
 
 本地构建默认只提供手动更新。打包后在 PowerShell 7 中运行 `pwsh -File scripts/package-update.ps1` 可用临时密钥检验签名、版本和安装包内容，不会启动安装程序。正式发布所需的密钥配置见[发布清单](docs/release-checklist.md)。
 

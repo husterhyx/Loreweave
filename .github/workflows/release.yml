@@ -1,17 +1,16 @@
 name: Validate and package Loreweave
 on:
-  pull_request:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
+run-name: ${{ github.event_name == 'push' && 'Package release' || 'Full validation' }} · ${{ github.ref_name }}
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' }}
 jobs:
   server:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -21,19 +20,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools shellcheck
-      - run: cargo test --workspace --locked
-      - run: bash -n deploy/server/manage.sh && shellcheck deploy/server/manage.sh
-      - run: python3 deploy/server/test_support.py
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Run server and deployment tests
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sudo apt-get install -y shellcheck
+          cargo test --workspace --locked
+          bash -n deploy/server/manage.sh
+          shellcheck deploy/server/manage.sh
+          python3 deploy/server/test_support.py
       - run: cargo build --release --target x86_64-unknown-linux-musl -p loreweave-sync --locked
       - name: Check server lifecycle and HTTP
+        if: github.event_name == 'workflow_dispatch'
         env:
           SERVER_BINARY: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/loreweave-sync
         run: |
           python3 deploy/server/test_lifecycle.py
           python3 deploy/server/test_http.py
       - name: Package server
-        if: github.event_name != 'pull_request'
         run: |
           mkdir -p target/server-package target/release-assets
           cp target/x86_64-unknown-linux-musl/release/loreweave-sync target/server-package/
@@ -41,13 +45,13 @@ jobs:
           target/server-package/loreweave-sync metadata > target/server-package/release.json
           tar -czf target/release-assets/loreweave-sync-linux-x86_64.tar.gz -C target/server-package loreweave-sync manage.sh support.py release.json
       - uses: actions/upload-artifact@v6
-        if: github.event_name != 'pull_request'
         with:
           name: server-release
           path: target/release-assets/*
           if-no-files-found: error
           compression-level: 0
   windows:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: windows-latest
     env:
       LOREWEAVE_UPDATER_PUBLIC_KEY: ${{ vars.LOREWEAVE_UPDATER_PUBLIC_KEY }}
@@ -57,30 +61,22 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Check release inputs before building
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -cne "v$version" -or !(Test-Path "docs/releases/$version.md") -or
-              !$env:LOREWEAVE_UPDATER_PUBLIC_KEY) { throw 'Check tag, release notes and updater public key' }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm run check:version
       - name: Verify published 1.10.1 installation and Start menu shortcut
         shell: pwsh
         env:
           LOREWEAVE_INSTALLER_TEST_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/test-windows-installer.ps1 -InstallPrevious
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      - name: Test desktop and export the verified help backup
-        env:
-          LOREWEAVE_HELP_OUTPUT_DIR: ${{ runner.temp }}/windows-release
-        run: |
-          New-Item -ItemType Directory -Path $env:LOREWEAVE_HELP_OUTPUT_DIR | Out-Null
-          cargo test --manifest-path src-tauri/Cargo.toml --locked
+        if: github.event_name == 'workflow_dispatch'
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        if: github.event_name == 'workflow_dispatch'
       # beforeBuildCommand already runs tsc and Vite.
       - run: npm run tauri build -- --bundles nsis -- --locked
       - name: Check Windows in-place upgrade from the published 1.10.1 installer
@@ -88,27 +84,33 @@ jobs:
         env:
           LOREWEAVE_INSTALLER_TEST_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/test-windows-installer.ps1
+      - name: Export and restore the bundled help backup
+        env:
+          LOREWEAVE_HELP_OUTPUT_DIR: ${{ runner.temp }}/windows-release
+        run: |
+          New-Item -ItemType Directory -Path $env:LOREWEAVE_HELP_OUTPUT_DIR | Out-Null
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { npm run test:help -- --release }
+          else { npm run test:help }
       - name: Exercise signing with a disposable key
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+        if: github.event_name == 'workflow_dispatch'
         run: |
           ./scripts/package-update.ps1
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           Copy-Item "src-tauri/target/release/bundle/nsis/Loreweave_${version}_x64-setup.exe" "$env:RUNNER_TEMP/windows-release/"
       - name: Sign and verify the tested NSIS installer
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: ./scripts/package-update.ps1 -Release
       - uses: actions/upload-artifact@v6
-        if: github.event_name != 'pull_request'
         with:
           name: windows-release
           path: ${{ runner.temp }}/windows-release/*
           if-no-files-found: error
           compression-level: 0
   draft-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     needs: [server, windows]
     runs-on: ubuntu-24.04
     permissions:

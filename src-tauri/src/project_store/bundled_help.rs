@@ -92,14 +92,19 @@ fn install(root: &Path, source: &Path) -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[cfg(test)]
-pub(super) fn check_backup_round_trip(root: &Path) {
+#[test]
+#[ignore = "run separately with npm run test:help to own the process-wide projects root"]
+fn verified_backup() {
     use super::{
         bundled_project_source, export_project, import_project, list_documents, list_image_assets,
     };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("local-projects");
+    super::TEST_PROJECTS_ROOT.set(root.clone()).unwrap();
     let source = bundled_project_source("help-project").unwrap();
     let id = edition(&source).unwrap();
     copy_directory_recursively(&source, &root.join(&id)).unwrap();
-    let path = root.join(format!(
+    let path = temp.path().join(format!(
         "Loreweave-help-{}.loreweave",
         env!("CARGO_PKG_VERSION")
     ));

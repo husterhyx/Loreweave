@@ -1184,7 +1184,6 @@ mod tests {
         crate::cloud_sync::exercise_local_replica();
         crate::mcp_service::exercise_mcp();
         mcp_baseline::check_example_reads();
-        bundled_help::check_backup_round_trip(&root);
         crate::mcp_service::review_cache::clear();
         fs::remove_dir_all(root).unwrap();
     }

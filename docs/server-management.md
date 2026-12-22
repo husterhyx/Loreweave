@@ -77,7 +77,7 @@ scp -P <SSH_PORT> <SSH_USER>@<SERVER>:/path/readable-by-your-user/backup.tar.gz 
 
 ## 发布与验证
 
-同一个 Release 提供 Windows 安装程序、`loreweave-sync-linux-x86_64.tar.gz` 及 `SHA256SUMS`。标签流水线先验证、构建，再创建草稿 Release；检查附件后正式发布，脚本才能通过 latest 找到它。
+同一个 Release 提供 Windows 安装程序、`loreweave-sync-linux-x86_64.tar.gz` 及 `SHA256SUMS`。标签工作流编译 Linux 服务端、读取元数据并打包。检查草稿附件后正式发布，脚本才能通过 latest 找到它。服务端回归和部署测试可手动运行 GitHub Actions，或在 Linux 上执行以下命令。
 
 ```bash
 cargo test --workspace --locked
@@ -85,6 +85,7 @@ bash -n deploy/server/manage.sh
 shellcheck deploy/server/manage.sh
 python3 deploy/server/test_support.py
 SERVER_BINARY=/absolute/path/to/loreweave-sync python3 deploy/server/test_lifecycle.py
+SERVER_BINARY=/absolute/path/to/loreweave-sync python3 deploy/server/test_http.py
 ```
 
 生命周期测试只在 `/tmp/loreweave-test-*` 隔离目录使用模拟 systemd/Nginx 命令；不会改动真实系统服务。它验证管理逻辑，真实域名签发与现有服务 reload 仍需在实际安装时验证。

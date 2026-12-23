@@ -1162,7 +1162,7 @@ it("creates a grouped colored plot, filters by multiple plots and seeds new even
   fireEvent.click(await screen.findByText("剧情线"));
   fireEvent.change(screen.getByLabelText("剧情线名称"), { target: { value: "追查旧案" } });
   fireEvent.change(screen.getByLabelText("分组"), { target: { value: "支线" } });
-  fireEvent.change(screen.getByLabelText("颜色"), { target: { value: "blue" } });
+  fireEvent.click(screen.getByRole("radio", { name: "蓝色" }));
   fireEvent.click(screen.getByText("创建剧情线"));
   await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
   expect(timelineApi.save).toHaveBeenCalledWith(

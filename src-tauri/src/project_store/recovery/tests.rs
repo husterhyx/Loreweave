@@ -220,7 +220,7 @@ pub(crate) fn exercise(root: &Path) {
     assert_eq!(list_recovery_drafts(pid.clone()).unwrap().len(), 1);
     db.execute_batch("DROP TRIGGER fail_promote;").unwrap();
     drop(db);
-    let promoted = publish().unwrap();
+    let promoted = publish().unwrap().document;
     assert_ne!(promoted.id, body.id);
     assert_eq!(promoted.kind, "body");
     let tree = doc::parse(&promoted.content);
@@ -275,12 +275,12 @@ pub(crate) fn exercise(root: &Path) {
     assert!(publish_setting(false, None).is_err());
     assert!(publish_setting(true, form("林照", "")).is_err());
     assert_eq!(list_recovery_drafts(pid.clone()).unwrap().len(), 1);
-    let clean = publish_setting(true, form("林照", "守灯人")).unwrap();
+    let clean = publish_setting(true, form("林照", "守灯人")).unwrap().document;
     assert_eq!(clean.kind, "setting");
     assert_eq!(clean.setting.unwrap().summary, "守灯人");
     assert!(clean.content.contains("守灯人原稿"));
     assert!(publish_setting(false, form("林照", "重名")).is_err());
-    let full = publish_setting(false, form("阿禾", "引航员")).unwrap();
+    let full = publish_setting(false, form("阿禾", "引航员")).unwrap().document;
     assert_eq!(full.title, "阿禾");
     assert_eq!(full.setting.unwrap().aliases[0].name, "阿禾别名");
     assert!(full.content.contains("守灯人原稿"));
@@ -324,7 +324,7 @@ pub(crate) fn exercise(root: &Path) {
         true,
         None,
     )
-    .unwrap();
+    .unwrap().document;
     assert!(
         clean.content.contains("副本独有文字")
             && clean.content.contains("bold")
@@ -404,7 +404,7 @@ fn detached_images(source: &str, target: &str, mut doc: Document) {
         .unwrap()
         .document;
     let published =
-        promote_recovery_draft(target.into(), saved.id, saved.revision, true, None).unwrap();
+        promote_recovery_draft(target.into(), saved.id, saved.revision, true, None).unwrap().document;
     check(&published.content);
     assert_eq!(published.content.matches("[图片缺失]").count(), 4);
 }
@@ -461,7 +461,7 @@ fn detached_setting(source: &str, target: &str, mut draft: Document, png: &[u8])
     };
     let published =
         promote_recovery_draft(target.into(), edited.id, edited.revision, true, Some(form))
-            .unwrap();
+            .unwrap().document;
     let saved = read_project_document(target.into(), published.id)
         .unwrap()
         .unwrap();

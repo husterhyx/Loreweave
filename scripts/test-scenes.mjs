@@ -1,13 +1,17 @@
 // Real production UI with deterministic in-memory Tauri responses. Rust tests
 // cover the corresponding block permutation and transaction separately.
 import { chromium } from "playwright-core";
+import { testReviewAndFlags } from "./test-review-flags.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 const root = resolve("dist");
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const browser = await chromium.launch({ channel: process.env.LOREWEAVE_BROWSER || "msedge", headless: true });
+const browser = await chromium.launch({
+  channel: process.env.LOREWEAVE_BROWSER || "msedge", headless: true,
+  ignoreDefaultArgs: ["--hide-scrollbars"],
+});
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const errors = [];
 const photo = (name) => page.screenshot({ path: resolve(tmpdir(), "loreweave-scene-" + name + ".png") });
@@ -28,8 +32,8 @@ try {
       title,
       id: "d" + i,
       kind: i < 2 ? "body" : "setting",
-      icon: "",
-      iconColor: "",
+      icon: i < 2 ? "file-text" : i === 2 ? "user" : "map-pin",
+      iconColor: "#d7d4dc",
       directoryId: null,
       sortOrder: i,
       revision: "1",
@@ -46,6 +50,12 @@ try {
         ).map((text) => ({ type: "paragraph", content: [{ type: "text", text }] })),
       }),
     }));
+    // Mirror a profile after an MCP hoverAttributes patch. Unchecked values stay off the card.
+    docs[2].setting.attributes = [
+      { key: "所属", value: "石桥旅店", showOnHover: true },
+      { key: "随身物", value: "旧钥匙", showOnHover: true },
+      { key: "秘密", value: "钥匙有两把" },
+    ];
     // The time chip enables inline-size containment on the editor. An implicit
     // grid column may then shrink to zero while the sidebar looks hidden.
     const second = JSON.parse(docs[1].content);
@@ -70,6 +80,11 @@ try {
     window.previews = 0;
     window.preferenceWrites = 0;
     localStorage.setItem("loreweave.theme-mode", "light");
+    const releaseTheme = new URLSearchParams(location.search).get("release");
+    if (releaseTheme) {
+      localStorage.clear();
+      localStorage.setItem("loreweave.theme-mode", releaseTheme);
+    }
     if (structure) {
       localStorage.clear();
       localStorage.setItem("loreweave.theme-mode", "light");
@@ -113,13 +128,39 @@ try {
       invoke: async (name, a) => {
         switch (name) {
           case "plugin:event|listen":
+            if (a.event === "loreweave-mcp-changed") window.mcpChange = a.handler;
             return 1;
+          case "undo_setting_links": {
+            if (a.settingId !== "late" || a.batchId !== "batch" || a.projectId !== "p") throw Error("wrong batch");
+            const body = JSON.parse(docs[0].content);
+            body.content[1].content[0].marks = [{ type: "ignoreReference" }];
+            Object.assign(docs[0], { revision: "3", content: JSON.stringify(body) });
+            return [{ ...docs[0], previousRevision: "2" }];
+          }
           case "plugin:app|version":
-            return appVersion;
+            return releaseTheme ? "2.0.0" : appVersion;
+          case "can_install_update":
+            return true;
+          case "plugin:opener|open_url":
+            window.openedUrl = a.url;
+            return;
           case "consume_initial_welcome_state":
             return false;
+          case "mcp_status":
+            return { settings: { enabled: false, port: 39271, projects: {} }, running: false, url: "http://127.0.0.1:39271/mcp" };
+          case "mcp_history":
+            return {
+              items: Array.from({ length: a.offset ? 1 : 20 }, (_, i) => ({
+                id: String(i + a.offset), name: "propose_memory", state: "completed", projectId: "p",
+                createdAt: 1767003000 - i - a.offset, bytes: 856004, documentCount: 66,
+              })),
+              projectIds: ["p"], actions: ["propose_memory"], offset: a.offset, total: 21, limit: 20,
+              nextOffset: a.offset ? null : 20,
+            };
           case "list_projects":
             return [{ id: "p", name: "雪夜旅店" }];
+          case "read_changed_documents":
+            return structuredClone(docs.filter(d => a.documentIds.includes(d.id)));
           case "list_documents":
             return structuredClone(docs);
           case "list_setting_types":
@@ -271,7 +312,16 @@ try {
   await title("折叠场景").first().click();
   assert.equal(await page.locator(".sc-folded").count(), 2);
   await title("展开场景").click();
-  await page.locator(".sc-side button").first().click();
+  const disclosure = page.locator(".sc-toggle").first();
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator(".sc-side").count(), 0);
+  assert.equal(await disclosure.getAttribute("title"), "共 2 个场景");
+  const firstRow = await disclosure.boundingBox();
+  const secondRow = await page.locator('[data-document-id="d1"]').first().boundingBox();
+  assert.ok(secondRow.y - firstRow.y < 40, "Scene count must not consume another line");
+  await page.locator(".sidebar nav").screenshot({ path: resolve(tmpdir(), "loreweave-scene-directory.png") });
+  await disclosure.click();
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "true");
   await button("雪夜来客", page.locator(".sc-side")).click();
   await page.locator(".sc-more").click();
   assert.equal(await button("本文事件 ›").isVisible(), false);
@@ -356,7 +406,7 @@ try {
   };
   await toggleScenes();
   await button("场景板").waitFor({ state: "hidden" });
-  assert.equal(await page.locator(".sc-header,.sc-side,.sc-panel").count(), 0);
+  assert.equal(await page.locator(".sc-header,.sc-side,.sc-toggle,.sc-panel").count(), 0);
   await toggleScenes();
   await page.locator(".sc-header").filter({ hasText: "清晨的信" }).waitFor();
   await page.locator(".sc-side").first().waitFor();
@@ -386,7 +436,13 @@ try {
   await paragraph.first().locator('[data-document-reference][data-target-id="d2"]').waitFor();
   await button("标记场景", page.locator(".sc-dialog")).click();
   await title("编辑场景 · 自动关联").waitFor();
-  await paragraph.first().locator('[data-document-reference][data-target-id="d2"]').waitFor();
+  await paragraph.first().locator('[data-document-reference][data-target-id="d2"]').hover();
+  const keeper = page.getByRole("tooltip").filter({ hasText: "守夜人" });
+  await keeper.getByText("旧钥匙", { exact: true }).waitFor();
+  assert.deepEqual(await keeper.locator("dt").allTextContents(), ["所属", "随身物"]);
+  assert.deepEqual(await keeper.locator("dd").allTextContents(), ["石桥旅店", "旧钥匙"]);
+  assert.ok(!(await keeper.textContent()).includes("钥匙有两把"));
+  await keeper.screenshot({ path: resolve(tmpdir(), "loreweave-scene-hover-attributes.png") });
   await paragraph.first().click();
   await page.keyboard.press("End");
   await button("关系中心").click();
@@ -512,9 +568,123 @@ try {
   assert.equal(await modal.getByText(/切回全部路线|请选择「全部路线」/).count(), 0);
   await addInitial.click();
   await modal.getByText("添加初始资料", { exact: true }).waitFor();
+  // Test the desktop UI against isolated data in both themes.
+  for (const theme of ["light", "dark"]) {
+    await page.goto("http://127.0.0.1/" + (theme === "dark" ? "?shared" : "?structure"));
+    await title("更改文档图标").click();
+    const picker = page.getByRole("dialog", { name: "选择图标" });
+    assert.equal(await picker.getByRole("radio").count(), 16);
+    assert.equal(await picker.locator(".lw-icon-grid button").count(), 224);
+    await picker.screenshot({ path: resolve(tmpdir(), "loreweave-scene-picker-" + theme + ".png"), animations: "disabled" });
+    await picker.getByRole("textbox").fill("王冠");
+    await button("王冠", picker).click();
+    await picker.getByLabel("金色", { exact: true }).check();
+    await page.locator(".document-icon-trigger .lucide-crown").waitFor();
+    await page.waitForFunction(() => window.docs[0].icon === "crown" && window.docs[0].iconColor === "#f2d56b");
+    await button("恢复默认", picker).click();
+    await page.locator(".document-icon-trigger .lucide-file-text").waitFor();
+    await page.keyboard.press("Escape");
+    await picker.waitFor({ state: "hidden" });
+    await button("时间线").click();
+    await title("管理时间线与 AI 设置").click();
+    await button("编辑时间线「故事时间」").click();
+    const palette = page.getByRole("radiogroup", { name: "时间节点颜色" });
+    await palette.getByLabel("金色", { exact: true }).check();
+    const swatches = await palette.locator("label > span").evaluateAll(nodes =>
+      nodes.map(n => getComputedStyle(n).backgroundColor));
+    assert.equal(new Set(swatches).size, 9);
+    assert.equal(swatches.includes("rgba(0, 0, 0, 0)"), false);
+    await page.locator(".tl-clock-editor").screenshot({ path: resolve(tmpdir(), "loreweave-scene-swatches-" + theme + ".png") });
+    await page.reload();
+    await title("项目管理").click();
+    await page.locator(".project-management-menu").getByText("应用设置").click();
+    await button("AI 功能").click();
+    const history = page.getByRole("region", { name: "恢复记录列表" });
+    await history.scrollIntoViewIfNeeded();
+    assert.ok(await history.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 400));
+    await page.locator(".settings-panel").evaluate(el => el.scrollTop = el.scrollHeight);
+    await history.locator("..").screenshot({ path: resolve(tmpdir(), "loreweave-scene-history-" + theme + ".png") });
+    await history.hover();
+    await page.mouse.wheel(0, 420);
+    await page.waitForFunction(() => document.querySelector(".mcp-history-list").scrollTop > 0);
+    await button("下一页").click();
+    await page.getByText("共 21 条 · 第 2 / 2 页").waitFor();
+    assert.equal(await history.locator(".mcp-record").count(), 1);
+    assert.equal(await history.evaluate(el => el.scrollTop), 0);
+    await button("上一页").click();
+    await page.getByText("共 21 条 · 第 1 / 2 页").waitFor();
+    assert.equal(await history.evaluate(el => el.scrollTop), 0);
+  }
+  await testReviewAndFlags(page);
+  // A remote backfill while reading an old chapter should refresh its marks
+  // and let the author undo only that batch from the visible notification.
+  await page.goto("http://127.0.0.1/?structure");
+  await paragraph.last().waitFor();
+  await page.waitForFunction(() => typeof window.mcpChange === "function");
+  await page.evaluate(() => {
+    const docs = window.docs;
+    docs.push({ ...docs[2], id: "late", title: "旅客" });
+    const body = JSON.parse(docs[0].content);
+    const text = body.content[1].content[0].text;
+    body.content[1].content = [
+      { type: "text", text: text.slice(0, 2), marks: [{ type: "documentReference", attrs: { targetId: "late" } }] },
+      { type: "text", text: text.slice(2) },
+    ];
+    Object.assign(docs[0], { revision: "2", content: JSON.stringify(body) });
+    const notify = documentIds => ({ projectId: "p", delta: { documentIds, directories: false, types: false, drafts: false, timeline: false, workbench: false } });
+    window.mcpChange({ payload: notify([docs[0].id]) });
+    window.mcpChange({ payload: { ...notify(["late"]), autoLinks: {
+      batchId: "batch", settingId: "late", title: "旅客", documentCount: 1, occurrences: 1,
+    } } });
+  });
+  await page.locator('.tiptap [data-document-reference][data-target-id="late"]').waitFor();
+  const notice = page.locator(".setting-link-notice");
+  assert.match(await notice.innerText(), /1 篇正文.*旅客.*1 处/);
+  await button("撤销本次关联", notice).click({ trial: true });
+  await page.screenshot({ path: resolve(tmpdir(), "loreweave-scene-setting-links.png"), animations: "disabled" });
+  await button("撤销本次关联", notice).click();
+  await notice.waitFor({ state: "detached" });
+  assert.equal(await page.locator(".tiptap [data-ignore-reference]").innerText(), "旅客");
+  assert.equal(await paragraph.nth(1).innerText(), "旅客松开手，一把旧钥匙落在她掌心。");
+  // No Enter, blur or focus change between typing and inspecting the reference.
+  await page.goto("http://127.0.0.1/?structure");
+  await paragraph.last().click();
+  await page.keyboard.press("End");
+  await page.keyboard.insertText("守夜人");
+  assert.equal(await paragraph.last().locator('[data-document-reference]').count(), 0);
+  await page.keyboard.insertText("敲了门。");
+  await paragraph.last().locator('[data-document-reference][data-target-id="d2"]').waitFor();
+  assert.ok(await paragraph.last().evaluate(p => p.closest(".ProseMirror") === document.activeElement));
+  // Render the real release Markdown in the update dialog without contacting GitHub.
+  await page.route("https://api.github.com/repos/husterhyx/Loreweave/releases/latest", route => route.fulfill({
+    json: {
+      tag_name: "v2.0.1", name: "Loreweave v2.0.1", published_at: "2026-12-22T00:00:00Z",
+      html_url: "https://github.com/husterhyx/Loreweave/releases/tag/v2.0.1",
+      body: readFileSync("docs/releases/2.0.1.md", "utf8"), assets: [{ name: "latest.json" }],
+    },
+  }));
+  for (const theme of ["light", "dark"]) {
+    await page.setViewportSize(theme === "light" ? { width: 1440, height: 900 } : { width: 900, height: 600 });
+    const url = "http://127.0.0.1/?release=" + theme;
+    await page.goto(url);
+    const dialog = page.getByRole("dialog", { name: "发现新版本 2.0.1" });
+    const notes = dialog.getByRole("region", { name: "更新说明" });
+    await notes.getByRole("heading", { name: "以后如何升级" }).waitFor();
+    assert.ok(await notes.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth));
+    assert.ok(await dialog.evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth));
+    await dialog.screenshot({ path: resolve(tmpdir(), "loreweave-scene-update-" + theme + ".png") });
+    await notes.getByRole("link", { name: "帮助项目备份" }).click();
+    assert.match(await page.evaluate(() => window.openedUrl), /Loreweave-help-2\.0\.1\.loreweave$/);
+    assert.equal(page.url(), url);
+    await notes.locator("li").last().scrollIntoViewIfNeeded();
+    assert.ok(await notes.evaluate(el => el.scrollTop > 0));
+    assert.ok(await dialog.getByRole("button", { name: "下载并验证" }).isEnabled());
+    await dialog.getByRole("button", { name: "稍后再说" }).click();
+    await dialog.waitFor({ state: "detached" });
+  }
   assert.deepEqual(errors, []);
   console.log(
-    "Scene UI passed: create, fold, jump, inspector, POV request, preview, plan, drag, transfer, place, focus, hide and restore, narrow viewport, auto-link on blur, relation event and phase, cross-scene quote guard, quoted and shared opening anchors, divergent inheritance, project popup handoff, stable AI settings, branch add buttons and read-only relation routes.",
+    "Scene UI passed: create, fold, jump, inspector, POV request, preview, plan, drag, transfer, place, focus, hide and restore, narrow viewport, auto-link on punctuation and blur, MCP backfill and undo, selected hover attributes, relation event and phase, cross-scene quote guard, quoted and shared opening anchors, divergent inheritance, project popup handoff, stable AI settings, branch add buttons and read-only relation routes, compact chapter rows, icon autosave, two-theme palettes, paged recovery, memory review handoff, per-marker payoff stages, inline plan counts, exact Flag jumps and two-theme release notes.",
   );
 } catch (e) {
   await photo("error");

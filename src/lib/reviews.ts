@@ -210,6 +210,11 @@ export function checkLocal(
     if (absent.length)
       issues.push({ category: "flag", documentId: d.id, text: "Flag 尚无" + absent.join("、") + "标记" });
   }
+  return issues.concat(memoryIssues(memories));
+}
+
+function memoryIssues(memories: StaleMemory[]) {
+  const issues: Notice[] = [];
   for (const m of memories)
     if (m.status === "confirmed" && ["missing", "stale"].includes(m.sourceState))
       issues.push({
@@ -409,7 +414,11 @@ export function useReviews(
         if (token !== seq.current) return;
         setBoard(data);
         setError("");
-        if (stale && !current.current.busy()) {
+        if (stale && current.current.busy()) {
+          timer = window.setTimeout(load, 750);
+          return;
+        }
+        if (stale) {
           const ids = new Set(changed);
           const merged =
             changed && old ? [...old.stale.filter((m) => !ids.has(m.documentId!)), ...stale] : stale;
@@ -430,7 +439,11 @@ export function useReviews(
                 prefix: hits.map((h) => ({ ...h, planId: h.planId ?? "", excerpt: "" })),
                 complete: true,
               });
-              if (token !== seq.current || current.current.busy()) return;
+              if (token !== seq.current) return;
+              if (current.current.busy()) {
+                timer = window.setTimeout(load, 750);
+                return;
+              }
               if (data?.reports) {
                 const present = new Set(hits.map((h) => h.targetId));
                 next = next
@@ -498,6 +511,15 @@ export function useReviews(
       setBoard(data);
       setError("");
       refresh((v) => v + 1);
+    },
+    syncMemories(entries: Memory[]) {
+      // The library response already includes source state for every version.
+      // Invalidate any stale check in flight before publishing the new count.
+      seq.current++;
+      lastCheck.current = undefined;
+      const next = memoryIssues(entries);
+      setIssues(old => enabled ? [...old.filter(issue => issue.category !== "memory"), ...next] : []);
+      refresh(v => v + 1);
     },
     reload() {
       refresh((v) => v + 1);

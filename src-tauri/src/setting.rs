@@ -102,7 +102,7 @@ pub fn list_setting_types(project_id: String) -> Result<BTreeMap<String, String>
     types(&crate::project_store::open_database(&project_id)?)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_setting_type_colors(project_id: String) -> Result<BTreeMap<String, String>, String> {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
     let db = crate::project_store::open_database(&project_id)?;
@@ -153,24 +153,22 @@ pub fn filter(c: &Connection, a: &serde_json::Value) -> Result<Option<String>, S
     Ok(Some(t.into()))
 }
 impl Profile {
-    // The author's presentation choices stay local, including on full MCP replacements.
     pub fn from_mcp(value: &serde_json::Value, previous: Option<&Self>) -> Result<Self, String> {
-        if value.get("coverAssetId").is_some()
-            || value["attributes"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item.get("showOnHover").is_some()))
-        {
-            return Err("INVALID_ARGUMENT: 封面和悬浮显示由作者在桌面端设置".into());
+        if value.get("coverAssetId").is_some() {
+            return Err("INVALID_ARGUMENT: 封面由作者在桌面端设置".into());
         }
         let mut p: Self =
             serde_json::from_value(value.clone()).map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
         if let Some(old) = previous {
             p.cover_asset_id.clone_from(&old.cover_asset_id);
-            for a in &mut p.attributes {
-                a.show_on_hover = old
-                    .attributes
-                    .iter()
-                    .any(|o| o.key == a.key && o.show_on_hover);
+            // Legacy clients omit this field. Preserve by key even when rows move.
+            for (index, a) in p.attributes.iter_mut().enumerate() {
+                if value["attributes"][index].get("showOnHover").is_none() {
+                    a.show_on_hover = old
+                        .attributes
+                        .iter()
+                        .any(|o| o.key == a.key && o.show_on_hover);
+                }
             }
         }
         Ok(p)
@@ -179,8 +177,32 @@ impl Profile {
     pub fn for_mcp(&self) -> serde_json::Value {
         serde_json::json!({
             "base":self.base,"custom":self.custom,"summary":self.summary,"aliases":self.aliases,
-            "attributes":self.attributes.iter().map(|a|serde_json::json!({"key":a.key,"value":a.value})).collect::<Vec<_>>()
+            "attributes": self.attributes.iter().map(|a| serde_json::json!({
+                "key":a.key,"value":a.value,"showOnHover":a.show_on_hover
+            })).collect::<Vec<_>>()
         })
+    }
+
+    // Validate the final count in save(), so a swap works in either order.
+    pub fn patch_hover(&mut self, changes: &[serde_json::Value]) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for change in changes {
+            let key = change["key"].as_str().ok_or("INVALID_ARGUMENT: key")?;
+            if !seen.insert(key) {
+                return Err(format!("INVALID_ARGUMENT: 重复的悬浮属性「{key}」"));
+            }
+            let attr = self
+                .attributes
+                .iter_mut()
+                .find(|a| a.key == key)
+                .ok_or_else(|| {
+                    format!("INVALID_ARGUMENT: 未找到属性「{key}」，请先读取设定资料")
+                })?;
+            attr.show_on_hover = change["showOnHover"]
+                .as_bool()
+                .ok_or("INVALID_ARGUMENT: showOnHover")?;
+        }
+        Ok(())
     }
 
     fn validate(&self, title: &str) -> Result<(), String> {

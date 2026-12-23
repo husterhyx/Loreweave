@@ -1,7 +1,7 @@
 {
   "name": "loreweave",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.2",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
     "test:all": "npm run check:version && npm test && npm run build && cargo test --manifest-path src-tauri/Cargo.toml --locked && npm run test:help && cargo test --workspace --locked",
     "test:scenes": "npm run build && node scripts/test-scenes.mjs",
     "bench:mcp": "node scripts/bench-mcp.mjs",
+    "bench:references": "cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_store::tests::long_manuscript -- --ignored --exact --nocapture",
     "bench:workspace": "node scripts/bench-workspace.mjs",
     "bench:editor": "node scripts/bench-editor.mjs",
     "bench:storage": "cargo test --manifest-path src-tauri/Cargo.toml --locked --lib project_store::performance::profile_workspace -- --ignored --exact --nocapture",
@@ -36,7 +37,9 @@
     "@tiptap/starter-kit": "^3.31.3",
     "lucide-react": "^1.28.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1",

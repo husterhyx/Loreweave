@@ -1876,6 +1876,189 @@ it("does not open a stale profile over an edit made while the document is loadin
   expect(recoverable("p", [original])[0].document.revision).toBe("v1");
 });
 
+function notifyMcp(ids: string[], projectId = "p") {
+  const delta = { documentIds: ids, directories: false, types: false, drafts: false, timeline: false, workbench: false };
+  window.dispatchEvent(new CustomEvent("loreweave-mcp-changed", { detail: { projectId, delta } }));
+}
+
+const tickRefresh = (ms = 650) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+it("coalesces MCP notifications without rereading unaffected chapters or parallel requests", async () => {
+  const list = vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("保留"), second]);
+  const assets = vi.spyOn(projectApi, "listImageAssets");
+  const dirs = vi.spyOn(projectApi, "listDirectories");
+  let finish!: () => void;
+  const changed = vi.spyOn(projectApi, "readChangedDocuments")
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([]); }))
+    .mockResolvedValue([{ ...manuscript("新内容"), id: "third", title: "第三章" }]);
+  await start();
+  const active = editor();
+  const before = [assets.mock.calls.length, dirs.mock.calls.length];
+  act(() => {
+    notifyMcp(["shared"], "other");
+    notifyMcp(["second"]);
+    notifyMcp(["third", "second"]);
+  });
+  await tickRefresh(110);
+  expect(changed).toHaveBeenCalledWith("p", ["second", "third"]);
+  act(() => { notifyMcp(["fourth"]); });
+  await tickRefresh(250);
+  expect(changed).toHaveBeenCalledTimes(1);
+  await act(async () => finish());
+  await tickRefresh(110);
+  expect(changed).toHaveBeenLastCalledWith("p", ["second", "third", "fourth"]);
+  expect(changed).toHaveBeenCalledTimes(2);
+  expect(document.querySelector('[data-document-id="second"]')).toBeNull();
+  expect(document.querySelector('[data-document-id="third"]')).toBeTruthy();
+  expect(editor()).toBe(active);
+  expect(editor().getText()).toBe("保留");
+  expect(list).toHaveBeenCalledTimes(1);
+  expect([assets.mock.calls.length, dirs.mock.calls.length]).toEqual(before);
+});
+
+it("falls back once to a complete workspace read when the incremental read fails", async () => {
+  const list = vi.spyOn(projectApi, "listDocuments").mockResolvedValueOnce([manuscript("旧版")])
+    .mockResolvedValue([{ ...manuscript("最新版"), revision: "v2" }]);
+  const read = vi.spyOn(projectApi, "readChangedDocuments").mockRejectedValue(Error("read interrupted"));
+  await start();
+  act(() => notifyMcp(["shared"]));
+  await tickRefresh(1500);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(editor().getText()).toBe("最新版");
+});
+
+it("discards queued and in-flight changes on switching to a project with matching document IDs", async () => {
+  vi.spyOn(projectApi, "listProjects").mockResolvedValue([{ id: "a", name: "01 雪夜" }, { id: "b", name: "02 海港" }]);
+  vi.spyOn(projectApi, "listDocuments").mockImplementation(async id => [manuscript(id + "的正文")]);
+  let finish!: () => void;
+  const read = vi.spyOn(projectApi, "readChangedDocuments").mockImplementationOnce(() =>
+    new Promise(resolve => { finish = () => resolve([{ ...manuscript("前一项目的更新"), revision: "v2" }]); }));
+  await start();
+  act(() => notifyMcp(["shared"], "a"));
+  await tickRefresh(110);
+  act(() => notifyMcp(["other"], "a"));
+  fireEvent.click(document.querySelector(".project-select")!);
+  await act(async () => { fireEvent.click(screen.getByText("02 海港")); });
+  await act(async () => finish());
+  await tickRefresh();
+  expect(editor().getText()).toBe("b的正文");
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it.each(["pending", "loading", "saving"])("resumes an MCP backfill after another chapter is edited (%s)", async mode => {
+  const chapter = manuscript("林舟");
+  const linked = JSON.parse(chapter.content);
+  linked.content[0].content[0].marks = [{ type: "documentReference", attrs: { targetId: "late" } }];
+  const rows = [{ ...chapter, content: JSON.stringify(linked), revision: "v2" },
+    { ...manuscript("旅人", true), id: "late", title: "林舟" }];
+  const list = vi.spyOn(projectApi, "listDocuments").mockResolvedValue([chapter, second]);
+  const read = vi.spyOn(projectApi, "readChangedDocuments").mockResolvedValue(rows);
+  const save = vi.spyOn(projectApi, "saveDocument").mockImplementation(async (_, doc) => ({ ...doc, revision: "local" }));
+  await start();
+  await act(async () => { fireEvent.click(document.querySelector('[data-document-id="second"]')!); });
+  let finish!: () => void;
+  if (mode === "loading") {
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([chapter]); }));
+    act(() => notifyMcp(["shared", "late"]));
+    await tickRefresh(110);
+  } else if (mode === "saving") {
+    save.mockImplementationOnce((_, doc) => new Promise(resolve => { finish = () => resolve({ ...doc, revision: "local" }); }));
+  }
+  act(() => { editor().commands.setContent("<p>第二章刚写的新内容</p>"); });
+  if (mode === "saving") await tickRefresh();
+  if (mode !== "loading") {
+    act(() => notifyMcp(["shared", "late"]));
+    await tickRefresh(110);
+    expect(read).not.toHaveBeenCalled();
+  }
+  if (mode !== "pending") await act(async () => finish());
+  await tickRefresh(1000);
+  expect(editor().getText()).toContain("刚写的新内容");
+  expect(read).toHaveBeenCalledTimes(mode === "loading" ? 2 : 1);
+  expect(list).toHaveBeenCalledTimes(1);
+  await act(async () => { fireEvent.click(document.querySelector('[data-document-id="shared"]')!); });
+  expect(document.querySelector(".tiptap [data-document-reference]")?.textContent).toBe("林舟");
+  act(() => { editor().chain().setTextSelection(3).insertContent("回来了").run(); });
+  await tickRefresh();
+  expect(save.mock.calls.at(-1)![1].revision).toBe("v2");
+  expect(screen.queryByLabelText("冲突草稿")).toBeNull();
+});
+
+const linkPlan = {
+  revision: "v2", allowed: { late: ["林舟"] },
+  targets: [{ id: "late", title: "林舟", preview: "" }, { id: "other", title: "海港", preview: "" }],
+};
+
+it("reapplies only verified links to newer typing while resolving a stale body save", async () => {
+  vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("林舟")]);
+  const save = vi.spyOn(projectApi, "saveDocument").mockRejectedValueOnce(Error("VERSION_CONFLICT"))
+    .mockImplementation(async (_, doc) => ({ ...doc, revision: "v3" }));
+  let finish!: () => void;
+  const resolve = vi.spyOn(projectApi, "settingLinkRebase").mockImplementationOnce(
+    () => new Promise(done => { finish = () => done(linkPlan); }));
+  await start();
+  act(() => { editor().commands.setContent("<p>林舟从海港出发</p>"); });
+  await tickRefresh();
+  expect(resolve).toHaveBeenCalledWith("p", "shared", "v1");
+  act(() => { editor().commands.setContent("<p><strong>林舟</strong>从海港出发，继续写。</p>"); });
+  await act(async () => finish());
+  await tickRefresh();
+  expect(save.mock.calls.map(([, doc]) => doc.revision)).toEqual(["v1", "v2", "v3"]);
+  const latest = save.mock.calls[2][1].content;
+  expect(latest).toContain("继续写");
+  expect(latest).toContain('"bold"');
+  expect(latest).toContain('"targetId":"late"');
+  expect(latest).not.toContain('"targetId":"other"');
+  expect(editor().getText()).toContain("继续写");
+  expect(screen.queryByLabelText("冲突草稿")).toBeNull();
+});
+
+it.each([true, false])("keeps the local draft on a real conflict (verified first transition %s)", async verified => {
+  const initial = manuscript("林舟");
+  vi.spyOn(projectApi, "listDocuments").mockResolvedValue([initial]);
+  const save = vi.spyOn(projectApi, "saveDocument").mockRejectedValue(Error("VERSION_CONFLICT"));
+  const resolve = vi.spyOn(projectApi, "settingLinkRebase").mockResolvedValue(verified ? linkPlan : null);
+  await start();
+  act(() => { editor().commands.setContent("<p>林舟的本地草稿</p>"); });
+  await tickRefresh(1500);
+  expect(resolve).toHaveBeenCalledTimes(1);
+  expect(save).toHaveBeenCalledTimes(verified ? 2 : 1);
+  expect((screen.getByLabelText("冲突草稿") as HTMLTextAreaElement).value).toContain("本地草稿");
+  expect(recoverable("p", [initial])[0].document.content).toContain("本地草稿");
+});
+
+it("shows new links and undoes just that batch without refetching a long manuscript", async () => {
+  const person = manuscript("旅行者", true);
+  const chapter = { ...manuscript("旅客"), id: "chapter" };
+  const marked = (type: string) => JSON.stringify({ type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "旅客", marks: [{ type, attrs: { targetId: person.id } }] },
+  ] }] });
+  const list = vi.spyOn(projectApi, "listDocuments").mockResolvedValue([person, chapter]);
+  vi.spyOn(projectApi, "readDocument").mockResolvedValue(person);
+  vi.spyOn(projectApi, "saveDocument").mockResolvedValue({
+    ...person, revision: "v2", autoLinks: {
+      settingId: person.id, title: person.title, batchId: "links", documentCount: 1, occurrences: 1,
+      updates: [{ ...chapter, previousRevision: "v1", revision: "v2", content: marked("documentReference") }],
+    },
+  });
+  const undo = vi.spyOn(projectApi, "undoSettingLinks").mockResolvedValue([
+    { ...chapter, previousRevision: "v2", revision: "v3", content: marked("ignoreReference") },
+  ]);
+  await start();
+  await editProfile();
+  fireEvent.change(screen.getByLabelText(/^简短介绍/), { target: { value: "旅行者" } });
+  await act(async () => { fireEvent.click(screen.getByText("保存设定")); });
+  expect(screen.getByText(/1 篇正文.*旅客.*1 处/)).toBeTruthy();
+  await act(async () => { fireEvent.click(document.querySelector('[data-document-id="chapter"]')!); });
+  expect(document.querySelector(".tiptap [data-document-reference]")?.textContent).toBe("旅客");
+  await act(async () => { fireEvent.click(screen.getByText("撤销本次关联")); });
+  expect(undo).toHaveBeenCalledWith("p", "shared", "links");
+  expect(screen.queryByText("撤销本次关联")).toBeNull();
+  expect(document.querySelector(".tiptap [data-ignore-reference]")?.textContent).toBe("旅客");
+  expect(list).toHaveBeenCalledTimes(1);
+});
+
 it("uses the complete saved setting with its matching body and revision for the next edit", async () => {
   vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("过时正文", true)]);
   const fresh = { ...manuscript("AI 补写的正文", true), revision: "v2" };

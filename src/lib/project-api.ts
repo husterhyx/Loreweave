@@ -6,7 +6,7 @@ export let localWriteGeneration = 0;
 export const hasLocalWrites = () => writes.size > 0;
 export async function settleLocalWrites() { while (writes.size) await Promise.all([...writes]); }
 export function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const mutating = /^(create_|save_timeline|save_review|save_library|save_document|save_recovery_|promote_recovery_|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
+  const mutating = /^(create_|undo_setting_links|save_timeline|save_review|save_library|save_document|save_recovery_|promote_recovery_|delete_|rename_|reorder_|move_|import_)/.test(command) && command !== "create_auto_backup";
   const promise = tauriInvoke<T>(command, args);
   if (mutating) {
     localWriteGeneration++;
@@ -39,8 +39,18 @@ export type ProjectDocument = {
   setting?: SettingProfile;
 };
 export type Deletion = { removedIds: string[]; updated: ProjectDocument[] };
+export type RelatedEdit = ProjectDocument & { previousRevision: string };
+export type LinkRebase = {
+  revision: string;
+  targets: import("../components/DocumentReference").ReferenceTarget[];
+  allowed: Record<string, string[]>;
+};
+export type LinkBatch = {
+  batchId: string; settingId: string; title: string; occurrences: number; documentCount: number;
+};
 export type SavedDocument = ProjectDocument & {
-  renamedLinks?: (ProjectDocument & { previousRevision: string })[];
+  autoLinks?: LinkBatch & { updates: RelatedEdit[] };
+  renamedLinks?: RelatedEdit[];
 };
 export type PlacementChange = Pick<ProjectDocument, "id" | "directoryId" | "sortOrder"> & {
   previousRevision: string;
@@ -79,16 +89,22 @@ export const projectApi = {
     invoke<SavedDocument>("save_recovery_draft", { projectId, document }),
   promoteRecoveryDraft: (projectId: string, documentId: string, expectedRevision: string, plain: boolean,
     profile?: { title: string; setting: SettingProfile; typeColor?: TypeColor }) =>
-    invoke<ProjectDocument>("promote_recovery_draft", { projectId, documentId, expectedRevision, plain, profile }),
+    invoke<SavedDocument>("promote_recovery_draft", { projectId, documentId, expectedRevision, plain, profile }),
   deleteRecoveryDraft: (projectId: string, documentId: string, expectedRevision: string) =>
     invoke<Deletion>("delete_recovery_draft", { projectId, documentId, expectedRevision }),
   listDocuments: (projectId: string) => invoke<ProjectDocument[]>("list_documents", { projectId }),
+  readChangedDocuments: (projectId: string, documentIds: string[]) =>
+    invoke<ProjectDocument[]>("read_changed_documents", { projectId, documentIds }),
   readDocument: (projectId: string, documentId: string) => invoke<ProjectDocument | null>("read_project_document", { projectId, documentId }),
   listDirectories: (projectId: string) => invoke<ProjectDirectory[]>("list_directories", { projectId }),
   listSettingTypeColors: (projectId: string) => invoke<Record<string, TypeColor>>("list_setting_type_colors", { projectId }),
-  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null, setting?: SettingProfile, typeColor?: TypeColor, initialContent?: string) => invoke<ProjectDocument>("create_document_with_profile", { projectId, title, kind, directoryId, setting, typeColor, initialContent }),
+  createDocument: (projectId: string, title: string, kind: DocumentKind, directoryId: string | null = null, setting?: SettingProfile, typeColor?: TypeColor, initialContent?: string) => invoke<SavedDocument>("create_document_with_profile", { projectId, title, kind, directoryId, setting, typeColor, initialContent }),
   createDirectory: (projectId: string, title: string, kind: DocumentKind) => invoke<ProjectDirectory>("create_directory", { projectId, title, kind }),
   renameDirectory: (projectId: string, directoryId: string, title: string) => invoke<ProjectDirectory>("rename_directory", { projectId, directoryId, title }),
+  settingLinkRebase: (projectId: string, documentId: string, revision: string) =>
+    invoke<LinkRebase | null>("setting_link_rebase", { projectId, documentId, revision }),
+  undoSettingLinks: (projectId: string, settingId: string, batchId: string) =>
+    invoke<RelatedEdit[]>("undo_setting_links", { projectId, settingId, batchId }),
   saveDocument: (projectId: string, document: ProjectDocument, typeColor?: TypeColor) => invoke<SavedDocument>("save_document_versioned", { projectId, document, typeColor }),
   deleteDocument: (projectId: string, documentId: string, expectedRevision: string) => invoke<Deletion>("delete_document", { projectId, documentId, expectedRevision }),
   deleteDirectory: (projectId: string, directoryId: string, expectedTitle: string, expectedRevisions: Record<string, string>) => invoke<Deletion>("delete_directory", { projectId, directoryId, expectedTitle, expectedRevisions }),

@@ -1,6 +1,9 @@
 import { Node, type JSONContent, type Editor } from "@tiptap/core";
-import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
+import { DOMSerializer, Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { invoke, type ProjectDocument } from "./project-api";
+import type { Board } from "./timeline";
 
 export type Phase = "setup" | "payoff";
 export type Plan = {
@@ -24,6 +27,7 @@ export type Token = {
   planId?: string | null;
   setupIds?: string[] | null;
   stage?: boolean;
+  stageExplicit?: boolean;
 };
 export type Hit = Token & { documentId: string; excerpt: string; index: number };
 export type Row = {
@@ -55,6 +59,73 @@ export const planTitle = (p: Plan) =>
 export const phaseName = (p: { phase: Phase; stage?: boolean }) =>
   p.phase === "setup" ? "铺垫" : p.stage ? "阶段回收" : "最终回收";
 
+// Legacy linked tokens stored stage=false even when following a staged plan.
+// An explicit final marker needs a separate bit to distinguish that choice.
+export function isStage(marker: Pick<Token, "phase" | "stage" | "stageExplicit">, plan?: Plan) {
+  return marker.phase === "payoff" &&
+    (!!marker.stage || (!marker.stageExplicit && plan?.phase === "payoff" && !!plan.stage));
+}
+
+export function payoffUsage(plan: Plan, hits: Hit[]) {
+  if (plan.phase !== "payoff") return "";
+  const uses = hits.filter(h => h.phase === "payoff" && (h.planId || h.tokenId) === plan.id);
+  const staged = uses.filter(h => isStage(h, plan)).length;
+  const final = uses.length - staged;
+  if (!(plan.stage ? final : staged)) return "";
+  return "正文中" + [staged && "阶段回收 " + staged + " 次", final && "最终回收 " + final + " 次"].filter(Boolean).join("、");
+}
+
+// Decorations are view-only. A change in another chapter never writes a
+// derived phase into this plan, or changes any other occurrence.
+export type FlagNotebook = { chapters: ProjectDocument[]; docs: ProjectDocument[]; board?: Board };
+export const planUsageKey = new PluginKey("flagPlanUsage");
+export function planUsagePlugin(hits: Hit[], docs: ProjectDocument[], board?: Board) {
+  const grouped = new Map<string, Hit[]>();
+  for (const hit of hits) {
+    const id = hit.planId || hit.tokenId;
+    if (!grouped.has(id)) grouped.set(id, []);
+    grouped.get(id)!.push(hit);
+  }
+  const settings = new Map(docs.filter(d => d.kind === "setting").map(d => [d.id, d.title]));
+  const events = new Map(board?.events?.map(e => [e.id, e.title]));
+  const secrets = new Map(board?.world?.secrets?.map(s => [s.id, s.title]));
+  const routes = new Map(board?.branches?.routes?.map(r => [r.id, r.name]));
+  let previous: PMNode | undefined;
+  let result = DecorationSet.empty;
+  return new Plugin({
+    key: planUsageKey,
+    props: {
+      decorations({ doc }) {
+        if (previous === doc) return result;
+        const plans: Plan[] = [];
+        doc.forEach(node => { if (node.type.name === "flagPlan") plans.push(node.attrs as Plan); });
+        const names = new Map(setupOptions(plans, hits, docs).map(o => [o.id, o.short]));
+        const decorations: Decoration[] = [];
+        doc.forEach((node, pos) => {
+          if (node.type.name !== "flagPlan") return;
+          const p = node.attrs as Plan;
+          const used = grouped.get(p.id) ?? [];
+          const usage = payoffUsage(p, used);
+          const count = usage || (used.length ? "已出现 " + used.length + " 次" : "尚未写入");
+          const links = [
+            p.setupIds?.length && "回应 " + p.setupIds.map(id => names.get(id) ?? "原铺垫已移除").join("、"),
+            p.leaves?.length && "留白 " + p.leaves.map(l => l.routeId === "*" ? "全部路线" : routes.get(l.routeId) ?? "已失效").join("、"),
+            p.settingId && "设定 " + (settings.get(p.settingId) ?? "已失效"),
+            p.eventId && "事件 " + (events.get(p.eventId) ?? "已失效"),
+            p.secretId && "秘密 " + (secrets.get(p.secretId) ?? "已失效"),
+          ].filter(Boolean).join(" · ");
+          decorations.push(Decoration.node(pos, pos + node.nodeSize, usage ? {
+            "data-payoff-usage": usage, title: usage + "。可在对应正文中修改单次回收程度。",
+          } : {}, { flagCount: count, links }));
+        });
+        previous = doc;
+        result = DecorationSet.create(doc, decorations);
+        return result;
+      },
+    },
+  });
+}
+
 export function readPlans(content: string): Plan[] {
   try {
     return (JSON.parse(content).content ?? [])
@@ -74,6 +145,7 @@ export function occurrences(documentId: string, content: string, through = Infin
         if (a?.targetId)
           hits.push({
             ...a,
+            stageExplicit: a.stageExplicit === true,
             targetId: a.targetId,
             phase: a.phase === "payoff" ? "payoff" : "setup",
             tokenId: a.tokenId ?? "",
@@ -120,6 +192,30 @@ export function markers(docs: ProjectDocument[], targetId?: string) {
     return targetId ? rows.filter((r) => r.targetId === targetId) : rows;
   });
 }
+export function setupOptions(plans: Plan[], hits: Hit[], docs: ProjectDocument[]) {
+  const options = new Map<string, { id: string; title: string; short: string }>();
+  const byId = new Map(plans.map((p) => [p.id, p]));
+  const chapters = new Map(docs.map((d) => [d.id, d.title]));
+  const counts = new Map<string, number>();
+  for (const h of hits) {
+    if (h.phase !== "setup") continue;
+    const key = h.planId || h.tokenId;
+    if (!key || options.has(key)) continue;
+    const plan = byId.get(key);
+    const chapter = chapters.get(h.documentId) ?? "正文";
+    const number = (counts.get(h.documentId) ?? 0) + 1;
+    counts.set(h.documentId, number);
+    const short = plan ? planTitle(plan) : chapter + " · 铺垫 " + number;
+    options.set(key, { id: key, short, title: (plan ? short + " · " : "") + chapter + "　" + h.excerpt });
+  }
+  for (const p of plans) {
+    if (p.phase === "setup" && !options.has(p.id)) {
+      options.set(p.id, { id: p.id, short: planTitle(p), title: planTitle(p) + " · 尚未写入" });
+    }
+  }
+  return [...options.values()];
+}
+
 export const FlagPlan = Node.create({
   name: "flagPlan",
   group: "block",
@@ -158,6 +254,23 @@ export const FlagPlan = Node.create({
   parseHTML() {
     return [{ tag: "div[data-flag-plan]" }];
   },
+  addNodeView() {
+    return ({ node, decorations }) => {
+      const dom = DOMSerializer.fromSchema(node.type.schema).serializeNode(node) as HTMLElement;
+      const info = decorations.find(d => d.spec.flagCount)?.spec;
+      if (info) {
+        const meta = dom.querySelector(".fp-meta")!;
+        meta.prepend(info.flagCount + " · ");
+        if (info.links) {
+          const links = document.createElement("small");
+          links.textContent = info.links;
+          dom.append(links);
+        }
+      }
+      // Rebuild this atom if its plan or the linked chapter metadata changes.
+      return { dom, update: () => false };
+    };
+  },
   renderHTML({ node }) {
     const p = node.attrs as Plan;
     return [
@@ -178,7 +291,7 @@ export const FlagPlan = Node.create({
       ...(p.note ? [["div", { class: "fp-note" }, p.note]] : []),
       [
         "small",
-        {},
+        { class: "fp-meta" },
         [
           p.phase === "payoff"
             ? p.setupIds == null
@@ -188,10 +301,6 @@ export const FlagPlan = Node.create({
                 : "待指定铺垫"
             : "",
           p.routeIds?.length ? "指定 " + p.routeIds.length + " 条路线" : "通用",
-          p.leaves?.length ? "有意留白" : "",
-          p.eventId ? "已关联事件" : "",
-          p.settingId ? "已关联设定" : "",
-          p.secretId ? "关联秘密" : "",
         ]
           .filter(Boolean)
           .join(" · "),

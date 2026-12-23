@@ -441,7 +441,7 @@ fn database(id: &str) -> Result<Connection> {
 
 // Limit passive checks to confirmed entries whose source was saved or deleted.
 // Return short titles only, never the whole library and history on each save.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn stale_memories(
     project_id: String,
     document_ids: Option<Vec<String>>,
@@ -471,7 +471,7 @@ pub(crate) fn stale_memories(
     Ok(out)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn project_library(project_id: String) -> Result<Value> {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
     let c = database(&project_id)?;

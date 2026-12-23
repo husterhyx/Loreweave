@@ -1,5 +1,6 @@
 dialog.update-notice-overlay {
-  width: min(500px, 92vw);
+  width: min(620px, 92vw);
+  grid-template-columns: minmax(0, 1fr);
   max-height: 90vh;
   overflow: auto;
   color: inherit;
@@ -8,7 +9,50 @@ dialog.update-notice-overlay {
   box-shadow: 0 20px 66px #0004;
 }
 .update-notice-overlay::backdrop { background: #09090ca8; }
-.update-notice-overlay .update-release-notes { overflow-wrap: anywhere; max-height: 34vh; }
+.update-notice-overlay .update-dialog-summary { overflow-wrap: anywhere; }
+.update-notice-overlay .update-release-notes {
+  --note-accent: #ceb7ff;
+  max-height: min(48vh, 440px);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, currentColor 42%, transparent) transparent;
+  padding: 14px 16px;
+  white-space: normal;
+  font-size: 13px;
+  line-height: 1.75;
+}
+.light-theme .update-release-notes { --note-accent: #624096; }
+.update-release-notes :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.2em 0 .4em;
+  font-size: 1.1em;
+  line-height: 1.5;
+}
+.update-release-notes :is(h1, h2) { font-size: 1.22em; }
+.update-release-notes :is(p, ol, ul, pre, blockquote, .release-table) { margin: .65em 0; }
+.update-release-notes :is(p, li) { white-space: pre-line; }
+.update-release-notes :is(ol, ul) { padding-left: 1.65em; white-space: normal; }
+.update-release-notes li + li { margin-top: .35em; }
+.update-release-notes li::marker { color: var(--note-accent); }
+.update-release-notes .task-list-item { list-style: none; }
+.update-release-notes .task-list-item input { width: auto; margin: 0 .35em 0 -1.5em; }
+.update-release-notes a { color: var(--note-accent); text-underline-offset: .2em; }
+.update-release-notes a:hover { text-decoration-thickness: 2px; }
+.update-release-notes a:focus-visible { outline: 2px solid var(--note-accent); outline-offset: 2px; }
+.update-release-notes blockquote { border-left: 3px solid var(--note-accent); padding-left: 1em; }
+.update-release-notes code, .update-release-notes pre {
+  padding: .12em .35em;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.update-release-notes pre, .update-release-notes .release-table { overflow: auto; }
+.update-release-notes pre { padding: .75em; white-space: pre; }
+.update-release-notes pre code { padding: 0; background: transparent; }
+.update-release-notes table { border-collapse: collapse; }
+.update-release-notes :is(th, td) { padding: .3em .7em; border: 1px solid #91869d66; }
+.update-release-notes hr { border: 0; border-top: 1px solid #91869d66; }
+.update-release-notes > :first-child { margin-top: 0; }
+.update-release-notes > :last-child { margin-bottom: 0; }
 .update-status { font-size: 12px; line-height: 1.65; }
 .update-status p { margin: 3px 0; opacity: .84; }
 .update-status b, .update-dialog-actions button { display: inline-flex; align-items: center; gap: 6px; }

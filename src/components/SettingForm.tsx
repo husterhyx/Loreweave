@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, Images, ImagePlus, Plus, X } from "lucide-react";
+import TypePalette from "./ColorPalette";
+import { Images, ImagePlus, Plus, X } from "lucide-react";
 import { invoke, projectApi, type ImageAsset, type ProjectDocument } from "../lib/project-api";
 import {
   blankSetting,
@@ -9,7 +10,6 @@ import {
   nameConflict,
   settingColor,
   settingTypes,
-  typePalette,
   type BaseType,
   type SettingProfile,
   type TypeColor,
@@ -324,23 +324,7 @@ export default function SettingForm({
         )}
         {(custom || p.custom) && (
           <div>
-            <div className="lw-type-palette" role="radiogroup" aria-label="类型颜色">
-              <b>类型颜色</b>
-              {(Object.keys(typePalette) as TypeColor[]).map((value) => (
-                <label key={value} data-type-color={value} title={typePalette[value]}>
-                  <input
-                    type="radio"
-                    name="typeColor"
-                    aria-label={typePalette[value]}
-                    value={value}
-                    checked={color === value}
-                    onChange={() => pickColor(value)}
-                  />
-                  {color === value && <Check size={13} strokeWidth={3} aria-hidden="true" />}
-                </label>
-              ))}
-              <span data-type-color={color}>{typePalette[color]}</span>
-            </div>
+            <TypePalette label="类型颜色" value={color} onChange={pickColor} />
             <small>保存后，当前项目中该类型的所有设定都会使用此颜色。</small>
           </div>
         )}

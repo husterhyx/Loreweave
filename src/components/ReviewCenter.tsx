@@ -3,7 +3,7 @@ import { chapterScenes, routeOf, sceneTitle, singleRoute } from "../lib/scenes";
 import AuditPanel from "./AuditPanel";
 import type { AuditOpen, AuditPreview } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -162,6 +162,7 @@ type Props = {
   reviewId?: string;
   sceneId?: string;
   local?: boolean;
+  suspended?: boolean;
   routes?: { id: string; name: string }[];
   reviewMemory: (id: string) => void;
   model: ReturnType<typeof useReviews>;
@@ -226,6 +227,7 @@ export default function ReviewCenter({
   reviewId,
   sceneId,
   local,
+  suspended,
   routes,
   reviewMemory,
   model,
@@ -300,12 +302,14 @@ export default function ReviewCenter({
   const target = doc(thread?.documentId);
   const document = tab === "compare" ? doc(selected) : undefined;
   const panel = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  // Retain the current check filter without stacking two native modal dialogs.
+  useLayoutEffect(() => {
+    if (suspended) return;
     const el = modal.current!;
     el.showModal();
     el.querySelector<HTMLButtonElement>('.review-tabs [aria-pressed="true"]')?.focus();
     return () => el.close();
-  }, []);
+  }, [suspended]);
   useEffect(() => {
     panel.current?.scrollTo?.(0, 0);
     setReason("刻意安排");

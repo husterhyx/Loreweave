@@ -6,12 +6,17 @@ import StarterKit from "@tiptap/starter-kit";
 import { Slice } from "@tiptap/pm/model";
 import { FlagToken, FlagReference } from "../src/components/FlagReference";
 import { StoryRoute } from "../src/components/RouteScope";
-import { FlagInspector, setupOptions } from "../src/components/FlagInspector";
+import { FlagInspector } from "../src/components/FlagInspector";
 import {
   replaceMarker,
   flagClipboard,
   copyFlags,
   insertMarker,
+  setupOptions,
+  isStage,
+  payoffUsage,
+  planUsagePlugin,
+  planUsageKey,
   occurrences,
   readPlans,
   savePlan,
@@ -36,6 +41,46 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 const setup: Plan = { id: "key", phase: "setup", title: "两道刻痕" };
+it("round-trips inherited and explicit payoff stages without changing the plan", () => {
+  const plan: Plan = { id: "door", title: "开门", phase: "payoff", stage: true };
+  const markers = [{ stage: false }, { stage: false, stageExplicit: true }, { stage: true }];
+  create([{ type: "paragraph", content: markers.map((attrs, i) => ({
+    type: "flagToken",
+    attrs: { phase: "payoff", planId: plan.id, tokenId: "p" + i, targetId: "flag", ...attrs },
+  })) }]);
+  editor.commands.setContent(editor.getHTML());
+  const hits = occurrences("chapter", JSON.stringify(editor.getJSON()));
+  expect(hits.map(h => isStage(h, plan))).toEqual([true, false, true]);
+  expect(hits.map(h => isStage(h, { ...plan, stage: false }))).toEqual([false, false, true]);
+  expect(payoffUsage(plan, hits)).toBe("正文中阶段回收 2 次、最终回收 1 次");
+  expect(payoffUsage(plan, [hits[0]])).toBe("");
+  expect(payoffUsage(setup, hits)).toBe("");
+});
+it("shows counts and related names in the notebook without writing them to the manuscript", () => {
+  const payoff = { id: "door", title: "开门", phase: "payoff", setupIds: ["key"] };
+  create([
+    { type: "flagPlan", attrs: { ...setup, settingId: "place", leaves: [{ routeId: "*", reason: "" }] } },
+    { type: "flagPlan", attrs: payoff },
+  ]);
+  const before = editor.getJSON();
+  const hits = occurrences("chapter", JSON.stringify({
+    type: "doc",
+    content: ["1", "2"].map(tokenId => ({
+      type: "flagToken", attrs: { tokenId, phase: "setup", planId: "key", targetId: "f" },
+    })),
+  }));
+  editor.registerPlugin(planUsagePlugin(hits, [{ id: "place", kind: "setting", title: "旅店" } as ProjectDocument]));
+  const card = (id: string) => editor.view.dom.querySelector('[data-flag-plan="' + id + '"]')!.textContent;
+  expect(card("key")).toContain("已出现 2 次");
+  expect(card("key")).toContain("留白 全部路线");
+  expect(card("key")).toContain("设定 旅店");
+  expect(card("door")).toContain("尚未写入");
+  expect(card("door")).toContain("回应 两道刻痕");
+  expect(editor.getJSON()).toEqual(before);
+  expect(editor.getHTML()).not.toContain("已出现");
+  editor.unregisterPlugin(planUsageKey);
+  expect(card("key")).not.toContain("已出现");
+});
 it("edits a plan where it was written and remaps internal IDs on paste", () => {
   create([
     { type: "paragraph", content: [{ type: "text", text: "自由构思" }] },
@@ -176,8 +221,10 @@ it("creates a rich Flag plan, compares routes and records a scoped leave", async
       ],
     }),
   } as ProjectDocument;
+  const countHost = document.createElement("span");
   render(
     <FlagInspector
+      countHost={countHost}
       projectId="p"
       docs={[active, source]}
       chapters={[source]}
@@ -193,7 +240,9 @@ it("creates a rich Flag plan, compares routes and records a scoped leave", async
   await screen.findByText("已核对 2 / 2 条命名路线");
   fireEvent.click(screen.getByRole("button", { name: "—" }));
   expect((screen.getByLabelText("核对路线") as HTMLSelectElement).value).toBe("cold");
+  await waitFor(() => expect(countHost.textContent).toContain("雪夜归途 · 已回收 0 · 待交代 0 · 留白 0"));
   fireEvent.change(screen.getByLabelText("核对路线"), { target: { value: "warm" } });
+  await waitFor(() => expect(countHost.textContent).toContain("灯火长明 · 已回收 0 · 待交代 1 · 留白 0"));
   fireEvent.click(await screen.findByRole("button", { name: "有意留白" }));
   fireEvent.change(screen.getByLabelText("留白原因（可选）"), { target: { value: "等续作" } });
   fireEvent.click(screen.getByRole("button", { name: "确认留白" }));
@@ -202,7 +251,7 @@ it("creates a rich Flag plan, compares routes and records a scoped leave", async
   ]);
   fireEvent.click(screen.getByRole("button", { name: "回收" }));
   fireEvent.change(screen.getByLabelText("短标题"), { target: { value: "七号房" } });
-  fireEvent.change(screen.getByLabelText("回收程度"), { target: { value: "stage" } });
+  fireEvent.change(screen.getByLabelText("默认回收程度"), { target: { value: "stage" } });
   fireEvent.click(screen.getByText("全部选择"));
   fireEvent.click(screen.getByRole("button", { name: "插入计划块" }));
   await waitFor(() =>

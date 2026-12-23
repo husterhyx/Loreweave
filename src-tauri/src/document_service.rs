@@ -8,13 +8,20 @@ pub fn hash(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 pub fn revision(d: &Document) -> String {
-    // Image URLs are presentation-specific. Asset identity is stable across machines.
-    let mut content = parse(&d.content);
+    revision_from_tree(d, parse(&d.content))
+}
+
+// Consume a disposable tree, never mutate the actual rich text. As in older
+// releases, leaf nodes have "content":null in the version input only.
+pub(crate) fn revision_from_tree(d: &Document, mut content: Value) -> String {
     fn normalize(v: &mut Value) {
         if v["type"] == "image" && v["attrs"]["assetId"].is_string() {
             if let Some(a) = v["attrs"].as_object_mut() {
                 a.remove("src");
             }
+        }
+        if !v.is_object() && !v.is_null() {
+            return;
         }
         if let Some(a) = v["content"].as_array_mut() {
             for c in a {
@@ -23,18 +30,15 @@ pub fn revision(d: &Document) -> String {
         }
     }
     normalize(&mut content);
-    let mut fields=json!([
-        d.id,
-        d.title,
-        d.kind,
-        d.icon,
-        d.icon_color,
-        content,
-        d.directory_id,
-        d.sort_order
-    ]);
-    if let Some(p)=&d.setting {fields.as_array_mut().unwrap().push(json!(p));}
-    hash(&fields)
+    // Move the large tree into the original version array without cloning it.
+    let mut fields = vec![
+        json!(d.id), json!(d.title), json!(d.kind), json!(d.icon), json!(d.icon_color),
+        content, json!(d.directory_id), json!(d.sort_order),
+    ];
+    if let Some(p) = &d.setting {
+        fields.push(json!(p));
+    }
+    hash(&Value::Array(fields))
 }
 pub fn parse(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| json!({"type":"doc","content": raw.lines().map(|s| if s.is_empty() {json!({"type":"paragraph"})} else {json!({"type":"paragraph","content":[{"type":"text","text":s}]})}).collect::<Vec<_>>()}))
@@ -222,6 +226,32 @@ pub fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tree_and_saved_revisions_match_the_original_array_encoding() {
+        for tree in [
+            json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"星光🌙\n\"回家\""}]}]}),
+            json!({"type":"doc","content":[{"type":"image","attrs":{"assetId":"a","src":"asset://old"}}]}),
+        ] {
+            let mut d = Document {
+                id: "d".into(), title: "灯".into(), kind: "body".into(), icon: "book".into(),
+                icon_color: "blue".into(), content: tree.to_string(), directory_id: Some("f".into()),
+                sort_order: 33, ..Default::default()
+            };
+            let normalized = if tree["content"][0]["type"] == "image" {
+                json!({"type":"doc","content":[{"type":"image","attrs":{"assetId":"a"},"content":null}]})
+            } else {
+                json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"星光🌙\n\"回家\"","content":null}]}]})
+            };
+            let mut fields = json!(["d","灯","body","book","blue",normalized,"f",33]);
+            let expected = hash(&fields);
+            assert_eq!(revision_from_tree(&d, tree.clone()), expected);
+            assert_eq!(d.content, tree.to_string());
+            assert_eq!(revision(&d), expected);
+            d.setting = Some(serde_json::from_value(json!({"base":"general","summary":"简介"})).unwrap());
+            fields.as_array_mut().unwrap().push(json!(d.setting));
+            assert_eq!(revision(&d),hash(&fields));
+        }
+    }
     #[test]
     fn revisions_ignore_image_url_hydration_but_detect_text_and_move() {
         let mut d=Document{ id:"doc".into(), content:json!({"type":"doc","content":[{"type":"image","attrs":{"assetId":"image","src":"asset://old"}}]}).to_string(), ..Default::default() };

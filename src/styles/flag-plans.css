@@ -222,7 +222,6 @@
   border: 1px solid transparent;
 }
 .fp .fp-hit button:first-child,
-.fp .fp-plan,
 .fp .fp-source > button {
   display: block;
   text-align: left;
@@ -236,29 +235,20 @@
   flex: 1;
   min-width: 0;
 }
-.fp .fp-leave {
-  padding: 3px 8px;
-  margin: 0 8px 5px;
-  font-size: 12px;
-}
-.fp .fp-planned + .fp-planned {
-  border-top: 1px solid var(--fp-line);
-}
-.fp .fp-plan {
-  margin: 2px 0;
-  border-color: transparent;
-  padding: 5px 8px;
-}
-.fp .fp-plan b,
 .fp .fp-source b {
   display: block;
   margin: 2px 0;
   font-size: 13px;
 }
-.fp .fp-summary {
-  background: var(--fp-soft);
-  border-radius: 7px;
-  padding: 10px;
+.fp .fp-status {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fp-status span {
+  font-size: 12px;
+  font-weight: 500;
 }
 .fp .fp-source {
   border-left: 2px solid var(--fp-line);
@@ -396,6 +386,11 @@
   background: transparent;
   border-color: transparent;
 }
+.tiptap .flag-reference.is-flag-target {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 16%, transparent);
+}
 .tiptap .fp-block {
   border: 1px solid var(--fp-line);
   border-left: 3px solid var(--fp-warm);
@@ -411,6 +406,22 @@
 }
 .tiptap .fp-block:is(:hover, .ProseMirror-selectednode) {
   outline: 1px solid var(--fp-accent);
+}
+.fp-block[data-payoff-usage] .fp-heading span::before { content: "计划默认 · "; }
+.meta:has(.fp-route-count) {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.fp-count, .fp-route-count:not(:empty) {
+  margin-inline-start: 8px;
+  overflow-wrap: anywhere;
+}
+.fp-route-count:not(:empty) {
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid currentColor;
+}
+.fp-block[data-payoff-usage] .fp-meta {
+  color: var(--fp-accent);
 }
 .fp-block .fp-heading {
   display: flex;

@@ -5,7 +5,7 @@ import type { Slice } from "@tiptap/pm/model";
 import { hasImageFile, imageTransfer, type ImageTransfer } from "../lib/imageClipboard";
 import {serializeEditor} from "../lib/workspace";
 import { FlagHoverCard, flagMarker, useFlagLookup, type FlagBook, type FlagContext } from "./FlagHoverCard";
-import {FlagPlan,flagClipboard} from "../lib/flagPlans";
+import {FlagPlan,flagClipboard,markers,planUsageKey,planUsagePlugin} from "../lib/flagPlans";
 import {StoryRoute} from "./RouteScope";
 import { routeLabelKey, routeLabelPlugin } from "./routeLabels";
 import {StoryCue, openPassage} from "./PassageTools";
@@ -29,7 +29,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type RefObject } from "react";
 import { ChevronDown } from "lucide-react";
 import { Callout } from "./Callout";
-import { markDocumentReferences, DocumentReference, IgnoreReference, type ReferenceTarget } from "./DocumentReference";
+import { autoReferenceMeta, markDocumentReferences, DocumentReference, IgnoreReference, type ReferenceTarget } from "./DocumentReference";
 import { ManualLink, type ManualLinkTarget } from "./ManualLink";
 import { FlagReference, FlagToken } from "./FlagReference";
 import { StoryImage } from "./StoryImage";
@@ -43,7 +43,7 @@ export type ImagePickerTarget = {
   insert: (load: ImageLoader) => void;
 };
 
-type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: FlagBook[]; flagContext?: FlagContext; attachFlag?: (editor:Editor|null)=>void; projectId: string; imagePickerRef?: RefObject<ImagePickerTarget | null>; onImageCancelled?: () => void; onClipboardImages: ImportClipboardImages; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: FlagBook[]; flagContext?: FlagContext; flagNotebook?: import("../lib/flagPlans").FlagNotebook; attachFlag?: (editor:Editor|null)=>void; projectId: string; imagePickerRef?: RefObject<ImagePickerTarget | null>; onImageCancelled?: () => void; onClipboardImages: ImportClipboardImages; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { flag?: ReturnType<typeof flagMarker>; position?: number; card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -66,7 +66,7 @@ function normalizeUrl(value: string) {
   } catch { return null; }
 }
 
-export default function RichEditor({ story,onEvent, onReview, reviewThreads, onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagContext, attachFlag, projectId, imagePickerRef, onImageCancelled, onClipboardImages, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onNavigate, onChange }: Props) {
+export default function RichEditor({ story,onEvent, onReview, reviewThreads, onRemember, documentId, content, preview, spacing, textScale, font, referenceTargets, linkTargets, flagPreviewTargets, flagContext, flagNotebook, attachFlag, projectId, imagePickerRef, onImageCancelled, onClipboardImages, onImageFiles, onImageUrls, flagFocusRequest, onFlagFocused, searchFocusRequest, onSearchFocused, outlineFocusRequest, onOutlineFocused, onOutlineActive, onNavigate, onChange }: Props) {
   const [menu, setMenu] = useState<FloatingMenu>({ left: 0, top: 0, placement: "above", visible: false });
   const [imageMenu, setImageMenu] = useState<ImageMenu>({ left: 0, top: 0, alignment: "center", visible: false });
   const flagLookup = useFlagLookup(flagContext, documentId, content, story?.board?.revision);
@@ -99,6 +99,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
   useLayoutEffect(() => { onClipboardImagesRef.current = onClipboardImages; }, [onClipboardImages]);
   const imagePointerSelectionRef = useRef(false);
   const handledFlagFocusRef = useRef<number | null>(null);
+  const clearFlagTarget = useRef<() => void>(() => {});
   const handledSearchFocusRef = useRef<number | null>(null);
   const handledOutlineFocusRef = useRef<number | null>(null);
   const suppressFloatingMenuRef = useRef(false);
@@ -138,10 +139,28 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     const showBelow = rect.top < 72;
     setMenu({ left: Math.max(18, Math.min(window.innerWidth - 18, rect.left + rect.width / 2)), top: showBelow ? rect.bottom + 10 : rect.top - 10, placement: showBelow ? "below" : "above", visible: true });
   }, [hideMenu]);
-  const normalizeReferences = useCallback((instance: Editor) => {
-    if (instance.isDestroyed || !instance.isEditable || instance.view.composing) return;
-    markDocumentReferences(instance.view, referenceTargetsRef.current);
+  const normalizeReferences = useCallback((instance: Editor, range?: { from: number; to: number }) => {
+    if (instance.isDestroyed || !instance.isEditable || instance.view.composing || linkPickerOpenRef.current) return;
+    markDocumentReferences(instance.view, referenceTargetsRef.current, range);
   }, []);
+  // Run after ProseMirror finishes its transaction. A remote replacement or an
+  // undo in the meantime must never receive marks from the superseded edit.
+  const queueReferences = useCallback((instance: Editor, range?: { from: number; to: number }) => {
+    const doc = instance.state.doc;
+    window.setTimeout(() => {
+      if (editorRef.current === instance && !instance.isDestroyed && instance.state.doc === doc) {
+        normalizeReferences(instance, range);
+      }
+    }, 0);
+  }, [normalizeReferences]);
+  const linkCompletedSentence = useCallback((instance: Editor) => {
+    const { $from, empty } = instance.state.selection;
+    if (!empty || !$from.parent.isTextblock) return;
+    // A pause or an IME candidate may still be a prefix of a longer setting name.
+    const last = $from.parent.textBetween(Math.max(0, $from.parentOffset - 1), $from.parentOffset);
+    if (!/[。！？；，、：…!?;,]/.test(last)) return;
+    queueReferences(instance, { from: $from.start(), to: $from.pos });
+  }, [queueReferences]);
   const [clipboard] = useState(flagClipboard);
   const lastLocal = useRef<{serialized:string;doc:object} | null>(null);
   const [transfers] = useState(imageTransfers);
@@ -182,7 +201,15 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       transformPasted: (slice,view)=>clipboard.paste(slice,view.state.doc,!!attachFlag,!!view.dragging), attributes: { class: "tiptap-prose" }, handleDOMEvents: {
       compositionend: view => {
         const instance = editorRef.current;
-        if (instance && !instance.isDestroyed && instance.view === view) transfers.afterComposition(instance);
+        if (instance && !instance.isDestroyed && instance.view === view) {
+          transfers.afterComposition(instance);
+          // ProseMirror may commit the last input after this DOM handler.
+          window.setTimeout(() => {
+            if (editorRef.current === instance && !instance.isDestroyed && lastLocal.current?.doc === instance.state.doc) {
+              linkCompletedSentence(instance);
+            }
+          }, 0);
+        }
         return false;
       },
       mousedown: (_view, event) => { imagePointerSelectionRef.current = event.target instanceof Element && Boolean(event.target.closest("[data-story-image]")); hideMenu(); return false; },
@@ -238,16 +265,26 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       transfers.map(transaction);
       appendedTransactions.forEach(transfers.map);
     },
-    onUpdate: ({ editor: instance }) => {
+    onUpdate: ({ editor: instance, transaction }) => {
       const serialized = serializeEditor(instance.state.doc);
       lastLocal.current={serialized,doc:instance.state.doc};
       onChangeRef.current(serialized);
-      if (normalizeAfterParagraphRef.current) {
-        normalizeAfterParagraphRef.current = false;
-        window.setTimeout(() => normalizeReferences(instance), 0);
+      if (transaction.getMeta(autoReferenceMeta)) return;
+      const paragraph = normalizeAfterParagraphRef.current;
+      normalizeAfterParagraphRef.current = false;
+      if (!referenceTargetsRef.current.length) return;
+      if (paragraph) {
+        queueReferences(instance);
+      } else if (transaction.getMeta("paste") || ["paste", "drop"].includes(transaction.getMeta("uiEvent"))) {
+        const doc = instance.state.doc;
+        const from = transaction.before.content.findDiffStart(doc.content);
+        const to = transaction.before.content.findDiffEnd(doc.content)?.b;
+        if (from != null && to != null) queueReferences(instance, { from, to: Math.max(from, to) });
+      } else if (!instance.view.composing) {
+        linkCompletedSentence(instance);
       }
     },
-    onBlur: ({ editor: instance }) => { if (!linkPickerOpenRef.current) normalizeReferences(instance); },
+    onBlur: ({ editor: instance }) => normalizeReferences(instance),
     onSelectionUpdate: ({ editor: instance }) => {
       const currentSelection = instance.state.selection;
       updateOutlineFromCursor(instance);
@@ -293,6 +330,12 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       transfers.clear();
     };
   }, [projectId, documentId, editor, preview, transfers, imagePickerRef, insertTransfer]);
+  const { chapters: flagChapters, docs: flagDocs, board: flagBoard } = flagNotebook ?? {};
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed || !flagChapters || !flagDocs) return;
+    editor.registerPlugin(planUsagePlugin(markers(flagChapters, documentId), flagDocs, flagBoard));
+    return () => { if (!editor.isDestroyed) editor.unregisterPlugin(planUsageKey); };
+  }, [editor, documentId, flagChapters, flagDocs, flagBoard]);
   const attachStory=story?.attach ?? attachFlag;
   useLayoutEffect(() => {
     if (!attachStory) return;
@@ -380,6 +423,10 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       setHoveredReference((current) => current?.placement === "below" ? { ...current, placement: "above" } : current);
     }
   }, [hoveredReference]);
+  useEffect(() => () => {
+    clearFlagTarget.current();
+    handledFlagFocusRef.current = null;
+  }, [editor, documentId]);
   useEffect(() => {
     if (!editor || !flagFocusRequest || handledFlagFocusRef.current === flagFocusRequest.id) return;
     let position: number | null = null;
@@ -387,7 +434,8 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     editor.state.doc.descendants((node, offset) => {
       if (position !== null) return false;
       if (node.type.name === "flagToken") {
-        const isRequestedToken = flagFocusRequest.tokenId && node.attrs.tokenId === flagFocusRequest.tokenId;
+        const isRequestedToken = flagFocusRequest.tokenId && node.attrs.tokenId === flagFocusRequest.tokenId &&
+          (!flagFocusRequest.targetId || node.attrs.targetId === flagFocusRequest.targetId);
         const isRequestedLegacyOccurrence = !flagFocusRequest.tokenId && occurrenceIndex === flagFocusRequest.occurrenceIndex && node.attrs.targetId === flagFocusRequest.targetId;
         if (isRequestedToken || isRequestedLegacyOccurrence) {
           position = offset;
@@ -406,12 +454,25 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
       }
       return true;
     });
+    clearFlagTarget.current();
     if (position !== null) {
-      editor.chain().focus().setTextSelection(position).scrollIntoView().run();
-      window.requestAnimationFrame(() => {
-        const token = Array.from(editorRootRef.current?.querySelectorAll<HTMLElement>("[data-flag-token-id]") ?? []).find((element) => element.dataset.flagTokenId === flagFocusRequest.tokenId);
-        token?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+      const pos = position;
+      editor.chain().focus(undefined, { scrollIntoView: false }).setTextSelection(pos).run();
+      // Wait for the editor layout, then scroll exactly once, including old inline Flag marks.
+      const frame = window.requestAnimationFrame(() => {
+        if (editor.isDestroyed) return;
+        const node = editor.view.nodeDOM(pos);
+        const marker = (node instanceof HTMLElement ? node : node?.parentElement)?.closest<HTMLElement>(".flag-reference");
+        if (!marker) return;
+        marker.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        marker.classList.add("is-flag-target");
+        const timeout = window.setTimeout(() => marker.classList.remove("is-flag-target"), 2200);
+        clearFlagTarget.current = () => {
+          window.clearTimeout(timeout);
+          marker.classList.remove("is-flag-target");
+        };
       });
+      clearFlagTarget.current = () => window.cancelAnimationFrame(frame);
     }
     handledFlagFocusRef.current = flagFocusRequest.id;
     onFlagFocused();

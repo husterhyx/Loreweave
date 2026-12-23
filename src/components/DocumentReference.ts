@@ -1,5 +1,6 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
 import type { EditorView } from "@tiptap/pm/view";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 
 export type ReferenceTarget = { id: string; title: string; aliases?: {name:string;auto:boolean}[]; description?:string; card?:import("../lib/settings").SettingCardData; preview: string; previewParts?: { type: "text" | "image"; value: string }[] };
 type ContentNode = { type?: string; text?: string; marks?: { type: string; attrs?: Record<string, unknown> }[]; content?: ContentNode[]; [key: string]: unknown };
@@ -36,7 +37,8 @@ function referenceMatcher(targets: ReferenceTarget[]) {
   return function* matches(text: string, marks?: readonly { type: string | { name: string } }[]) {
     if (marks?.some(mark => {
       const type = typeof mark.type === "string" ? mark.type : mark.type.name;
-      return type === "documentReference" || type === "manualLink" || type === "ignoreReference";
+      return type === "documentReference" || type === "manualLink" || type === "ignoreReference"
+        || type === "link" || type === "code" || type === "flagReference";
     })) return;
     for (const match of text.matchAll(expression)) {
       const target = targetByTitle.get(match[0]);
@@ -47,32 +49,60 @@ function referenceMatcher(targets: ReferenceTarget[]) {
 
 export const autoReferenceMeta = "loreweaveAutoReferences";
 
+// ProseMirror nodes are immutable and unchanged blocks are shared across edits.
+// Drop the cache when the setting list changes. Never keep old chapters alive.
+const referenceScans = new WeakMap<EditorView, {
+  targets: ReferenceTarget[];
+  matches: ReturnType<typeof referenceMatcher>;
+  checked: WeakSet<ProseMirrorNode>;
+}>();
+
 // A reference is derived formatting. Keep document positions, selection,
 // typing marks and pending asynchronous edits intact.
-export function markDocumentReferences(view: EditorView, targets: ReferenceTarget[]) {
-  const matches = referenceMatcher(targets);
+export function markDocumentReferences(view: EditorView, targets: ReferenceTarget[], range?: { from: number; to: number }) {
+  let scan = referenceScans.get(view);
+  if (scan?.targets !== targets) {
+    scan = { targets, matches: referenceMatcher(targets), checked: new WeakSet() };
+    referenceScans.set(view, scan);
+  }
+  const { matches, checked } = scan;
   if (!matches) return;
   const { doc, schema, tr, storedMarks } = view.state;
   const reference = schema.marks.documentReference;
-  doc.descendants((node, pos, parent) => {
-    if (!node.isText || !node.text || !parent?.type.allowsMarkType(reference)) return;
-    for (const { from, to, targetId } of matches(node.text, node.marks)) {
-      tr.addMark(pos + from, pos + to, reference.create({ targetId }));
-    }
+  doc.nodesBetween(range?.from ?? 0, range?.to ?? doc.content.size, (block, pos) => {
+    if (!block.isTextblock) return;
+    if (checked.has(block) || !block.type.allowsMarkType(reference)) return false;
+    const before = tr.steps.length;
+    block.forEach((node, offset) => {
+      if (!node.isText || !node.text) return;
+      const start = pos + 1 + offset;
+      if (range && (start + node.nodeSize <= range.from || start >= range.to)) return;
+      for (const { from, to, targetId } of matches(node.text, node.marks)) {
+        if (range && (start + to <= range.from || start + from >= range.to)) continue;
+        tr.addMark(start + from, start + to, reference.create({ targetId }));
+      }
+    });
+    // A partial pass or a changed block must be checked again on Enter / blur.
+    if (!range && tr.steps.length === before) checked.add(block);
+    return false;
   });
   if (!tr.docChanged) return;
   if (storedMarks) tr.setStoredMarks(storedMarks);
   view.dispatch(tr.setMeta(autoReferenceMeta, true).setMeta("addToHistory", false));
 }
 
-export function addDocumentReferences(content: ContentNode, targets: ReferenceTarget[]): ContentNode {
+export function addDocumentReferences(content: ContentNode, targets: ReferenceTarget[], allowed?: Record<string, string[]>): ContentNode {
   const matches = referenceMatcher(targets);
   if (!matches) return content;
   const transform = (node: ContentNode): ContentNode[] => {
+    if (node.type === "codeBlock") return [node];
     if (node.type === "text" && node.text) {
       const parts: ContentNode[] = [];
       let cursor = 0;
       for (const { from, to, targetId } of matches(node.text, node.marks)) {
+        // Competing longer titles still take precedence, including titles
+        // outside this batch. Only emit links from the verified transitions.
+        if (allowed && (!Array.isArray(allowed[targetId]) || !allowed[targetId].includes(node.text.slice(from, to)))) continue;
         if (from > cursor) parts.push({ ...node, text: node.text.slice(cursor, from) });
         parts.push({ ...node, text: node.text.slice(from, to), marks: [...(node.marks ?? []), { type: "documentReference", attrs: { targetId } }] });
         cursor = to;

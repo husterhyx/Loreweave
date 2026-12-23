@@ -143,8 +143,7 @@
   min-width: 0;
   text-align: left;
 }
-.pl-manage-row b,
-.pl-manage select[data-type-color] {
+.pl-manage-row b {
   color: var(--type-ink);
 }
 .pl-manage-row small {

@@ -1,17 +1,34 @@
 import { useEffect, useState } from "react";
-import { mcpApi, type McpStatus, type RecoveryRecord } from "../lib/mcp-api";
+import { mcpApi, type McpStatus, type HistoryQuery, type RecoveryPage } from "../lib/mcp-api";
+import RecoveryHistory from "./RecoveryHistory";
 import type { Project } from "../lib/project-api";
 
 export default function McpSettings({ projects, beforeRestore, onChanged, onRestoreDraft }: { projects: Project[]; beforeRestore: () => Promise<void>; onChanged: () => Promise<void>; onRestoreDraft?: () => void }) {
   const [state, setState] = useState<McpStatus | null>(null);
-  const [records, setRecords] = useState<RecoveryRecord[]>([]);
+  const [page, setPage] = useState<RecoveryPage>();
+  const [query, setQuery] = useState<HistoryQuery>({ offset: 0, projectId: "", action: "" });
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
   const settingsBusy = busy || switching;
   const [message, setMessage] = useState("");
   const [config, setConfig] = useState("");
   const [token, setToken] = useState("");
-  async function reload() { const [status, history] = await Promise.all([mcpApi.status(), mcpApi.history()]); setState(status); setRecords(history.items); }
+  async function loadHistory(next: HistoryQuery) {
+    const result = await mcpApi.history(next);
+    setPage(result);
+    setQuery({ ...next, offset: result.offset });
+  }
+  async function reload() {
+    const [status] = await Promise.all([mcpApi.status(), loadHistory(query)]);
+    setState(status);
+  }
+  function restore(id: string, asCopy: boolean) {
+    void run(async () => {
+      await beforeRestore();
+      await mcpApi.restore(id, asCopy);
+      await onChanged();
+    }, asCopy ? "已恢复为独立副本" : "已恢复");
+  }
   useEffect(() => { void reload().catch(e => setMessage(String(e))); }, []);
   async function run(action: () => Promise<unknown>, success = "已完成", refresh = true) {
     setBusy(true);
@@ -61,9 +78,9 @@ export default function McpSettings({ projects, beforeRestore, onChanged, onRest
       <label className="settings-row"><span><b>允许 AI 创建项目</b><small>AI 可指定项目类型和创作说明，对它新建的项目拥有完整读写权限。</small></span><input className="mcp-switch" type="checkbox" disabled={busy} checked={settings.allowCreate} onChange={e => void run(() => mcpApi.configure({ ...settings, allowCreate: e.target.checked }))} /></label>
     </section>
     <section className="settings-info-card mcp-section" inert={switching}><b>操作与恢复记录</b><small>原位恢复仅在操作后没有其他修改时可用。恢复副本不会覆盖当前项目。</small>
-      <div className="mcp-actions">{onRestoreDraft && <button disabled={busy} onClick={onRestoreDraft}>查看上次冲突草稿</button>}<button disabled={busy} onClick={() => void run(reload, "已刷新", false)}>刷新记录</button><button disabled={busy} onClick={() => void run(() => mcpApi.clearHistory(), "已清理超过 30 天的已完成记录")}>清理 30 天前记录</button></div>
-      {!records.length && <div className="mcp-empty-state">暂无 MCP 操作记录<small>AI 修改项目后，可在这里查看和恢复。</small></div>}
-      {records.map(record => <div className="mcp-record" key={record.id}><b>{record.name}</b><small>{new Date(record.createdAt * 1000).toLocaleString()} · {record.state} · {record.documentCount} 篇 · {(record.bytes / 1024).toFixed(1)} KB</small><div className="mcp-actions"><button disabled={busy || record.state !== "completed"} onClick={() => void run(async () => { await beforeRestore(); await mcpApi.restore(record.id, false); await onChanged(); }, "已恢复")}>原位恢复</button><button disabled={busy} onClick={() => void run(async () => { await beforeRestore(); await mcpApi.restore(record.id, true); await onChanged(); }, "已恢复为独立副本")}>恢复副本</button></div></div>)}
+      <div className="mcp-actions">{onRestoreDraft && <button disabled={busy} onClick={onRestoreDraft}>查看上次冲突草稿</button>}<button disabled={busy} onClick={() => void run(() => loadHistory({ ...query, offset: 0 }), "已刷新", false)}>刷新记录</button><button disabled={busy} onClick={() => void run(() => mcpApi.clearHistory(), "已清理超过 30 天的已完成记录")}>清理 30 天前记录</button></div>
+      {page && <RecoveryHistory projects={projects} page={page} query={query} busy={settingsBusy}
+        load={next => void run(() => loadHistory(next), "", false)} restore={restore} />}
     </section>
     {message && <p role="status" className="mcp-message">{message}</p>}
   </div>;

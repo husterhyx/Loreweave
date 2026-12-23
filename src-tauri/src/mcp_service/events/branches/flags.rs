@@ -14,6 +14,8 @@ pub(super) struct Hit {
     plan_id: String,
     setup_ids: Option<Vec<String>>,
     stage: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stage_explicit: bool,
     #[serde(skip)]
     excerpt: String,
 }
@@ -38,6 +40,7 @@ pub(super) fn collect(n: &Value, document: &str, out: &mut Vec<Hit>) {
             plan_id: s("planId"),
             setup_ids: serde_json::from_value(a["setupIds"].clone()).ok(),
             stage: a["stage"] == true,
+            stage_explicit: a["stageExplicit"] == true,
             excerpt: String::new(),
         });
     }
@@ -184,7 +187,7 @@ pub(in crate::mcp_service) fn for_read(
                     || references_hidden(&a["setupIds"], hidden)
                 {
                     if let Some(m) = a.as_object_mut() {
-                        for k in ["planId", "setupIds", "stage"] {
+                        for k in ["planId", "setupIds", "stage", "stageExplicit"] {
                             m.remove(k);
                         }
                     }
@@ -296,10 +299,9 @@ pub(super) fn evaluate(tree: &Value, hits: &[&Hit], route: &str, incomplete: boo
                     problem = problem.or(binding.issue);
                 }
             }
-            let stage = h.stage || plan.is_some_and(|p| p["stage"] == true);
-            if stage {
-                item["stage"] = json!(true)
-            }
+            // Raw false without stageExplicit is the legacy editor's inherit value.
+            let stage = h.stage || (!h.stage_explicit && plan.is_some_and(|p| p["stage"] == true));
+            item["stage"] = json!(stage);
             let mut matched = Vec::new();
             if let Some(ids) = explicit {
                 if ids.iter().any(|k| hidden.contains(k)) {
@@ -829,7 +831,13 @@ pub(in crate::mcp_service) fn validate(
         if !a["stage"].is_null() && !a["stage"].is_boolean() {
             return invalid("stage");
         }
-        if a["phase"] != "payoff" && (a["stage"] == true || !a["setupIds"].is_null()) {
+        if !a["stageExplicit"].is_null() && !a["stageExplicit"].is_boolean() {
+            return invalid("stageExplicit");
+        }
+        if a["stageExplicit"] == true && (node["type"] == "flagPlan" || !a["stage"].is_boolean()) {
+            return invalid("stageExplicit requires a marker stage");
+        }
+        if a["phase"] != "payoff" && (a["stage"] == true || a["stageExplicit"] == true || !a["setupIds"].is_null()) {
             return invalid("only payoff can have stage or setupIds");
         }
         for k in ids(a, "setupIds")? {
@@ -855,6 +863,18 @@ mod tests {
     }
     fn book(attrs: Value) -> Value {
         json!({"content":array(&attrs).iter().map(|p|json!({"type":"flagPlan","attrs":p})).collect::<Vec<_>>()})
+    }
+    #[test]
+    fn legacy_false_inherits_but_explicit_final_can_close_a_staged_plan() {
+        let tree = book(json!([{"id":"a","phase":"setup"},{"id":"p","phase":"payoff","stage":true}]));
+        let a = hit("1", "a", "setup");
+        let old: Hit = serde_json::from_value(json!({"phase":"payoff","planId":"p","tokenId":"2","stage":false})).unwrap();
+        let mut end = hit("3", "p", "payoff");
+        end.stage_explicit = true;
+        let result = evaluate(&tree, &[&a, &old, &end], "", false, true);
+        assert_eq!(result["items"][1]["stage"], true);
+        assert_eq!(result["items"][2]["stage"], false);
+        assert_eq!(result["resolved"], 1);
     }
     #[test]
     fn repeated_setups_stage_final_and_explicit_many_to_many() {

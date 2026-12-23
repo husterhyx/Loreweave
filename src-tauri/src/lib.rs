@@ -1,10 +1,12 @@
 mod document_service;
+mod auto_references;
 mod mcp;
 mod mcp_service;
 mod project_store;
 mod setting;
 mod cloud_sync;
 mod updates;
+mod icons;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -24,6 +26,8 @@ pub fn run() {
             mcp::mcp_status, mcp::mcp_configure, mcp::mcp_connection_config, mcp::mcp_reset_token,
             mcp::mcp_editor_ack, mcp::mcp_history, mcp::mcp_restore, mcp::mcp_clear_history,
             project_store::save_document_versioned,
+            auto_references::backfill::undo_setting_links, auto_references::backfill::setting_link_rebase,
+            mcp_service::desktop::read_changed_documents,
             cloud_sync::cloud_status, cloud_sync::cloud_configure, cloud_sync::cloud_test,
             cloud_sync::cloud_sync_now, cloud_sync::cloud_history, cloud_sync::cloud_restore, cloud_sync::cloud_reconcile,
             project_store::projects_root_path,

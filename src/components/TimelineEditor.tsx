@@ -1,6 +1,6 @@
 import { Check, ClockPlus, Pencil } from "lucide-react";
 import { modes, type Board, type Clock } from "../lib/timeline";
-import { typePalette } from "../lib/settings";
+import TypePalette from "./ColorPalette";
 import { choices } from "./EventEditor";
 
 const examples: Record<Clock["mode"], string> = {
@@ -81,17 +81,8 @@ export default function TimelineEditor({
           </select>
         </label>
         <small>{examples[value.mode]}</small>
-        <label>
-          时间节点颜色
-          <select
-            data-type-color={value.color ?? "violet"}
-            style={{ color: "var(--type-ink)" }}
-            value={value.color ?? "violet"}
-            onChange={(e) => change({ ...value, color: e.target.value })}
-          >
-            {choices(typePalette)}
-          </select>
-        </label>
+        <TypePalette label="时间节点颜色" value={value.color ?? "violet"}
+          onChange={color => change({ ...value, color })} />
         <label>
           自定义时段（从早到晚）
           <input

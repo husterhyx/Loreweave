@@ -286,7 +286,8 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
     connection.execute_batch("CREATE INDEX IF NOT EXISTS idx_documents_kind_title ON documents(kind,title)").map_err(|e| e.to_string())?;
     connection.execute_batch(include_str!("../migrations/010_setting_profiles.sql")).map_err(|e| e.to_string())?;
     connection.execute_batch(include_str!("../migrations/011_recovery_drafts.sql")).map_err(|e| e.to_string())?;
-    connection.execute_batch(include_str!("../migrations/012_scene_plans.sql")).map_err(|e| e.to_string())
+    connection.execute_batch(include_str!("../migrations/012_scene_plans.sql")).map_err(|e| e.to_string())?;
+    connection.execute_batch(include_str!("../migrations/013_setting_link_undo.sql")).map_err(|e| e.to_string())
 }
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
@@ -295,7 +296,7 @@ pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     migrate(&connection)?;
     Ok(connection)
 }
-fn default_icon(kind: &str) -> &'static str { match kind { "setting" => "notebook-pen", "note" => "scroll-text", "flag" => "flag", _ => "file-text" } }
+use crate::icons::default_icon;
 const MAX_DOCUMENT_TITLE_LENGTH: usize = 20;
 fn normalized_document_title(title: &str) -> Result<String, String> {
     let trimmed = title.trim();
@@ -304,7 +305,7 @@ fn normalized_document_title(title: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_projects() -> Result<Vec<Project>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let root = projects_root()?;
@@ -402,7 +403,7 @@ pub fn import_image_bytes(project_id: String, bytes: Vec<u8>, extension: String)
     save_image_bytes(&project_id, &bytes, &extension)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_image_assets(project_id: String) -> Result<Vec<ImageAsset>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let mut assets = Vec::new();
@@ -620,16 +621,25 @@ pub fn read_project_document(project_id: String, document_id: String) -> Result<
         Err(e) => Err(e.to_string()),
     }
 }
+// Recovery snapshots need the stored rows but never use per-document hashes.
+// The desktop computes those hashes separately after releasing the database.
+pub(crate) fn document_rows(connection: &Connection) -> Result<Vec<Document>, String> {
+    let mut statement = connection.prepare(&format!("SELECT {DOCUMENT_COLUMNS} FROM documents ORDER BY kind, directory_id, sort_order, id")).map_err(|error| error.to_string())?;
+    let rows = statement.query_map([], document_row).map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
 #[tauri::command(async)]
 pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
-    let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
-    let connection = open_database(&project_id)?;
-    let mut statement = connection.prepare(&format!("SELECT {DOCUMENT_COLUMNS} FROM documents ORDER BY kind, directory_id, sort_order, id")).map_err(|error| error.to_string())?;
-    let mut documents = statement.query_map([], document_row)
-        .map_err(|error| error.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-    drop(statement);
-    drop(connection);
-    drop(_data_guard);
+    let mut documents = {
+        let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
+        document_rows(&open_database(&project_id)?)?
+    };
+    fill_revisions(&mut documents);
+    Ok(documents)
+}
+
+pub(crate) fn fill_revisions(documents: &mut [Document]) {
     // Revision calculation operates exclusively on the copied rows. Don't
     // block saves or other project reads while normalizing long documents.
     let hash_rows = |rows: &mut [Document]| {
@@ -641,11 +651,10 @@ pub fn list_documents(project_id: String) -> Result<Vec<Document>, String> {
         std::thread::scope(|scope| {
             for batch in documents.chunks_mut(size) { scope.spawn(move || hash_rows(batch)); }
         });
-    } else { hash_rows(&mut documents); }
-    Ok(documents)
+    } else { hash_rows(documents); }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_directories(project_id: String) -> Result<Vec<Directory>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
@@ -702,7 +711,7 @@ pub fn delete_directory(project_id: String, directory_id: String, expected_title
 #[cfg(test)]
 pub fn create_document(project_id:String,title:String,kind:String,directory_id:Option<String>)->Result<Document,String>{
     let profile=(kind=="setting").then(||serde_json::from_str(r#"{"base":"general","summary":"测试资料"}"#).unwrap());
-    create_document_with_profile(project_id,title,kind,directory_id,profile,None,None)
+    create_document_with_profile(project_id,title,kind,directory_id,profile,None,None).map(|saved|saved.document)
 }
 fn check_setting_cover(project_id: &str, profile: Option<&crate::setting::Profile>, previous: Option<&crate::setting::Profile>) -> Result<(), String> {
     if let Some(id) = profile.and_then(|p| p.cover_asset_id.as_deref()) {
@@ -716,15 +725,16 @@ fn check_setting_cover(project_id: &str, profile: Option<&crate::setting::Profil
     Ok(())
 }
 #[tauri::command(async)]
-pub fn create_document_with_profile(project_id: String, title: String, kind: String, directory_id: Option<String>, setting:Option<crate::setting::Profile>, type_color: Option<String>, initial_content: Option<String>) -> Result<Document, String> {
+pub fn create_document_with_profile(project_id: String, title: String, kind: String, directory_id: Option<String>, setting:Option<crate::setting::Profile>, type_color: Option<String>, initial_content: Option<String>) -> Result<mutations::SavedDocument, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     if !["setting", "body", "note", "flag"].contains(&kind.as_str()) { return Err("Invalid document kind".into()); }
     let mut db = open_database(&project_id)?;
     let connection = db.transaction().map_err(|e|e.to_string())?;
-    let mut document=Document { id:Uuid::new_v4().to_string(), icon:default_icon(&kind).into(), icon_color:"#d7d4dc".into(), title, kind, directory_id, setting, content:initial_content.unwrap_or_default(), ..Default::default() };
+    let mut document=Document { id:Uuid::new_v4().to_string(), icon:default_icon(&kind,setting.as_ref().map(|s|s.base.as_str())).into(), icon_color:crate::icons::default_color().into(), title, kind, directory_id, setting, content:initial_content.unwrap_or_default(), ..Default::default() };
     insert_document(&connection,&project_id,&mut document,type_color)?;
+    let auto_links = crate::auto_references::backfill::apply(&connection, &document, None, None)?;
     connection.commit().map_err(|e|e.to_string())?;
-    Ok(document)
+    Ok(mutations::SavedDocument { document, auto_links, renamed_links: Vec::new() })
 }
 
 fn insert_document(connection:&Connection, project_id:&str, document:&mut Document, type_color:Option<String>) -> Result<(),String> {
@@ -799,7 +809,7 @@ fn write_document(project_id: String, mut document: Document, type_color: Option
         // Changing only the shared palette should not change the document's modification time.
         if crate::document_service::revision(&document) == document.revision {
             connection.commit().map_err(|e| e.to_string())?;
-            return Ok(mutations::SavedDocument { document: Document { revision: document.revision, ..previous }, renamed_links: Vec::new() });
+            return Ok(mutations::SavedDocument { document: Document { revision: document.revision, ..previous }, renamed_links: Vec::new(), auto_links: None });
         }
     }
     // Assets are retained for conflict history and the sync outbox. No need
@@ -811,8 +821,9 @@ fn write_document(project_id: String, mut document: Document, type_color: Option
     } else { Vec::new() };
     let mut updated = connection.query_row(&select, [&document.id], document_row).map_err(|error| error.to_string())?;
     updated.revision = crate::document_service::revision(&updated);
+    let auto_links = crate::auto_references::backfill::apply(&connection, &updated, Some(&previous), None)?;
     connection.commit().map_err(|e|e.to_string())?;
-    Ok(mutations::SavedDocument { document: updated, renamed_links })
+    Ok(mutations::SavedDocument { document: updated, renamed_links, auto_links })
 }
 
 #[tauri::command(async)]
@@ -839,7 +850,7 @@ pub fn sync_document_references(project_id: String, source_document_id: String, 
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_backlinks(project_id: String, target_document_id: String) -> Result<Vec<Backlink>, String> {
     let _data_guard = crate::cloud_sync::DATA_LOCK.lock();
     let connection = open_database(&project_id)?;
@@ -913,9 +924,9 @@ mod tests {
         assert_eq!(normalized_document_title("  第一章  ").unwrap(), "第一章");
         assert!(normalized_document_title("   ").is_err());
         assert!(normalized_document_title("一".repeat(MAX_DOCUMENT_TITLE_LENGTH + 1).as_str()).is_err());
-        assert_eq!(default_icon("setting"), "notebook-pen");
-        assert_eq!(default_icon("body"), "file-text");
-        assert_eq!(default_icon("flag"), "flag");
+        assert_eq!(default_icon("setting",None), "notebook-pen");
+        assert_eq!(default_icon("body",None), "file-text");
+        assert_eq!(default_icon("flag",None), "flag");
     }
 
     #[test]
@@ -1061,6 +1072,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone for million-character desktop and MCP timings"]
+    fn long_manuscript() {
+        let root = std::env::temp_dir().join(format!("loreweave-long-{}", Uuid::new_v4()));
+        TEST_PROJECTS_ROOT.set(root.clone()).expect("run this test separately");
+        crate::auto_references::backfill::tests::long_manuscript();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn project_document_reference_image_and_backup_flow_round_trips() {
         let root = std::env::temp_dir().join(format!("loreweave-test-{}", Uuid::new_v4()));
         let _ = fs::remove_dir_all(&root);
@@ -1073,7 +1093,8 @@ mod tests {
         let profile = serde_json::from_value(serde_json::json!({
             "base":"concept", "custom":"纪年", "summary":"世界历法"
         })).unwrap();
-        let mut setting = create_document_with_profile(project.id.clone(), "世界观".into(), "setting".into(), None, Some(profile), Some("orange".into()), None).unwrap();
+        let mut setting = create_document_with_profile(project.id.clone(), "世界观".into(), "setting".into(), None, Some(profile), Some("orange".into()), None).unwrap().document;
+        assert_eq!(setting.icon, "lightbulb");
         // Fail after the draft's INSERT but before the reference index is written.
         let db = open_database(&project.id).unwrap();
         let draft = serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[
@@ -1086,7 +1107,7 @@ mod tests {
         assert_eq!(list_documents(project.id.clone()).unwrap().len(), 1);
         db.execute_batch("DROP TRIGGER fail_copy").unwrap();
         drop(db);
-        let created = copy().unwrap();
+        let created = copy().unwrap().document;
         let stored = read_project_document(project.id.clone(), created.id.clone()).unwrap().unwrap();
         assert_eq!(stored.content, draft);
         assert_eq!(stored.revision, created.revision);
@@ -1182,6 +1203,7 @@ mod tests {
         check_concurrent_image_imports();
         recovery::exercise(&root);
         crate::cloud_sync::exercise_local_replica();
+        crate::auto_references::backfill::tests::exercise_desktop();
         crate::mcp_service::exercise_mcp();
         mcp_baseline::check_example_reads();
         crate::mcp_service::review_cache::clear();

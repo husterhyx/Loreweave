@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke, type ProjectDocument } from "../lib/project-api";
 import { documentPreviewPayload } from "../lib/content-utils";
-import { phaseName, planTitle, readPlans, type Phase } from "../lib/flagPlans";
+import { isStage, phaseName, planTitle, readPlans, type Phase } from "../lib/flagPlans";
 import { HoverCard } from "./HoverCard";
 import "../styles/flag-plans.css";
 
@@ -18,6 +18,7 @@ type Marker = {
   planId?: string;
   phase: Phase;
   stage: boolean;
+  stageExplicit?: boolean;
   title?: string;
 };
 export function flagMarker(el: HTMLElement): Marker {
@@ -29,6 +30,7 @@ export function flagMarker(el: HTMLElement): Marker {
     tokenId: data.flagTokenId,
     planId: data.planId,
     stage: data.stage === "true",
+    stageExplicit: data.stageExplicit === "true",
   };
 }
 
@@ -106,7 +108,7 @@ export function FlagHoverCard({
 }) {
   const plans = useMemo(() => readPlans(book?.content ?? ""), [book?.content]);
   const plan = plans.find((p) => p.id === marker.planId);
-  const phase = phaseName({ phase: marker.phase, stage: marker.stage || plan?.stage });
+  const phase = phaseName({ phase: marker.phase, stage: isStage(marker, plan) });
   const fallback = useMemo(
     () => (!marker.planId && book ? documentPreviewPayload(book.content, context?.previewLimit).text : ""),
     [book?.content, context?.previewLimit, marker.planId],

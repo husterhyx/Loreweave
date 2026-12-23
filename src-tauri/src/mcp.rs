@@ -415,12 +415,17 @@ impl ServerHandler for McpServer {
             }
             let app = self.app.clone();
             tokio::task::spawn_blocking(move || {
-                let r = crate::mcp_service::execute(&name, &args);
-                if r.is_ok() && crate::mcp_service::is_write(&name) {
+                let mut delta = None;
+                let r = crate::mcp_service::execute_with_delta(&name, &args, &mut delta);
+                if r.is_ok() && crate::mcp_service::is_write(&name) && !(name=="update_document_icons" && args["preview"]==true) {
                     if let Some(app) = app {
                         let _ = app.emit(
                             "loreweave-mcp-changed",
-                            json!({"projectId":args["projectId"],"timelineOnly":matches!(name.as_str(),"propose_events"|"manage_branches"|"manage_timeline"|"propose_relations") || (name=="propose_time_anchors" && r.as_ref().is_ok_and(|v|v["time"]["status"]=="candidate")),"memoryOnly":name == "propose_memory","reviewOnly":name == "submit_review"}),
+                            json!({"projectId":args["projectId"],
+                                "delta":delta,
+                                "autoLinks":r.as_ref().ok().and_then(|v|v.get("autoLinks")),
+                                "undoneAutoLinks":r.as_ref().ok().and_then(|v|v.get("undoneAutoLinks")),
+                                "timelineOnly":matches!(name.as_str(),"propose_events"|"manage_branches"|"manage_timeline"|"propose_relations") || (name=="propose_time_anchors" && r.as_ref().is_ok_and(|v|v["time"]["status"]=="candidate")),"memoryOnly":name == "propose_memory","reviewOnly":name == "submit_review"}),
                         );
                     }
                 }
@@ -438,8 +443,10 @@ impl ServerHandler for McpServer {
     }
 }
 #[tauri::command]
-pub fn mcp_history() -> Result<Value, String> {
-    crate::mcp_service::history(None)
+pub async fn mcp_history(project_id: Option<String>, action: Option<String>, offset: Option<usize>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || crate::mcp_service::history::page(
+        project_id.as_deref(), action.as_deref(), offset.unwrap_or(0), 20, true
+    )).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 pub fn mcp_restore(
@@ -565,9 +572,40 @@ pub fn exercise_http(project_id: &str) {
         let tools:Value=send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).send().await.unwrap().json().await.unwrap();let advertised=tools["result"]["tools"].as_array().unwrap();
         let status = mcp_status().unwrap();
         assert_eq!(info["result"]["serverInfo"]["version"], status["serverVersion"]);
-        assert_eq!(advertised.len(), 44);
+        assert_eq!(advertised.len(), 46);
+        // Check the descriptions a client actually receives, including clients
+        // that only surface the top-level tool description to the model.
+        let tool = |name: &str| advertised.iter().find(|t| t["name"] == name).unwrap();
+        for name in ["insert_flag", "update_flag"] {
+            let description = tool(name)["description"].as_str().unwrap();
+            for hint in ["get_references", "each earlier setup", "setupIds", "stage=true", "partial", "full resolution", "separate markers"] {
+                assert!(description.contains(hint), "{name} missing {hint}");
+            }
+            let props = &tool(name)["inputSchema"]["properties"];
+            for field in ["planId", "setupIds", "stage"] {
+                assert!(props[field]["description"].is_string(), "{name}.{field}");
+            }
+            assert_eq!(props["stage"]["type"], json!(["boolean", "null"]));
+            assert_eq!(props["setupIds"]["type"], json!(["array", "null"]));
+        }
+        for name in ["create_document", "edit_document"] {
+            assert!(tool(name)["description"].as_str().unwrap().contains("flagPlan"));
+        }
+        for name in ["create_document", "update_document"] {
+            let description = tool(name)["description"].as_str().unwrap();
+            for hint in ["showOnHover", "1-3", "Max 4", "spoilers", "author's choices"] {
+                assert!(description.contains(hint), "{name} missing {hint}");
+            }
+            let attrs = &tool(name)["inputSchema"]["properties"]["setting"]["properties"]["attributes"];
+            assert_eq!(attrs["items"]["properties"]["showOnHover"]["type"], "boolean");
+        }
+        assert!(tool("read_document")["description"].as_str().unwrap().contains("showOnHover"));
+        assert_eq!(tool("update_document")["inputSchema"]["properties"]["hoverAttributes"]["items"]["required"],
+            json!(["key", "showOnHover"]));
+        let references = tool("get_references")["description"].as_str().unwrap();
+        assert!(references.contains("includePlans") && references.contains("includeExcerpts"));
         assert_eq!(status["tools"], json!(advertised.iter().map(|t| &t["name"]).collect::<Vec<_>>()));
-        for name in ["list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory","list_reviews","get_review_context","submit_review","list_events","get_timeline","propose_events","propose_time_anchors","manage_timeline","get_relations","propose_relations","get_branches","manage_branches"] {
+        for name in ["list_icons","update_document_icons","list_projects","get_project","list_documents","list_directories","read_document","search_documents","get_references","create_project","rename_project","delete_project","create_directory","rename_directory","delete_directory","reorder_directories","create_document","update_document","edit_document","move_document","delete_document","reorder_documents","insert_reference","remove_reference","insert_flag","update_flag","remove_flag","list_recovery","restore_operation","read_documents","get_changes","get_context","list_memories","propose_memory","list_reviews","get_review_context","submit_review","list_events","get_timeline","propose_events","propose_time_anchors","manage_timeline","get_relations","propose_relations","get_branches","manage_branches"] {
             let tool=advertised.iter().find(|t| t["name"]==name).expect(name);
             assert_eq!(tool["annotations"]["readOnlyHint"],!crate::mcp_service::is_write(name));
         }
@@ -612,6 +650,7 @@ pub fn exercise_http(project_id: &str) {
         assert_ne!(updated["result"]["isError"],true,"{updated}");
         let marked_doc:Value=serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         let updated_doc;
+        let hover_patch;
         // Check a real Streamable HTTP round trip, including a later-page edit.
         {
             macro_rules! read_tool {
@@ -673,8 +712,26 @@ pub fn exercise_http(project_id: &str) {
             query["offset"]=json!(18);
             let end=read_tool!("get_references",query);
             assert_eq!(end["items"][0]["setupIds"],json!(["key"]));
-            let change=read_tool!("update_flag",json!({"documentId":chapter["documentId"],"projectId":project_id,
+            // Keep the binding while overriding its degree, then reset to the plan over HTTP.
+            assert_eq!(end["items"][0]["stage"],false);
+            let mut degree=json!({"documentId":chapter["documentId"],"projectId":project_id,
                 "expectedRevision":pay["document"]["revision"],"operationId":uuid::Uuid::new_v4().to_string(),
+                "tokenId":pay["tokenId"],"stage":true});
+            let partial=read_tool!("update_flag",degree.clone());
+            let last=json!({"projectId":project_id,"documentId":fid,"flagReport":true,"choices":{"guest":"yes"},"offset":18});
+            let staged=read_tool!("get_references",last.clone());
+            assert_eq!(staged["items"][0]["stage"],true);
+            assert_eq!(staged["pending"],1);
+            degree["expectedRevision"]=partial["document"]["revision"].clone();
+            degree["operationId"]=json!(uuid::Uuid::new_v4().to_string());
+            degree["stage"]=Value::Null;
+            let reset=read_tool!("update_flag",degree);
+            let inherited=read_tool!("get_references",last);
+            assert_eq!(inherited["items"][0]["stage"],false);
+            assert_eq!(inherited["resolved"],1);
+            assert_eq!(inherited["items"][0]["setupIds"],json!(["key"]));
+            let change=read_tool!("update_flag",json!({"documentId":chapter["documentId"],"projectId":project_id,
+                "expectedRevision":reset["document"]["revision"],"operationId":uuid::Uuid::new_v4().to_string(),
                 "tokenId":pay["tokenId"],"planId":null,"stage":true,"setupIds":["key"]}));
             assert_ne!(change["document"]["revision"],pay["document"]["revision"]);
             let check=json!({"projectId":project_id,"documentId":fid,"flagReport":true,"choices":{"guest":"yes"},"maxTokens":500});
@@ -718,8 +775,111 @@ pub fn exercise_http(project_id: &str) {
             review["changedOnly"]=json!(true);
             assert_eq!(read_tool!("get_review_context",review)["total"],1);
 
+            let current = read_tool!("get_project", json!({"projectId":project_id}));
+            let keeper = read_tool!("create_document", json!({
+                "projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),
+                "expectedRevision":current["revision"],"kind":"setting","title":"旅店守夜人",
+                "setting":{"base":"character","summary":"负责夜间值守",
+                "aliases":[{"name":"夜巡老周","auto":true},{"name":"老伯"}],"attributes":[
+                    {"key":"所属","value":"石桥旅店","showOnHover":true},
+                    {"key":"随身物","value":"旧钥匙"},{"key":"秘密","value":"钥匙有两把"}
+                ]}
+            }));
+            let query = json!({"projectId":project_id,"documentId":keeper["documentId"],"mode":"setting"});
+            let before = read_tool!("read_document", query.clone());
+            assert_eq!(before["setting"]["attributes"][0]["showOnHover"], true);
+            assert_eq!(before["setting"]["attributes"][1]["showOnHover"], false);
+            let patch = json!({
+                "projectId":project_id,"documentId":keeper["documentId"],"expectedRevision":before["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"hoverAttributes":[{"key":"随身物","showOnHover":true}]
+            });
+            let changed = read_tool!("update_document", patch.clone());
+            assert_eq!(read_tool!("update_document", patch), changed);
+            let after = read_tool!("read_document", query);
+            assert_eq!(after["revision"], changed["document"]["revision"]);
+            let mut expected = before["setting"].clone();
+            expected["attributes"][1]["showOnHover"] = json!(true);
+            assert_eq!(after["setting"], expected);
+            // The HTTP client sees automatic references immediately, even without an editor.
+            let paragraph = |text: &str| json!({"type":"paragraph","content":[{"type":"text","text":text}]});
+            let night = read_tool!("create_document",json!({
+                "projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),
+                "expectedRevision":changed["projectRevision"],"title":"守夜记录","kind":"body",
+                "content":{"type":"doc","content":[paragraph("旅店守夜人敲了门。")]}
+            }));
+            let query = json!({"projectId":project_id,"documentId":night["documentId"]});
+            let initial = read_tool!("read_document", query.clone());
+            assert_eq!(initial["items"][0]["content"][0]["marks"][0]["attrs"]["targetId"], keeper["documentId"]);
+            let append = read_tool!("edit_document",json!({
+                "projectId":project_id,"documentId":night["documentId"],"expectedRevision":initial["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),
+                "edits":[{"index":1,"deleteCount":0,"blocks":[paragraph("老伯说。"),paragraph("夜巡老周到了。"),paragraph("旅店守夜人"),paragraph("林舟又叫小木舟。")]}]
+            }));
+            let saved = read_tool!("read_document", query.clone());
+            assert_eq!(saved["revision"], append["document"]["revision"]);
+            assert_eq!(saved["items"][0], initial["items"][0]);
+            assert_eq!(saved["items"][1], paragraph("老伯说。"));
+            for i in [2,3] {
+                assert_eq!(saved["items"][i]["content"][0]["marks"][0]["attrs"]["targetId"], keeper["documentId"]);
+            }
+            assert_eq!(read_tool!("get_references",query.clone())["outgoing"],json!([keeper["documentId"]]));
+            // A setting created *after* the chapter must also update the stored text and index.
+            let late = read_tool!("create_document",json!({
+                "projectId":project_id,"operationId":uuid::Uuid::new_v4().to_string(),
+                "expectedRevision":append["projectRevision"],"kind":"setting","title":"林舟",
+                "setting":{"base":"character","summary":"旅人"}
+            }));
+            assert_eq!(late["autoLinks"]["occurrences"],1);
+            assert_eq!(late["autoLinks"]["documentCount"],1);
+            let fresh = crate::mcp_service::desktop::read_changed_documents(project_id.into(),vec![
+                night["documentId"].as_str().unwrap().to_string(),"missing".into()
+            ]).unwrap();
+            assert_eq!(fresh.len(),1);
+            let plan = crate::auto_references::backfill::setting_link_rebase(
+                project_id.into(), fresh[0].id.clone(), saved["revision"].as_str().unwrap().into()
+            ).unwrap().unwrap();
+            assert_eq!(json!(plan)["revision"],fresh[0].revision);
+            assert!(crate::mcp_service::desktop::before_link_revision(
+                project_id, &fresh[0].id, late["operationId"].as_str().unwrap(), "expired-batch"
+            ).unwrap().is_none());
+            assert!(late["autoLinks"].get("updates").is_none());
+            let first = read_tool!("read_document",query.clone());
+            assert_ne!(first["revision"], saved["revision"]);
+            assert_eq!(first["items"][4]["content"][0]["marks"][0]["attrs"]["targetId"],late["documentId"]);
+            assert_eq!(read_tool!("get_references",query.clone())["outgoing"].as_array().unwrap().len(),2);
+            let alias = read_tool!("update_document",json!({
+                "projectId":project_id,"documentId":late["documentId"],"expectedRevision":late["document"]["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),
+                "setting":{"base":"character","summary":"旅人","aliases":[{"name":"小木舟","auto":true}]}
+            }));
+            assert_eq!(alias["autoLinks"]["occurrences"],1);
+            let linked = read_tool!("read_document",query.clone());
+            assert_eq!(linked["items"][4]["content"][2]["marks"][0]["attrs"]["targetId"],late["documentId"]);
+            let undo = read_tool!("update_document",json!({
+                "projectId":project_id,"documentId":late["documentId"],"expectedRevision":alias["document"]["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"undoAutoLinks":alias["autoLinks"]["batchId"]
+            }));
+            assert_eq!(undo["undoneAutoLinks"],alias["autoLinks"]["batchId"]);
+            let reverted = read_tool!("read_document",query.clone());
+            assert_eq!(reverted["items"][4]["content"][0],first["items"][4]["content"][0]);
+            assert_eq!(reverted["items"][4]["content"][2]["marks"][0]["type"],"ignoreReference");
+            read_tool!("delete_document",json!({
+                "projectId":project_id,"documentId":late["documentId"],"expectedRevision":undo["document"]["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string()
+            }));
+            let unlinked = read_tool!("read_document",query.clone());
+            assert_eq!(unlinked["items"][4]["content"][0]["text"],"林舟");
+            assert!(unlinked["items"][4]["content"][0]["marks"][0].is_null());
+            assert_eq!(read_tool!("get_references",query)["outgoing"],json!([keeper["documentId"]]));
+            hover_patch = json!({
+                "projectId":project_id,"documentId":keeper["documentId"],"expectedRevision":after["revision"],
+                "operationId":uuid::Uuid::new_v4().to_string(),"hoverAttributes":[{"key":"所属","showOnHover":false}]
+            });
         }
         runtime().lock().settings.projects.insert(project_id.into(),"read".into());
+        let denied: Value = call("update_document", hover_patch).send().await.unwrap().json().await.unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(denied["result"]["content"][0]["text"].as_str().unwrap().contains("PERMISSION_DENIED"));
         for (answer,visible,hidden) in [("yes","请进","请回"),("no","请回","请进")] {
             let page: Value=call("get_branches",json!({"projectId":project_id,
                 "choices":{"guest":answer},"maxTokens":500,

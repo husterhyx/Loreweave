@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, BookMarked, Check, FileText, History, Inbox, Plus, RefreshCw, Search, Settings2, X } from "lucide-react";
 import { autoAcceptKinds, kinds, libraryApi, projectTypes, statuses, validProfile, type Kind, type Library, type LibraryAction, type Memory, type Profile } from "../lib/memory";
 import { plainText } from "../lib/reviews";
@@ -21,7 +21,8 @@ export type LibraryTab = "all" | "current" | "pending" | "history" | "batch" | "
 export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: string; reviewMemoryId?: string };
 type Props = {
   projectId: string; projectName: string; documents: ProjectDocument[]; activeId: string | null;
-  request: LibraryRequest; onClose: () => void; onSaved: () => void;
+  request: LibraryRequest; onClose: () => void; onSaved: (entries: Memory[]) => void;
+  onAlreadyReviewed?: (entries: Memory[]) => void;
   onEvent?: (m:Memory)=>void;
   onSource: (id: string, excerpt?: string) => void;
 };
@@ -31,7 +32,7 @@ const tabs = [
 ] as const;
 const stale = (m: Memory) => m.sourceState === "stale" || m.sourceState === "missing";
 
-export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onSource, onEvent }: Props) {
+export default function MemoryCenter({ projectId, projectName, documents, activeId, request, onClose, onSaved, onAlreadyReviewed, onSource, onEvent }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
   const focusId = request.reviewMemoryId;
   const [library, setLibrary] = useState<Library>();
@@ -62,16 +63,22 @@ export default function MemoryCenter({ projectId, projectName, documents, active
   }).filter(m => (!filter || m.kind === filter) && [m.event?.title??"",m.text, ...m.tags, findDoc(m.documentId)?.title ?? ""]
     .some(s => s.toLowerCase().includes(query.trim().toLowerCase()))).sort((a,b) => b.updatedAt - a.updatedAt);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = modal.current!;
     node.showModal();
+    return () => node.close();
+  }, []);
+  useEffect(() => {
     let disposed = false;
     void libraryApi.load(projectId).then(data => {
       if (disposed) return;
       setLibrary(data); setProfile(data.profile);
       if (focusId) {
         const m = data.entries.find(entry => entry.id === focusId && entry.status === "confirmed");
-        if (!m || !stale(m)) setNotice("这条记忆已更新，无需复核。");
+        if (!m || !stale(m)) {
+          if (onAlreadyReviewed) onAlreadyReviewed(data.entries);
+          else setNotice("这条记忆已更新，无需复核。");
+        }
         else if (!m.event) edit(m);
       }
     }, e => { if (!disposed) setError(String(e)); });
@@ -79,8 +86,8 @@ export default function MemoryCenter({ projectId, projectName, documents, active
       if ((event as CustomEvent<string>).detail === projectId) setNotice("AI 已提交新资料，请点击右上角刷新。");
     }
     window.addEventListener("loreweave-memory-changed", changed);
-    return () => { disposed = true; node.close(); window.removeEventListener("loreweave-memory-changed", changed); };
-  }, [projectId]);
+    return () => { disposed = true; window.removeEventListener("loreweave-memory-changed", changed); };
+  }, [projectId, focusId]);
 
   function switchTab(next: LibraryTab) {
     setEditing(null); setPendingDelete(undefined); setTab(next); setQuery(""); setFilter("");
@@ -96,7 +103,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
       if (action) {
         setEditing(null); setPendingDelete(undefined);
         if (action.type === "add") switchTab(tab === "current" && source === activeId ? "current" : "all");
-        setNotice("已保存到本机"); onSaved();
+        setNotice("已保存到本机"); onSaved(data.entries);
       } else {
         baseline.current = documents;
         setNotice("已重新读取项目资料");

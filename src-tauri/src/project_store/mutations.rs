@@ -142,6 +142,8 @@ pub struct SavedDocument {
     pub document: Document,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub renamed_links: Vec<RelatedEdit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_links: Option<crate::auto_references::backfill::Batch>,
 }
 
 pub(crate) fn rename_flag_links(
@@ -228,6 +230,9 @@ fn rewrite_references(
 ) -> Result<Vec<RelatedEdit>, String> {
     // Never rely on the backlink index to discover references. It may itself
     // be incomplete. Finish reading before updating the scanned table.
+    // Only deserialize potential matches. Include JSON escapes even if no
+    // literal ID was found (legacy IDs need not be UUIDs).
+    let ids = crate::auto_references::literal_filter(exclude.iter().map(String::as_str))?;
     let mut edits = Vec::new();
     {
         let mut q = tx.prepare("SELECT id, content FROM documents WHERE instr(content,'targetId') OR instr(content,'\\u') ORDER BY id").map_err(err)?;
@@ -237,11 +242,11 @@ fn rewrite_references(
             if exclude.contains(&id) {
                 continue;
             }
-            let raw: String = row.get(1).map_err(err)?;
-            if !raw.trim_start().starts_with('{') {
+            let raw = row.get_ref(1).map_err(err)?.as_str().map_err(|e| e.to_string())?;
+            if !raw.trim_start().starts_with('{') || !ids.is_match(raw) {
                 continue;
             }
-            let mut root: Value = serde_json::from_str(&raw)
+            let mut root: Value = serde_json::from_str(raw)
                 .map_err(|_| format!("文档 {id} 的富文本无法读取，已取消修改"))?;
             if transform(&mut root) {
                 edits.push((id, root.to_string()));

@@ -26,6 +26,14 @@ function show(request:LibraryRequest) {
     onClose={vi.fn()} onSource={source} onSaved={vi.fn()}/>);
 }
 
+it("refreshes the calling review when a source was already confirmed elsewhere", async () => {
+  const reconcile = vi.fn();
+  render(<MemoryCenter request={{ tab: "all", reviewMemoryId: "m" }} projectId="p" projectName="旅店"
+    documents={[doc]} activeId="d" onClose={vi.fn()} onSource={source} onSaved={vi.fn()}
+    onAlreadyReviewed={reconcile} />);
+  await waitFor(() => expect(reconcile).toHaveBeenCalledWith(data.entries));
+  expect(libraryApi.save).not.toHaveBeenCalled();
+});
 it("checks all three auxiliary types on new projects and lets authors opt out", async () => {
   data.profile = newProjectProfile;
   show({ tab: "profile" });

@@ -1,0 +1,22 @@
+.app-notification.setting-link-notice {
+  top: auto;
+  bottom: 24px;
+  width: max-content;
+  max-width: min(88vw, 640px);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  line-height: 1.65;
+}
+.setting-link-notice span { overflow-wrap: anywhere; }
+.setting-link-notice button {
+  flex: none;
+  padding: 4px 8px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  font: inherit;
+}
+.setting-link-notice button:last-child { font-size: 18px; padding: 0 4px; border-color: transparent; }
+.setting-link-notice button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }

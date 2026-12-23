@@ -16,7 +16,12 @@ pub(super) fn exercise(id: &str, operation: &impl Fn(&str, Value) -> Value) {
     };
     assert_eq!(read()["hasCover"], false);
     let mut desktop_doc = document(id, doc.as_str().unwrap()).unwrap();
-    let image = store::import_image_bytes(id.into(), include_bytes!("../../icons/64x64.png").to_vec(), "png".into()).unwrap();
+    let image = store::import_image_bytes(
+        id.into(),
+        include_bytes!("../../icons/64x64.png").to_vec(),
+        "png".into(),
+    )
+    .unwrap();
     let profile = desktop_doc.setting.as_mut().unwrap();
     profile.cover_asset_id = Some(image.id.clone());
     profile.attributes[0].show_on_hover = true;
@@ -24,7 +29,7 @@ pub(super) fn exercise(id: &str, operation: &impl Fn(&str, Value) -> Value) {
     let first = read();
     assert_eq!(first["hasCover"], true);
     assert!(!first.to_string().contains(&image.id));
-    assert!(!first.to_string().contains("showOnHover"));
+    assert_eq!(first["setting"]["attributes"][0]["showOnHover"], true);
     assert!(!first.to_string().contains("teal"));
     assert_eq!(first["setting"]["aliases"][1]["auto"], false);
     assert!(first.get("text").is_none());
@@ -83,7 +88,30 @@ pub(super) fn exercise(id: &str, operation: &impl Fn(&str, Value) -> Value) {
         crate::setting::list_setting_type_colors(id.into()).unwrap()["神明"],
         "teal"
     );
+    // A checkbox-only edit must keep the private cover, aliases, body and other metadata.
+    let before = document(id, doc.as_str().unwrap()).unwrap();
+    let unchecked = operation(
+        "update_document",
+        json!({
+            "documentId":doc,"hoverAttributes":[{"key":"职业","showOnHover":false}]
+        }),
+    );
+    let mut expected = first["setting"].clone();
+    expected["attributes"][0]["showOnHover"] = json!(false);
+    assert_eq!(read()["setting"], expected);
+    let after = document(id, doc.as_str().unwrap()).unwrap();
+    assert_eq!(before.content, after.content);
+    assert_eq!(before.icon, after.icon);
+    assert_eq!(before.icon_color, after.icon_color);
+    assert_eq!(
+        after.setting.unwrap().cover_asset_id,
+        Some(image.id.clone())
+    );
+    assert_ne!(after.revision, before.revision);
+    restore_from_ui(unchecked["operationId"].as_str().unwrap(), false).unwrap();
+    assert_eq!(read()["setting"], first["setting"]);
     exercise_discovery(id, operation);
+    exercise_hover(id, operation);
     operation("delete_document", json!({"documentId":doc}));
 }
 
@@ -155,19 +183,108 @@ fn exercise_discovery(id: &str, operation: &impl Fn(&str, Value) -> Value) {
     operation("delete_document", json!({"documentId":doc}));
 }
 
+fn exercise_hover(id: &str, operation: &impl Fn(&str, Value) -> Value) {
+    let attrs: Vec<_> = (0..5)
+        .map(|i| {
+            json!({
+                "key":i.to_string(),"value":"资料","showOnHover":i<4
+            })
+        })
+        .collect();
+    let profile = json!({"base":"place","summary":"港口","attributes":attrs});
+    let doc = operation(
+        "create_document",
+        json!({
+            "kind":"setting","title":"悬浮测试","setting":profile
+        }),
+    )["documentId"]
+        .clone();
+    let read = || {
+        execute(
+            "read_document",
+            &json!({
+                "projectId":id,"documentId":doc,"mode":"setting"
+            }),
+        )
+        .unwrap()
+    };
+    let first = read();
+    assert_eq!(first["setting"]["attributes"], profile["attributes"]);
+    let submit = |mut params: Value| {
+        params["projectId"] = json!(id);
+        params["documentId"] = doc.clone();
+        params["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        params["expectedRevision"] = first["revision"].clone();
+        execute("update_document", &params)
+    };
+    let off = json!({"key":"0","showOnHover":false});
+    let on = json!({"key":"4","showOnHover":true});
+    for bad in [
+        json!({"hoverAttributes":[]}),
+        json!({"hoverAttributes":[on]}),
+        json!({"hoverAttributes":[off,off]}),
+        json!({"hoverAttributes":[off,{"key":"missing","showOnHover":true}]}),
+        json!({"hoverAttributes":[{"key":"0"}]}),
+        json!({"hoverAttributes":[{"key":"0","showOnHover":"false"}]}),
+        json!({"hoverAttributes":[{"key":"0","showOnHover":false,"value":"误改"}]}),
+        json!({"setting":profile,"hoverAttributes":[off]}),
+    ] {
+        assert!(submit(bad).unwrap_err().starts_with("INVALID_ARGUMENT:"));
+    }
+    assert_eq!(read(), first);
+    // Adding before removing is valid if the final selection fits.
+    submit(json!({"hoverAttributes":[on,off]})).unwrap();
+    let mut expected = Value::Array(attrs);
+    expected[0]["showOnHover"] = json!(false);
+    expected[4]["showOnHover"] = json!(true);
+    assert_eq!(read()["setting"]["attributes"], expected);
+    assert!(submit(json!({"hoverAttributes":[off]}))
+        .unwrap_err()
+        .starts_with("VERSION_CONFLICT:"));
+    operation("delete_document", json!({"documentId":doc}));
+}
+
 #[test]
-fn desktop_only_display_fields_do_not_change_old_json_or_accept_mcp_overrides() {
+fn hover_preserves_legacy_storage_and_explicit_choices_by_key_but_never_exposes_cover() {
     use crate::setting::Profile;
     let legacy = json!({"base":"general","custom":"","summary":"简介","aliases":[],"attributes":[{"key":"属性","value":"值"}]});
     let p = Profile::from_mcp(&legacy, None).unwrap();
     assert_eq!(json!(p), legacy);
-    assert_eq!(p.for_mcp(), legacy);
+    assert_eq!(p.for_mcp()["attributes"][0]["showOnHover"], false);
     let mut injected = legacy.clone();
     injected["coverAssetId"] = json!("a");
     assert!(Profile::from_mcp(&injected, None).is_err());
-    let mut injected = legacy;
-    injected["attributes"][0]["showOnHover"] = json!(true);
-    assert!(Profile::from_mcp(&injected, None).is_err());
+
+    let mut old = Profile::from_mcp(
+        &json!({"base":"general","summary":"简介","attributes":[
+            {"key":"甲","value":"1","showOnHover":true},{"key":"乙","value":"2","showOnHover":true}
+        ]}),
+        None,
+    )
+    .unwrap();
+    old.cover_asset_id = Some("private".into());
+    let updated = Profile::from_mcp(
+        &json!({"base":"general","summary":"简介","attributes":[
+            {"key":"乙","value":"新值"},{"key":"甲","value":"1","showOnHover":false},
+            {"key":"丙","value":"3","showOnHover":true},{"key":"丁","value":"4"}
+        ]}),
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(
+        updated
+            .attributes
+            .iter()
+            .map(|a| a.show_on_hover)
+            .collect::<Vec<_>>(),
+        [true, false, true, false]
+    );
+    assert_eq!(updated.cover_asset_id, old.cover_asset_id);
+    assert!(updated.for_mcp().get("coverAssetId").is_none());
+    assert_eq!(
+        Profile::from_mcp(&updated.for_mcp(), Some(&updated)).unwrap(),
+        updated
+    );
 }
 
 #[test]

@@ -330,7 +330,7 @@ pub(super) fn render(
                         let mut marker = json!({"block":index,"targetId":id,
                             "phase":a["phase"].as_str().unwrap_or("setup"),"tokenId":a["tokenId"]});
                         if mode == RenderMode::Semantic {
-                            for key in ["planId", "setupIds", "stage"] {
+                            for key in ["planId", "setupIds", "stage", "stageExplicit"] {
                                 if !a[key].is_null() {
                                     marker[key] = a[key].clone();
                                 }

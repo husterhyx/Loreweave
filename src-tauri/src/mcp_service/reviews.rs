@@ -1203,7 +1203,7 @@ fn view(c: &Connection, b: &Board) -> Result<Value> {
     }
     Ok(json!({"threads":rows,"checked":b.checks.len(),"auditRevision":doc::hash(&json!(b.audit))}))
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn project_reviews(project_id: String) -> Result<Value> {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
     let c = store::open_database(&project_id)?;

@@ -1,8 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Download, RotateCw, ShieldCheck } from "lucide-react";
 import "../styles/app-update.css";
+
+const ReleaseNotes = lazy(() => import("./ReleaseNotes"));
+
+// Keep the update controls usable even if the renderer or the release body fails.
+class UpdateDescription extends Component<{ info: UpdateInfo; onError: (message: string) => void }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    const { info, onError } = this.props;
+    if (this.state.failed) return <p>{info.notes}</p>;
+    return <Suspense fallback={<p>正在加载更新说明…</p>}>
+      <ReleaseNotes notes={info.notes} version={info.version} onError={onError} />
+    </Suspense>;
+  }
+}
 
 export type UpdateInfo = { version: string; title: string; publishedAt: string; notes: string; inApp: boolean };
 type Progress = { stage: "downloading"; received: number; total: number | null } | { stage: "verifying" };
@@ -90,7 +105,9 @@ export function UpdateNotice({ info, date, transfer, prepare, install, close }: 
     <header><b id="update-title">发现新版本 {info.version}</b>
       <button aria-label="关闭更新" disabled={installing} onClick={close}>×</button></header>
     <p className="update-dialog-summary">{info.title}　·　{date}</p>
-    <div className="update-release-notes" tabIndex={0}>{info.notes}</div>
+    <div className="update-release-notes" role="region" aria-label="更新说明" tabIndex={0}>
+      <UpdateDescription key={info.version} info={info} onError={setError} />
+    </div>
     <div className="update-status" role="status">
       {!info.inApp ? <p>此版本需手动下载。请先保存作品并退出，再运行安装包。</p>
         : value.stage === "downloading" ? <>

@@ -472,7 +472,7 @@ pub fn promote_recovery_draft(
     expected_revision: String,
     plain: bool,
     profile: Option<PromotionSetting>,
-) -> Result<Document> {
+) -> Result<mutations::SavedDocument> {
     let _guard = DATA_LOCK.lock();
     let mut db = database(&project_id)?;
     let tx = db.transaction().map_err(err)?;
@@ -483,6 +483,7 @@ pub fn promote_recovery_draft(
         tx.execute("DELETE FROM recovery_drafts WHERE id=?1", [&document_id])
             .map_err(err)?;
     }
+    let auto_links = crate::auto_references::backfill::apply(&tx, &published, None, None)?;
     tx.commit().map_err(err)?;
-    Ok(published)
+    Ok(mutations::SavedDocument { document: published, auto_links, renamed_links: Vec::new() })
 }

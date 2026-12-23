@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Layers3, Pencil, Plus, X, SlidersHorizontal, Check } from "lucide-react";
-import { typePalette } from "../lib/settings";
+import TypePalette from "./ColorPalette";
 import {
   type Board,
   type Filters,
@@ -87,37 +87,15 @@ export function PlotManager({
               已有同名剧情线
             </small>
           )}
-          <div className="tl-pair">
-            <label>
-              分组
-              <input
-                list="pl-groups"
-                maxLength={48}
-                value={draft.group}
-                onChange={(e) => patch({ group: e.target.value })}
-                placeholder="如 支线剧情"
-              />
-            </label>
-            <datalist id="pl-groups">
-              {groups.filter(Boolean).map((s) => (
-                <option key={s} value={s} />
-              ))}
-            </datalist>
-            <label>
-              颜色
-              <select
-                value={draft.color}
-                data-type-color={draft.color}
-                onChange={(e) => patch({ color: e.target.value })}
-              >
-                {Object.entries(typePalette).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <label>
+            分组
+            <input list="pl-groups" maxLength={48} value={draft.group}
+              onChange={e => patch({ group: e.target.value })} placeholder="如 支线剧情" />
+          </label>
+          <datalist id="pl-groups">
+            {groups.filter(Boolean).map(s => <option key={s} value={s} />)}
+          </datalist>
+          <TypePalette label="剧情线颜色" value={draft.color} onChange={color => patch({ color })} />
           <label>
             简介
             <textarea

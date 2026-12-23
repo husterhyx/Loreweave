@@ -1,5 +1,8 @@
+use crate::auto_references;
 pub(crate) mod changes;
+pub(crate) mod desktop;
 mod reads;
+pub(crate) mod history;
 pub(crate) mod events;
 pub(crate) mod reviews;
 pub(crate) mod review_cache;
@@ -8,6 +11,7 @@ pub(crate) mod memory;
 use crate::{document_service as doc, project_store as store};
 use events::branches::passages::scenes;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 type Result<T> = std::result::Result<T, String>;
@@ -113,6 +117,7 @@ pub fn is_write(name: &str) -> bool {
         name,
         "list_projects"
             | "get_project"
+            | "list_icons"
             | "list_documents"
             | "list_directories"
             | "read_document"
@@ -138,6 +143,31 @@ pub fn tools() -> &'static [rmcp::model::Tool] {
 }
 
 fn build_tools() -> Vec<rmcp::model::Tool> {
+    // Keep the decision rule on the tools themselves. Some clients omit parameter descriptions.
+    const PAYOFF_GUIDE: &str = concat!(
+        "For payoffs, follow the author's intent. Read get_references(flagReport=true, includePlans=true, includeExcerpts=true) ",
+        "and the scene on the relevant route. Judge each earlier setup by what the reader learns here. ",
+        "Choose setupIds only for promises this scene advances or answers. A mention alone is insufficient. ",
+        "Never select all by default. Use stage=true for partial answers, false for full resolution. ",
+        "Split mixed outcomes into separate markers. Verify the effective bindings with get_references."
+    );
+    const HOVER_GUIDE: &str = concat!(
+        "For settings, choose showOnHover=true for 1-3 short, frequently needed attributes based on the story ",
+        "(e.g. role, affiliation, location or limits). Max 4 total, fewer or none if uncertain. ",
+        "Avoid spoilers, secrets, long text and summary repeats. Respect the author's choices. ",
+        "New setting names and newly enabled auto aliases also link earlier body chapters. ",
+        "Check autoLinks counts and reread affected chapters before editing."
+    );
+    const REFERENCE_GUIDE: &str = concat!(
+        "New and replaced blocks automatically link existing setting titles and auto aliases. ",
+        "Preserve documentReference, manualLink and ignoreReference marks when editing."
+    );
+    const PLAN_GUIDE: &str = concat!(
+        "In a Flag document, top-level flagPlan blocks set shared defaults. ",
+        "Match setupIds only to promises the planned reveal addresses. ",
+        "Use stage=true for a partial answer, false for full resolution. ",
+        "Use insert_flag or update_flag for individual occurrences."
+    );
     let definitions=[
         ("list_memories","Filter project memories; latest first, up to 10. Check status and sourceState.",vec!["projectId"]),
         ("get_review_context","Review queue by check (default consistency). documentId inherits the chapter route unless routeId/choices supplied. Optional excerpt or changedOnly. Project visibleOnly with routeId/choices limits chapters to preview. inspection=issues|coverage|flags or issueId gets local findings. Never marks complete.",vec!["projectId"]),
@@ -156,13 +186,15 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("get_context","Writing context with confirmed memories and sources. Use time or eventId, never both. Default ~2000 tokens. Reuse knownDigest.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
         ("get_project","Project type, revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
+        ("list_icons","Browse shared document icons by query or group. Includes palette values and defaults. Use id for icon, color id or palette hex for iconColor.",vec![]),
+        ("update_document_icons","Project revision. Preview with preview=true. To apply set preview=false and supply a new operationId. Atomic, one recovery record. onlyDefault=true skips customized documents. Use list_icons or default.",vec!["projectId","expectedRevision","preview","items"]),
         ("list_documents","Prefer view=compact for IDs/titles/kinds. Omit view for full metadata and revisions.",vec!["projectId"]),
         ("list_directories","List directories. get_project supplies collection revision.",vec!["projectId"]),
-        ("read_document","setting for profile only, text to read, semantic for refs, Flag bindings and scenes (blockIndex to exclusive endBlockIndex), outline for headings. Default full TipTap. includeSecrets reveals protected plans. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
+        ("read_document","setting for profile and per-attribute showOnHover flags, text to read, semantic for refs, Flag bindings and scenes (blockIndex to exclusive endBlockIndex), outline for headings. Default full TipTap. includeSecrets reveals protected plans. offset>0 needs expectedRevision.",vec!["projectId","documentId"]),
         ("read_documents","1-10 docs, semantic by default. Per-item time errors. Resume nextOffset with revision, unread docs at nextIndex. 64 KiB.",vec!["projectId","documents"]),
         ("get_changes","No cursor: baseline. Pass cursor for net changes incl. timeContextChanged; pageToken alone to continue. Save final cursor. CURSOR_INVALID: recheck and rebaseline.",vec!["projectId"]),
         ("search_documents","Prefer view=compact. Body: blockIndex. Setting type/alias/summary/attribute: settingMatch + snippet.",vec!["projectId","query"]),
-        ("get_references","Links and Flag tokens. Flag: flagReport=true checks one path or compareRoutes summarizes several. Optional includePlans (preview), includeExcerpts, routeId or choices, reading.mode=preview|trial.",vec!["projectId","documentId"]),
+        ("get_references","Links and Flag tokens. Use the Flag documentId with flagReport=true, includePlans=true and includeExcerpts=true to compare earlier setups with the reveal on one route (routeId or choices). Follow nextOffset. Read the scene if excerpts are insufficient. Check each marker's effective setupIds, stage and issue after writes. compareRoutes summarizes multiple paths.",vec!["projectId","documentId"]),
         ("create_project","Create a project with an optional projectType and brief. Requires separate permission. Grants read/write to the new project.",vec!["name","operationId"]),
         ("rename_project","Rename project using its project revision.",vec!["projectId","name","expectedRevision","operationId"]),
         ("delete_project","Delete project and preserve recovery data. Requires project revision.",vec!["projectId","expectedRevision","operationId"]),
@@ -170,21 +202,28 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("rename_directory","Rename directory. Requires project revision.",vec!["projectId","directoryId","title","expectedRevision","operationId"]),
         ("delete_directory","Project revision. Nonempty: cascade=true deletes contents and unlinks their references and Flag tokens atomically.",vec!["projectId","directoryId","expectedRevision","operationId"]),
         ("reorder_directories","Reorder all directories of one kind. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
-        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional content is TipTap JSON. Body passages and scenes as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
-        ("update_document","Document revision. Patch metadata; Flag renames update token titles. Read mode=setting before replacing entire setting.",vec!["projectId","documentId","expectedRevision","operationId"]),
+        ("create_document","Project revision. For kind=setting supply setting {base,summary}. Optional icon and iconColor from list_icons. Optional content is TipTap JSON. Body passages and scenes as in edit_document.",vec!["projectId","title","kind","expectedRevision","operationId"]),
+        ("update_document","Document revision. Patch metadata including icon and iconColor from list_icons (default to reset); Flag renames update token titles. For settings, call read_document(mode=setting) first. Use hoverAttributes to toggle existing keys only. Omit other keys to preserve them. Only uncheck on request. Supplying setting replaces the entire profile.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("edit_document","Document revision. Apply edits, passages, scenes in order atomically. Supply one or more. Use semantic block positions. A 1:1 replacement preserves a scene boundary. For protected scene openings read full and change only text leaves.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("move_document","Move document to same-kind directory, or null for root. Requires document revision.",vec!["projectId","documentId","directoryId","expectedRevision","operationId"]),
         ("delete_document","Delete document and unlink it in other documents atomically. Requires document revision.",vec!["projectId","documentId","expectedRevision","operationId"]),
         ("reorder_documents","Reorder all documents in a kind/directory. ids must be complete. Requires project revision.",vec!["projectId","kind","ids","expectedRevision","operationId"]),
         ("insert_reference","Append linked text to inline-capable blockIndex. targetId must exist. Requires document revision.",vec!["projectId","documentId","targetId","blockIndex","expectedRevision","operationId"]),
         ("remove_reference","Remove links to targetId while keeping their text. Requires document revision.",vec!["projectId","documentId","targetId","expectedRevision","operationId"]),
-        ("insert_flag","Append setup/payoff. Optional planId, payoff setupIds (empty defers), stage. Define flagPlan blocks in Flag documents.",vec!["projectId","documentId","targetId","phase","blockIndex","expectedRevision","operationId"]),
-        ("update_flag","Change phase, targetId, planId, setupIds or stage of tokenId. Requires document revision.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
+        ("insert_flag","Append a setup or payoff at the end of a body block. Omitted payoff fields inherit. Use setupIds=[] to defer an uncertain match.",vec!["projectId","documentId","targetId","phase","blockIndex","expectedRevision","operationId"]),
+        ("update_flag","Patch one body marker by tokenId and document revision. Check stored overrides with read_document(mode=semantic). Keep existing choices if evidence is unclear. Omitted fields stay unchanged. Changing planId, targetId or phase resets setupIds and stage before applying the patch.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
         ("remove_flag","Remove one Flag token by tokenId. Requires document revision.",vec!["projectId","documentId","tokenId","expectedRevision","operationId"]),
         ("list_recovery","List recovery records for an authorized project.",vec!["projectId"]),
         ("restore_operation","Restore prior operation, or asCopy=true to recover a separate project. New operationId required.",vec!["projectId","restoreId","operationId"]),
     ];
     definitions.into_iter().map(|(name,description,required)| {
+        let description = match name {
+            "insert_flag" | "update_flag" => format!("{description} {PAYOFF_GUIDE}"),
+            "create_document" => format!("{description} {HOVER_GUIDE} {PLAN_GUIDE} {REFERENCE_GUIDE}"),
+            "update_document" => format!("{description} {HOVER_GUIDE}"),
+            "edit_document" => format!("{description} {PLAN_GUIDE} {REFERENCE_GUIDE}"),
+            _ => description.to_owned(),
+        };
         let mut properties=serde_json::Map::new();
         for key in ["projectId","documentId","targetId","tokenId","restoreId","name","title","kind","expectedRevision","operationId","query","phase","icon","iconColor"] {properties.insert(key.into(),json!({"type":"string"}));}
         properties.insert("directoryId".into(),json!({"type":["string","null"]}));
@@ -194,7 +233,35 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         properties.insert("settingType".into(),json!({"type":"string","description":"general|character|place|group|item|concept (includes subtypes), or custom name"}));
         properties.insert("includeSummary".into(),json!({"type":"boolean"}));
         properties.insert("includeSettingTypes".into(),json!({"type":"boolean"}));
-        properties.insert("setting".into(),json!({"type":"object","required":["base","summary"],"properties":{"base":{"type":"string","enum":crate::setting::BASES},"summary":{"type":"string"},"custom":{"type":"string"},"aliases":{"type":"array","items":{"type":"object","description":"{name,auto?:boolean}"}},"attributes":{"type":"array","items":{"type":"object","description":"{key,value}"}}},"additionalProperties":false}));
+        if matches!(name, "create_document" | "update_document") {
+            properties.insert("setting".into(), json!({
+                "type":"object","required":["base","summary"],"additionalProperties":false,
+                "properties":{
+                    "base":{"type":"string","enum":crate::setting::BASES},
+                    "summary":{"type":"string"},"custom":{"type":"string"},
+                    "aliases":{"type":"array","items":{"type":"object","description":"{name,auto?:boolean}"}},
+                    "attributes":{"type":"array","maxItems":64,"items":{
+                        "type":"object","required":["key","value"],"additionalProperties":false,
+                        "properties":{
+                            "key":{"type":"string"},"value":{"type":"string"},
+                            "showOnHover":{"type":"boolean","description":"Show in the hover card. Omit to preserve the same key's selection. New keys default to false."}
+                        }
+                    }}
+                }
+            }));
+        }
+        if name == "update_document" {
+            properties.insert("undoAutoLinks".into(),json!({
+                "type":"string","description":"Pass the setting's autoLinks.batchId alone with required fields to undo only this batch. Keeps the setting and existing links. Fails if a chapter changed."
+            }));
+            properties.insert("hoverAttributes".into(), json!({
+                "type":"array","minItems":1,"maxItems":64,
+                "description":"Patch hover visibility by exact attribute key, once per key. Do not send setting together. At most 4 checked after the patch.",
+                "items":{"type":"object","required":["key","showOnHover"],"additionalProperties":false,
+                    "properties":{"key":{"type":"string"},"showOnHover":{"type":"boolean"}}
+                }
+            }));
+        }
         properties.insert("content".into(),json!({"type":"object"}));
         properties.insert("edits".into(),json!({"type":"array","minItems":1,"items":{"type":"object","required":["index","deleteCount","blocks"],"properties":{"index":{"type":"integer","minimum":0},"deleteCount":{"type":"integer","minimum":0},"blocks":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}}));
         if matches!(name,"create_document"|"edit_document"){
@@ -242,16 +309,34 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
         }
         if name=="get_references"{
-            for k in ["flagReport","includePlans","includeExcerpts","includeSecrets"]{properties.insert(k.into(),json!({"type":"boolean"}));}
+            properties.insert("flagReport".into(), json!({"type":"boolean","description":"Check in reading order. An incomplete route cannot establish final closure."}));
+            properties.insert("includePlans".into(), json!({"type":"boolean","description":"Preview only. items[].plan holds shared defaults. Explicit body overrides take precedence."}));
+            properties.insert("includeExcerpts".into(), json!({"type":"boolean","description":"Include nearby text for each marker. Compare what was promised with what was revealed."}));
+            properties.insert("includeSecrets".into(), json!({"type":"boolean"}));
             properties.insert("maxTokens".into(),json!({"type":"integer","minimum":500,"maximum":6000}));
             properties.insert("knownDigest".into(),json!({"type":"string"}));
-            properties.insert("reading".into(),json!({"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["trial","preview"]},"startId":{"type":"string"}},"additionalProperties":false}));
+            properties.insert("reading".into(),json!({"type":"object","description":"Preview the route or use trial to stop at the next unanswered choice.","required":["mode"],"properties":{"mode":{"type":"string","enum":["trial","preview"]},"startId":{"type":"string"}},"additionalProperties":false}));
         }
         if matches!(name,"read_document"|"read_documents"){properties.insert("includeSecrets".into(),json!({"type":"boolean"}));}
         if matches!(name,"insert_flag"|"update_flag") {
-            properties.insert("planId".into(),json!({"type":["string","null"]}));
-            properties.insert("setupIds".into(),json!({"type":["array","null"],"items":{"type":"string"},"maxItems":256}));
-            properties.insert("stage".into(),json!({"type":"boolean"}));
+            properties.get_mut("targetId").unwrap()["description"] = json!("Flag document ID. documentId identifies the body chapter.");
+            properties.get_mut("phase").unwrap()["description"] = json!("setup raises a question or expectation. payoff advances or answers it.");
+            properties.insert("planId".into(),json!({"type":["string","null"],"description":"Optional same-phase plan ID within this Flag. Use null to unlink."}));
+            properties.insert("setupIds".into(),json!({
+                "type":["array","null"],"items":{"type":"string"},"maxItems":256,
+                "description":concat!(
+                    "Payoff only. Use the key of each supported setup from the same Flag (plan ID or unplanned tokenId). ",
+                    "Use [] to defer an uncertain match. null follows the first established match on this route, ",
+                    "then plan defaults, then a unique pending setup."
+                )
+            }));
+            properties.insert("stage".into(),json!({
+                "type":["boolean","null"],
+                "description":concat!(
+                    "Payoff only. true leaves the selected setups open for a later answer. ",
+                    "false closes them here, even before the ending. null follows the plan (default final)."
+                )
+            }));
         }
         let mut time=time_query_schema();
         if name=="propose_time_anchors"{
@@ -267,7 +352,19 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             if name=="read_documents"{properties.get_mut("documents").unwrap()["items"]["properties"]["time"]=time;}
             else {properties.insert("time".into(),time);}
         }
+        if name=="list_icons" { properties.insert("group".into(),json!({"type":"string"})); }
+        if name=="update_document_icons" {
+            properties.insert("preview".into(),json!({"type":"boolean"}));
+            properties.insert("onlyDefault".into(),json!({"type":"boolean","default":true}));
+            properties.insert("items".into(),json!({"type":"array","minItems":1,"maxItems":100,"items":{
+                "type":"object","required":["documentId"],"additionalProperties":false,
+                "properties":{"documentId":{"type":"string"},"icon":{"type":"string"},"iconColor":{"type":"string"}}
+            }}));
+        }
         let optional:&[&str]=match name {
+            "list_recovery"=> &["offset","limit"],
+            "list_icons"=> &["query","group","offset","limit"],
+            "update_document_icons"=> &["operationId","onlyDefault"],
             "get_branches"=> &["findEventId","findNodeId","explore","maxPaths","groupId","offset","includeSecrets","includeLinks","knownDigest","maxTokens","reading"],
             "get_relations"=> &["compareRoutes","time","eventId","phase","timelineId","compareEventId","settingId","viewerId","includeSecrets","includeHistory","offset","maxTokens","knownDigest","knownResultDigest"],
             "propose_relations"=> &["eventId"],
@@ -286,9 +383,9 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
             "read_document"=> &["includeSecrets","eventId","phase","timelineId","includeRelations","time","offset","limit","expectedRevision","mode"],
             "read_documents"=> &["mode","includeSecrets"],
             "get_changes"=> &["cursor","pageToken","limit"],
-            "create_document"=> &["directoryId","content","setting","passages","scenes"],
+            "create_document"=> &["directoryId","content","setting","passages","scenes","icon","iconColor"],
             "edit_document"=> &["edits","passages","scenes"],
-            "update_document"=> &["title","icon","iconColor","setting"],
+            "update_document"=> &["title","icon","iconColor","setting","hoverAttributes","undoAutoLinks"],
             "delete_directory"=> &["cascade"], "reorder_documents"=> &["directoryId"],
             "insert_flag"|"update_flag"=> &["phase","targetId","planId","setupIds","stage"], "restore_operation"=> &["asCopy"], _=>&[]
         };
@@ -320,11 +417,15 @@ pub fn snapshot(id: &str) -> Result<Value> {
     let Some(project) = project else {
         return Ok(Value::Null);
     };
-    let mut docs = store::list_documents(id.into())?;
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    // Project revisions omit per-document hashes. Keep complete recovery data
+    // without parsing every chapter twice on every write. Document checks and
+    // returned metadata still use the individually versioned read path.
+    let c = store::open_database(id)?;
+    let mut docs = store::document_rows(&c)?;
     docs.sort_by(|a, b| a.id.cmp(&b.id));
     let mut dirs = store::list_directories(id.into())?;
     dirs.sort_by(|a, b| a.id.cmp(&b.id));
-    let c = store::open_database(id)?;
     let library = memory::snapshot(&c)?;
     let reviews = reviews::snapshot(&c)?;
     let mut value=json!({"project":project,"documents":docs,"directories":dirs,"library":library,"reviews":reviews,"timeline":events::snapshot(&c)?});
@@ -384,14 +485,12 @@ fn metadata(d: &store::Document) -> Value {
 fn journal() -> Result<Connection> {
     let c = Connection::open(crate::mcp::root()?.join("operations.sqlite")).map_err(err)?;
     c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, request_hash TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT, result_json TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()));").map_err(err)?;
+    history::prepare(&c)?;
     Ok(c)
 }
+#[cfg(test)]
 pub fn history(project: Option<&str>) -> Result<Value> {
-    let _g = crate::cloud_sync::DATA_LOCK.lock();
-    let c = journal()?;
-    let mut q=c.prepare("SELECT id,project_id,name,state,created_at,length(before_json)+COALESCE(length(after_json),0), before_json FROM operations WHERE (?1 IS NULL OR project_id=?1) ORDER BY created_at DESC,rowid DESC LIMIT 200").map_err(err)?;
-    let items=q.query_map([project],|r|{let raw:String=r.get(6)?;let s:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"createdAt":r.get::<_,i64>(4)?,"bytes":r.get::<_,i64>(5)?,"documentCount":s["documents"].as_array().map_or(0,Vec::len)}))}).map_err(err)?.collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
-    Ok(json!({"items":items}))
+    history::page(project,None,0,200,false)
 }
 pub fn clear_history() -> Result<()> {
     let _g = crate::cloud_sync::DATA_LOCK.lock();
@@ -421,7 +520,12 @@ pub fn clear_history() -> Result<()> {
     .map_err(err)?;
     Ok(())
 }
+#[cfg(test)]
 pub fn execute(name: &str, args: &Value) -> Result<Value> {
+    execute_with_delta(name, args, &mut None)
+}
+
+pub(crate) fn execute_with_delta(name: &str, args: &Value, delta: &mut Option<desktop::Delta>) -> Result<Value> {
     let _g = crate::cloud_sync::DATA_LOCK.lock();
     let tool = tools()
         .iter()
@@ -434,6 +538,10 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
         schema["properties"]["documents"]["items"]["properties"]["time"] = Value::Bool(true);
     }
     validate_arguments(&schema, args)?;
+    if name == "list_icons" {
+        if !crate::mcp::runtime().lock().settings.enabled { return Err("PERMISSION_DENIED".into()); }
+        return Ok(crate::icons::list(args));
+    }
     if name == "list_projects" {
         let settings = crate::mcp::runtime().lock().settings.clone();
         if !settings.enabled {
@@ -460,11 +568,20 @@ pub fn execute(name: &str, args: &Value) -> Result<Value> {
     } else {
         permission(id, name)?;
     }
+    if name=="update_document_icons" && args["preview"]==true {
+        let before = snapshot(id)?;
+        if before.is_null() { return Err("NOT_FOUND: project".into()); }
+        let revision = snapshot_revision(&before);
+        if args["expectedRevision"] != revision { return Err("VERSION_CONFLICT: reread current state".into()); }
+        let mut preview = crate::icons::plan(&before,args)?;
+        preview["projectRevision"] = json!(revision);
+        return Ok(preview);
+    }
     if is_write(name) {
-        return write(name, args);
+        return write(name, args, delta);
     }
     if name == "list_recovery" {
-        return history(Some(id));
+        return history::page(Some(id),None,args["offset"].as_u64().unwrap_or(0) as usize,args["limit"].as_u64().unwrap_or(200) as usize,false);
     }
     if !matches!(name, "get_project" | "list_directories") {
         if !store::project_path(id)?.join("project.json").is_file()
@@ -523,7 +640,7 @@ fn flag_occurrences(v: &Value) -> Vec<Value> {
     out
 }
 
-fn write(name: &str, args: &Value) -> Result<Value> {
+fn write(name: &str, args: &Value, delta: &mut Option<desktop::Delta>) -> Result<Value> {
     let op = string(args, "operationId")?;
     if uuid::Uuid::parse_str(op).is_err() {
         return Err("INVALID_ARGUMENT: operationId must be a UUID".into());
@@ -598,7 +715,8 @@ fn write(name: &str, args: &Value) -> Result<Value> {
         None
     };
     // Durable prepare precedes file-backed project changes. An interrupted request is never replayed.
-    j.execute("INSERT INTO operations(id,project_id,name,request_hash,before_json,state) VALUES(?1,?2,?3,?4,?5,'prepared')",params![op,id,name,request_hash,before.to_string()]).map_err(err)?;
+    let before_json=before.to_string();
+    j.execute("INSERT INTO operations(id,project_id,name,request_hash,before_json,state) VALUES(?1,?2,?3,?4,?5,'prepared')",params![op,id,name,request_hash,before_json]).map_err(err)?;
     let result = (|| -> Result<Value> {
         if let Some((project_name, profile)) = creation {
             let p = store::create_project_store(project_name.into(), Some(profile))?;
@@ -645,7 +763,15 @@ fn write(name: &str, args: &Value) -> Result<Value> {
                     v["document"] = metadata(&d);
                 }
             }
-            j.execute("UPDATE operations SET project_id=?2,after_json=?3,result_json=?4,state='completed' WHERE id=?1",params![op,result_id,after.to_string(),v.to_string()]).map_err(err)?;
+            let after_json=after.to_string();
+            let tx=j.unchecked_transaction().map_err(err)?;
+            tx.execute("UPDATE operations SET project_id=?2,after_json=?3,result_json=?4,state='completed' WHERE id=?1",params![op,result_id,after_json,v.to_string()]).map_err(err)?;
+            history::summarize(&tx,op,&before,after["project"]["name"].as_str().unwrap_or(""),before_json.len()+after_json.len())?;
+            tx.commit().map_err(err)?;
+            if !matches!(name, "create_project" | "rename_project" | "delete_project" | "restore_operation"
+                | "submit_review" | "propose_memory" | "propose_events" | "manage_branches" | "manage_timeline" | "propose_relations") {
+                *delta = desktop::Delta::between(&before, &after);
+            }
             Ok(v)
         }
         Err(e) => {
@@ -670,13 +796,25 @@ fn mutate_database(
     a: &Value,
     op: &str,
     _hash: &str,
-    _before: &Value,
+    before: &Value,
 ) -> Result<Value> {
-    let (documents, assets) = if matches!(name,"manage_branches"|"propose_relations"|"manage_timeline"|"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
+    // Reuse the locked operation snapshot. Metadata edits need at most one row.
+    let (documents, assets) = if name == "create_document" && a["kind"] == "setting"
+        && a.get("content").is_none() && a.get("passages").is_none() {
+        // An empty setting has no inline targets or assets to validate.
+        (Vec::new(), BTreeSet::new())
+    } else if matches!(name, "update_document" | "move_document") {
+        let item = before["documents"].as_array().and_then(|docs| docs.iter().find(|d| d["id"] == a["documentId"]))
+            .ok_or("NOT_FOUND: document")?;
+        (vec![store::Document::deserialize(item).map_err(err)?], BTreeSet::new())
+    } else if matches!(name,"delete_document"|"delete_directory"|"update_document_icons"|"manage_branches"|"propose_relations"|"manage_timeline"|"propose_memory"|"submit_review"|"propose_events"|"propose_time_anchors") {
         (Vec::new(), BTreeSet::new())
     } else {
         let assets = store::list_image_assets(id.into())?.into_iter().map(|a| a.id).collect();
-        (store::list_documents(id.into())?, assets)
+        let docs = before["documents"].as_array().ok_or("NOT_FOUND: project")?
+            .iter().map(|d| store::Document::deserialize(d).map_err(err))
+            .collect::<Result<Vec<_>>>()?;
+        (docs, assets)
     };
     let get_document = |did: &str| {
         documents
@@ -697,6 +835,16 @@ fn mutate_database(
     let tx = c.transaction().map_err(err)?;
     let mut result = json!({"ok":true,"operationId":op});
     match name {
+        "update_document_icons" => {
+            result = crate::icons::plan(before,a)?;
+            if result["changed"]==0 {return Err("NO_CHANGES: no eligible documents, preview first".into());}
+            for item in result["items"].as_array().unwrap() {
+                if item["status"]!="changed" { continue; }
+                let count = tx.execute("UPDATE documents SET icon=?1,icon_color=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3",
+                    params![item["after"]["icon"].as_str(),item["after"]["iconColor"].as_str(),item["documentId"].as_str()]).map_err(err)?;
+                if count!=1 { return Err("VERSION_CONFLICT: reread current state".into()); }
+            }
+        }
         "propose_memory" => {
             let restricted = crate::mcp::runtime().lock().settings.projects.get(id).is_none_or(|p| p != "write");
             result["items"] = memory::propose(&tx, a, restricted)?;
@@ -812,15 +960,18 @@ fn mutate_database(
             if let Some(ops) = a.get("passages") {
                 events::branches::passages::apply(&tx, &did, k, &mut content, ops, &mut result)?;
             }
+            auto_references::apply(&documents, &did, &mut content, None)?;
             events::branches::flags::validate(&tx,&documents,&did,k,&content)?;
-            let icon = match k {
-                "setting" => "notebook-pen",
-                "note" => "scroll-text",
-                "flag" => "flag",
-                _ => "file-text",
-            };
-            tx.execute("INSERT INTO documents(id,title,kind,content,icon,icon_color,directory_id,sort_order) SELECT ?1,?2,?3,?4,?5,'#d7d4dc',?6,COALESCE(MAX(sort_order),-1)+1 FROM documents WHERE kind=?3 AND directory_id IS ?6",params![did,t,k,content.to_string(),icon,dir]).map_err(err)?;
+            let base = profile.as_ref().map(|p| p.base.as_str());
+            let (icon,color) = crate::icons::resolve(a,k,base,(crate::icons::default_icon(k,base),crate::icons::default_color()))?;
+            tx.execute("INSERT INTO documents(id,title,kind,content,icon,icon_color,directory_id,sort_order) SELECT ?1,?2,?3,?4,?5,?7,?6,COALESCE(MAX(sort_order),-1)+1 FROM documents WHERE kind=?3 AND directory_id IS ?6",params![did,t,k,content.to_string(),icon,dir,color]).map_err(err)?;
             doc::sync_references(&tx, &did, &content.to_string())?;
+            if k == "setting" {
+                let setting = store::Document { id: did.clone(), title: t, kind: k.into(), setting: profile, ..Default::default() };
+                if let Some(batch) = auto_references::backfill::apply(&tx,&setting,None,Some(op))? {
+                    result["autoLinks"] = json!(batch);
+                }
+            }
             result["documentId"] = json!(did);
         }
         "delete_document" => {
@@ -834,40 +985,59 @@ fn mutate_database(
             validate_directory(&tx, dir, &d.kind)?;
             tx.execute("UPDATE documents SET directory_id=?1,sort_order=(SELECT COALESCE(MAX(sort_order),-1)+1 FROM documents WHERE kind=?2 AND directory_id IS ?1) WHERE id=?3",params![dir,d.kind,did]).map_err(err)?;
         }
+        "update_document" if a.get("undoAutoLinks").is_some() => {
+            if ["title","icon","iconColor","setting","hoverAttributes"].iter().any(|key| a.get(*key).is_some()) {
+                return Err("INVALID_ARGUMENT: undoAutoLinks must be used without metadata changes".into());
+            }
+            let batch = string(a, "undoAutoLinks")?;
+            auto_references::backfill::undo(&tx,string(a,"documentId")?,batch,false)?;
+            result["undoneAutoLinks"] = json!(batch);
+        }
+        "update_document" => {
+            let did = string(a, "documentId")?;
+            let original = documents.iter().find(|d| d.id == did).ok_or("NOT_FOUND: document")?;
+            let mut d = original.clone();
+            if a.get("title").is_some() {
+                d.title = title(a, "title")?;
+            }
+            if let Some(changes) = a["hoverAttributes"].as_array() {
+                if a.get("setting").is_some() {
+                    return Err("INVALID_ARGUMENT: hoverAttributes 与 setting 不能同时提交".into());
+                }
+                d.setting.as_mut().ok_or("INVALID_ARGUMENT: 悬浮显示需要已有设定资料")?
+                    .patch_hover(changes)?;
+            } else if let Some(v) = a.get("setting") {
+                d.setting = Some(crate::setting::Profile::from_mcp(v, d.setting.as_ref())?);
+            }
+            if a.get("setting").is_some() || a.get("hoverAttributes").is_some() || a.get("title").is_some() {
+                crate::setting::save(&tx, did, &d.kind, &d.title, d.setting.as_ref(), false)?;
+            }
+            let (icon, color) = crate::icons::resolve(a, &d.kind, d.setting.as_ref().map(|p|p.base.as_str()), (&d.icon, &d.icon_color))?;
+            unique_title(&tx, did, &d.title, &d.kind)?;
+            // Metadata changes leave the original body and reference index untouched.
+            tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?4",
+                params![d.title, icon, color, did]).map_err(err)?;
+            if d.kind == "setting" && (d.title != original.title || a.get("setting").is_some()) {
+                if let Some(batch) = auto_references::backfill::apply(&tx,&d,Some(original),Some(op))? {
+                    result["autoLinks"] = json!(batch);
+                }
+            }
+            if d.kind == "flag" && d.title != original.title {
+                store::mutations::rename_flag_links(&tx, did, &d.title)?;
+            }
+        }
         _ => {
             let did = string(a, "documentId")?;
-            let mut d = get_document(did)?;
-            let original_title = d.title.clone();
+            let d = get_document(did)?;
             let mut content = doc::parse(&d.content);
             match name {
-                "update_document" => {
-                    if a.get("title").is_some() {
-                        d.title = title(a, "title")?;
-                    }
-                    if let Some(v)=a.get("setting"){
-                        d.setting=Some(crate::setting::Profile::from_mcp(v,d.setting.as_ref())?);
-                    }
-                    if a.get("setting").is_some() || a.get("title").is_some(){
-                        crate::setting::save(&tx,did,&d.kind,&d.title,d.setting.as_ref(),false)?;
-                    }
-                    for key in ["icon", "iconColor"] {
-                        if a.get(key).is_some() {
-                            let s = string(a, key)?;
-                            if s.len() > 100 {
-                                return Err("INVALID_ARGUMENT: icon value too long".into());
-                            }
-                            if key == "icon" {
-                                d.icon = s.into();
-                            } else {
-                                d.icon_color = s.into();
-                            }
-                        }
-                    }
-                }
                 "edit_document" => {
                     if a.get("edits").is_none() && a.get("passages").is_none() && a.get("scenes").is_none() {
                         return Err("INVALID_ARGUMENT: supply edits, passages or scenes".into());
                     }
+                    // Edits use successive block indices. Track the surviving replacements so
+                    // that a later insertion or deletion cannot cause old paragraphs to relink.
+                    let mut changed = vec![false; content["content"].as_array().map_or(0, Vec::len)];
                     for edit in a["edits"].as_array().into_iter().flatten() {
                         let index =
                             edit["index"].as_u64().ok_or("INVALID_ARGUMENT: index")? as usize;
@@ -907,10 +1077,14 @@ fn mutate_database(
                                 &assets,
                             )?;
                         }
+                        changed.splice(index..index + count, std::iter::repeat_n(true, next.len()));
                         blocks.splice(index..index + count, next);
                     }
                     if let Some(ops) = a.get("passages") {
                         events::branches::passages::apply(&tx, did, &d.kind, &mut content, ops, &mut result)?;
+                    }
+                    if changed.contains(&true) {
+                        auto_references::apply(&documents, did, &mut content, Some(&changed))?;
                     }
                 }
                 "insert_reference" | "insert_flag" => {
@@ -985,11 +1159,9 @@ fn mutate_database(
             if matches!(name,"insert_flag"|"update_flag"|"edit_document") {events::branches::flags::validate(&tx,&documents,did,&d.kind,&content)?;}
             // Existing legacy/dangling nodes remain untouched; validate newly supplied blocks above.
             unique_title(&tx, &d.id, &d.title, &d.kind)?;
-            tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,content=?4,updated_at=CURRENT_TIMESTAMP WHERE id=?5",params![d.title,d.icon,d.icon_color,content.to_string(),d.id]).map_err(err)?;
-            doc::sync_references(&tx, &d.id, &content.to_string())?;
-            if d.kind == "flag" && d.title != original_title {
-                store::mutations::rename_flag_links(&tx, &d.id, &d.title)?;
-            }
+            let encoded = content.to_string();
+            tx.execute("UPDATE documents SET title=?1,icon=?2,icon_color=?3,content=?4,updated_at=CURRENT_TIMESTAMP WHERE id=?5",params![d.title,d.icon,d.icon_color,encoded,d.id]).map_err(err)?;
+            doc::sync_references(&tx, &d.id, &encoded)?;
         }
     }
     if let Some(ops) = a.get("scenes") {
@@ -1053,8 +1225,34 @@ fn remove_links(v: &mut Value, target: &str) {
         }
     }
 }
-fn patch_flag(attrs:&mut Value, a:&Value){
-    for key in ["planId","setupIds","stage"]{ if let Some(v)=a.get(key){attrs[key]=v.clone();} }
+fn patch_flag(attrs: &mut Value, patch: &Value) {
+    let fields = attrs.as_object_mut().unwrap();
+    if let Some(plan) = patch.get("planId") {
+        if fields.get("planId").and_then(Value::as_str) != plan.as_str() {
+            for key in ["setupIds", "stage", "stageExplicit"] {
+                fields.remove(key);
+            }
+        }
+        fields.insert("planId".into(), plan.clone());
+    }
+    if let Some(ids) = patch.get("setupIds") {
+        fields.insert("setupIds".into(), ids.clone());
+    }
+    if let Some(value) = patch.get("stage") {
+        fields.remove("stageExplicit");
+        if value.is_null() {
+            fields.remove("stage");
+        } else {
+            fields.insert("stage".into(), value.clone());
+            // Older desktop versions wrote false even when inheriting a plan.
+            if value == false
+                && fields.get("planId").is_some_and(Value::is_string)
+                && patch.get("phase").or_else(|| fields.get("phase")).is_some_and(|p| p == "payoff")
+            {
+                fields.insert("stageExplicit".into(), json!(true));
+            }
+        }
+    }
 }
 fn change_flag(
     v: &mut Value,
@@ -1072,7 +1270,7 @@ fn change_flag(
                     return false;
                 }
                 if target.is_some_and(|d|c["attrs"]["targetId"]!=d.id) || patch.get("phase").is_some_and(|p|*p!=c["attrs"]["phase"]) {
-                    for key in ["planId","setupIds","stage"] {c["attrs"].as_object_mut().unwrap().remove(key);}
+                    for key in ["planId","setupIds","stage","stageExplicit"] {c["attrs"].as_object_mut().unwrap().remove(key);}
                 }
                 patch_flag(&mut c["attrs"],patch);
                 if let Some(d) = target {
@@ -1229,11 +1427,16 @@ pub fn restore_from_ui(op: &str, as_copy: bool) -> Result<Value> {
     write(
         "restore_operation",
         &json!({"projectId":id,"restoreId":op,"asCopy":as_copy,"operationId":uuid::Uuid::new_v4().to_string()}),
+        &mut None,
     )
 }
 
 #[cfg(test)]
 mod setting_tests;
+#[cfg(test)]
+mod flag_stage_tests;
+#[cfg(test)]
+mod icon_tests;
 #[cfg(test)]
 pub fn exercise_mcp() {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
@@ -1389,6 +1592,8 @@ pub fn exercise_mcp() {
     restore_from_ui(del["operationId"].as_str().unwrap(), false).unwrap();
     assert!(document(&p.id, did).is_ok());
     setting_tests::exercise(&p.id,&operation);
+    icon_tests::exercise(&p.id,&operation);
+    flag_stage_tests::exercise(&p.id, &operation);
     let draft_before_deletion = document(&p.id, did).unwrap();
     let before_delete = execute("get_changes", &json!({"projectId":p.id})).unwrap();
     let deleted = operation("delete_project", json!({}));

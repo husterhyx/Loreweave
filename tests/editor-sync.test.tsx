@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import RichEditor from "../src/components/RichEditor";
+import { markDocumentReferences } from "../src/components/DocumentReference";
 import "../src/styles/branches.css";
 import { SettingHistoryDialog } from "../src/components/SettingCard";
 import { useStoryTime } from "../src/components/StoryTime";
@@ -193,6 +194,82 @@ function pendingImage(kind: "file" | "url" | "drop") {
   const finish = ctx.paste(kind);
   return { ...ctx, finish: () => finish("x") };
 }
+
+const autoTargets = [
+  { id: "person", title: "阿禾", preview: "", aliases: [{ name: "小禾", auto: true }] },
+  { id: "elder", title: "阿禾先生", preview: "" },
+];
+
+it("links a completed sentence without Enter but leaves an unfinished name and older paragraphs alone", async () => {
+  const { editor, select, props } = delayedImages({ content: "<p>小禾</p><p></p>", referenceTargets: autoTargets });
+  select(5);
+  act(() => { editor.commands.insertContent("阿禾"); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+  expect(editor.view.dom.querySelector("[data-document-reference]")).toBeNull();
+  act(() => { editor.commands.insertContent("先生遇到了小禾。"); });
+  const cursor = editor.state.selection.from;
+  await waitFor(() => expect(editor.view.dom.querySelectorAll("[data-document-reference]")).toHaveLength(2));
+  expect(editor.view.dom.querySelector("[data-target-id=elder]")?.textContent).toBe("阿禾先生");
+  expect(editor.view.dom.querySelector("p:first-child [data-document-reference]")).toBeNull();
+  expect(editor.state.selection.from).toBe(cursor);
+  expect(props.onChange).toHaveBeenCalledTimes(3);
+});
+
+it("reuses checks on unchanged paragraphs until a new setting or alias is available", () => {
+  const { editor } = delayedImages({ content: "<p>旧港</p>".repeat(100) + "<p>海面</p>", referenceTargets: autoTargets });
+  const first = editor.state.doc.firstChild!;
+  const walk = vi.spyOn(first, "forEach");
+  const check = () => markDocumentReferences(editor.view, autoTargets);
+  act(check);
+  expect(walk).toHaveBeenCalledTimes(1);
+  act(() => { editor.commands.insertContentAt(editor.state.doc.content.size - 1, "小禾"); });
+  expect(editor.state.doc.firstChild).toBe(first);
+  walk.mockClear();
+  act(check);
+  expect(walk).not.toHaveBeenCalled();
+  expect(editor.view.dom.querySelector("[data-target-id=person]")?.textContent).toBe("小禾");
+  const targets = [...autoTargets, { id: "place", title: "旧港", preview: "" }];
+  act(() => markDocumentReferences(editor.view, targets));
+  expect(editor.view.dom.querySelectorAll("[data-target-id=place]")).toHaveLength(100);
+  walk.mockRestore();
+});
+
+it("waits for composition to end before linking the committed sentence", async () => {
+  const { editor } = delayedImages({ content: "<p></p>", referenceTargets: autoTargets });
+  fireEvent.compositionStart(editor.view.dom);
+  act(() => { editor.commands.insertContent("小禾。"); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+  expect(editor.view.dom.querySelector("[data-document-reference]")).toBeNull();
+  fireEvent.compositionEnd(editor.view.dom);
+  await waitFor(() => expect(editor.view.dom.querySelector("[data-target-id=person]")?.textContent).toBe("小禾"));
+});
+
+it("links the last pasted paragraph without a trailing return and respects opt-outs", async () => {
+  const { editor, select } = delayedImages({ content: "<p></p>", referenceTargets: autoTargets });
+  select(1);
+  act(() => {
+    editor.chain().insertContent("<p>小禾。</p><p><span data-ignore-reference>阿禾</span></p><p>阿禾先生</p>")
+      .setMeta("paste", true).run();
+  });
+  await waitFor(() => expect(editor.view.dom.querySelectorAll("[data-document-reference]")).toHaveLength(2));
+  expect(editor.view.dom.querySelector("[data-ignore-reference]")?.textContent).toBe("阿禾");
+  expect(editor.view.dom.querySelector("[data-target-id=elder]")?.textContent).toBe("阿禾先生");
+  act(() => { editor.commands.undo(); });
+  expect(editor.state.doc.textContent).toBe("");
+});
+
+it("accepts MCP references without a local write or a stale pending match", async () => {
+  const { editor, ui, props } = delayedImages({ content: "<p></p>", referenceTargets: autoTargets });
+  act(() => { editor.commands.insertContent("小禾。"); });
+  const incoming = JSON.stringify({ type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "小禾。阿禾" },
+    { type: "text", text: "小禾", marks: [{ type: "documentReference", attrs: { targetId: "person" } }] },
+  ] }] });
+  ui.rerender(<RichEditor {...props} content={incoming} />);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+  expect(editor.view.dom.querySelectorAll("[data-document-reference]")).toHaveLength(1);
+  expect(props.onChange).toHaveBeenCalledTimes(1);
+});
 
 it("keeps a pending paste in the first paragraph when Enter links an alias in the next", async () => {
   const { editor, paste, select, images, props } = delayedImages({

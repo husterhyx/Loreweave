@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Eye, EyeOff, Plus, PanelsTopLeft, Pencil } from "lucide-react";
+import { type ReactNode, useId, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { ChevronRight, Eye, EyeOff, Plus, PanelsTopLeft, Pencil } from "lucide-react";
 import type { Editor, EditorEvents } from "@tiptap/core";
 import { autoReferenceMeta } from "./DocumentReference";
 import { scopeFromAttrs } from "../lib/branches";
@@ -123,21 +123,44 @@ export function SceneEditor({ story, docs, doc, preview }: Inputs) {
     />
   );
 }
-export function SceneList({ doc, jump }: { doc: ProjectDocument; jump: (id: string) => void }) {
-  const [expanded, toggle] = useState(false);
+export function SceneTree({ doc, projectId, jump, children }: {
+  doc: ProjectDocument; projectId: string; jump: (id: string) => void; children: ReactNode;
+}) {
   const ranges = chapterScenes(doc);
-  if (!ranges.length) return null;
+  const id = useId();
+  const key = `loreweave.scene-open.${projectId}.${doc.id}`;
+  const [expanded, toggle] = useState(() => {
+    try { return !!ranges.length && localStorage.getItem(key) === "1"; }
+    catch { return false; }
+  });
+  function flip() {
+    toggle(!expanded);
+    try {
+      if (expanded) localStorage.removeItem(key);
+      else localStorage.setItem(key, "1");
+    } catch { /* Expansion also works when storage is unavailable. */ }
+  }
   return (
-    <div className="sc-side">
-      <button aria-expanded={expanded} onClick={() => toggle(!expanded)}>
-        {expanded ? "▾" : "▸"}　{ranges.length} 场
-      </button>
-      {expanded &&
-        ranges.map(({ scene }, i) => (
-          <button key={scene.id} title={sceneTitle(scene, i)} onClick={() => jump(scene.id)}>
-            {sceneTitle(scene, i)}
+    <div className="sc-chapter">
+      <div className="sc-row-head">
+        {ranges.length ? (
+          <button className="sc-toggle" aria-expanded={expanded} aria-controls={expanded ? id : undefined}
+            aria-label={`${expanded ? "收起" : "展开"}《${doc.title}》的 ${ranges.length} 个场景`}
+            title={`共 ${ranges.length} 个场景`} onClick={flip}>
+            <ChevronRight size={14} aria-hidden="true" />
           </button>
-        ))}
+        ) : <i className="sc-spacer" aria-hidden="true" />}
+        {children}
+      </div>
+      {expanded && ranges.length > 0 && (
+        <div className="sc-side" id={id}>
+          {ranges.map(({ scene }, i) => (
+            <button key={scene.id} title={sceneTitle(scene, i)} onClick={() => jump(scene.id)}>
+              {sceneTitle(scene, i)}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

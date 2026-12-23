@@ -15,6 +15,9 @@ import {
   readPlans,
   planTitle,
   phaseName,
+  isStage,
+  payoffUsage,
+  setupOptions,
   savePlan,
   newId,
   insertMarker,
@@ -34,6 +37,7 @@ type Props = {
   chapters: Doc[];
   board?: Board;
   editor?: Editor | null;
+  countHost?: HTMLSpanElement | null;
   saved: number;
   navigate: (documentId: string, tokenId: string | null, targetId?: string, index?: number) => void;
   focus: (id: string, tokenId: string | null, index: number) => void;
@@ -161,11 +165,15 @@ function One({
   );
 }
 function Binding({
+  label = "回收程度",
+  inherit,
   options,
   value,
   change,
 }: {
   options: Choice[];
+  label?: string;
+  inherit?: Plan;
   value: Pick<Plan, "setupIds" | "stage">;
   change: (patch: Partial<Plan>) => void;
 }) {
@@ -173,11 +181,12 @@ function Binding({
   return (
     <>
       <label>
-        回收程度
+        {label}
         <select
-          value={value.stage ? "stage" : "final"}
-          onChange={(e) => change({ stage: e.target.value === "stage" })}
+          value={inherit && value.stage == null ? "inherit" : value.stage ? "stage" : "final"}
+          onChange={(e) => change({ stage: e.target.value === "inherit" ? undefined : e.target.value === "stage" })}
         >
+          {inherit && <option value="inherit">跟随计划（{phaseName(inherit)}）</option>}
           <option value="final">最终回收</option>
           <option value="stage">阶段回收 · 后续仍需交代</option>
         </select>
@@ -185,7 +194,7 @@ function Binding({
       <div className="fp-line">
         <b>对应铺垫</b>
         <button onClick={() => change({ setupIds: null })} aria-pressed={ids == null}>
-          自动
+          {inherit ? "沿用对应" : "自动"}
         </button>
         {options.length > 0 && (
           <button onClick={() => change({ setupIds: options.map((o) => o.id) })}>全部选择</button>
@@ -194,7 +203,9 @@ function Binding({
           稍后指定
         </button>
       </div>
-      {ids == null && <small>按阅读顺序自动匹配唯一待回收的铺垫。多个候选会提示核对。</small>}
+      {ids == null && <small>{inherit
+        ? "沿用同一计划首次确定的对应。首次出现时按计划或阅读顺序匹配。"
+        : "按阅读顺序自动匹配唯一待回收的铺垫。多个候选会提示核对。"}</small>}
       {(!!options.length || !!ids?.length) && (
         <Multi name="铺垫" options={options} ids={ids ?? []} change={(setupIds) => change({ setupIds })} />
       )}
@@ -287,31 +298,15 @@ function Leave({
   );
 }
 
-export function setupOptions(plans: Plan[], hits: Hit[], docs: Doc[]) {
-  const options = new Map<string, Choice>();
-  const byId = new Map(plans.map((p) => [p.id, p]));
-  const chapters = new Map(docs.map((d) => [d.id, d.title]));
-  const counts = new Map<string, number>();
-  for (const h of hits) {
-    if (h.phase !== "setup") continue;
-    const key = h.planId || h.tokenId;
-    if (!key || options.has(key)) continue;
-    const plan = byId.get(key);
-    const chapter = chapters.get(h.documentId) ?? "正文";
-    const number = (counts.get(h.documentId) ?? 0) + 1;
-    counts.set(h.documentId, number);
-    const short = plan ? planTitle(plan) : chapter + " · 铺垫 " + number;
-    options.set(key, { id: key, short, title: (plan ? short + " · " : "") + chapter + "　" + h.excerpt });
-  }
-  for (const p of plans) {
-    if (p.phase === "setup" && !options.has(p.id)) {
-      options.set(p.id, { id: p.id, short: planTitle(p), title: planTitle(p) + " · 尚未写入" });
-    }
-  }
-  return [...options.values()];
+export function FlagPlanCount({ content }: { content: string }) {
+  const plans = useMemo(() => readPlans(content), [content]);
+  const setups = plans.filter(p => p.phase === "setup").length;
+  return plans.length ? <span className="fp-count">{plans.length} 项计划（铺垫 {setups} · 回收 {plans.length - setups}）</span> : null;
 }
 
 function PlanForm({
+  current,
+  hits,
   initial,
   existing,
   options,
@@ -322,6 +317,8 @@ function PlanForm({
   close,
 }: {
   initial: Plan;
+  current: string;
+  hits: Hit[];
   existing: boolean;
   options: Choice[];
   routes: Choice[];
@@ -331,7 +328,13 @@ function PlanForm({
   close: () => void;
 }) {
   const [p, set] = useState(initial);
+  const [editingLeave, setEditingLeave] = useState(false);
+  const usage = payoffUsage(p, hits);
   const change = (patch: Partial<Plan>) => set((prev) => ({ ...prev, ...patch }));
+  if (editingLeave) {
+    return <Leave plan={p} routes={routes} current={current} close={() => setEditingLeave(false)}
+      save={next => { set(next); setEditingLeave(false); }} />;
+  }
   return (
     <Modal
       title={(existing ? "编辑" : "添加") + (p.phase === "setup" ? "铺垫" : "回收") + "计划"}
@@ -357,7 +360,17 @@ function PlanForm({
             placeholder="写下这次出现的场景或意图"
           />
         </label>
-        {p.phase === "payoff" && <Binding options={options} value={p} change={change} />}
+        {p.phase === "setup" && (
+          <div className="fp-line">
+            <button onClick={() => setEditingLeave(true)}>{p.leaves?.length ? "管理留白" : "预设留白"}</button>
+            {!!p.leaves?.length && <small>{p.leaves.map(l => l.routeId === "*" ? "全部路线" :
+              routes.find(r => r.id === l.routeId)?.title ?? "已失效").join("、")}</small>}
+          </div>
+        )}
+        {p.phase === "payoff" && <>
+          {usage && <small role="note">{usage}。这里修改计划默认值。单独指定的回收程度可在对应正文的「修改正文标记」中调整。</small>}
+          <Binding label="默认回收程度" options={options} value={p} change={change} />
+        </>}
         {(routes.length > 0 || !!p.routeIds?.length) && (
           <details>
             <summary>计划路线 · {p.routeIds?.length ? p.routeIds.length + " 条" : "通用"}</summary>
@@ -516,12 +529,16 @@ function BodyPicker({
 }) {
   const [target, choose] = useState(edit?.targetId ?? "");
   const [q, search] = useState("");
-  const [pay, setPay] = useState<Pick<Plan, "setupIds" | "stage"> | null>(
-    edit?.phase === "payoff" && !edit.planId ? { setupIds: edit.setupIds, stage: edit.stage } : null,
-  );
   const flags = docs.filter((d) => d.kind === "flag");
   const doc = flags.find((d) => d.id === target);
   const plans = readPlans(doc?.content ?? "");
+  const linked = edit?.phase === "payoff" && edit.planId
+    ? plans.find(p => p.id === edit.planId && p.phase === "payoff") : undefined;
+  const [pay, setPay] = useState<(Pick<Plan, "setupIds" | "stage"> & { planId?: string }) | null>(() =>
+    edit?.phase === "payoff" && (!edit.planId || linked)
+      ? { planId: linked?.id, setupIds: edit.setupIds, stage: edit.stage || edit.stageExplicit ? !!edit.stage : undefined }
+      : null);
+  const editingPlan = pay?.planId ? linked : undefined;
   const hits = markers(chapters, target);
   const options = setupOptions(plans, hits, docs);
   const [error, fail] = useState("");
@@ -542,7 +559,7 @@ function BodyPicker({
   const [side, pick] = useState<"left" | "right" | "chapter">(
     left ? "left" : right && !sel.nodeBefore ? "right" : "chapter",
   );
-  function apply(phase: Phase, p?: Plan) {
+  function apply(phase: Phase, p?: Plan, useValues = !p) {
     if (!doc || editor.isDestroyed) return;
     const attrs: Token = {
       title: doc.title,
@@ -550,8 +567,9 @@ function BodyPicker({
       targetId: doc.id,
       planId: p?.id ?? null,
       tokenId: edit?.tokenId || newId(),
-      stage: !p && phase === "payoff" && !!pay?.stage,
-      setupIds: !p && phase === "payoff" ? (pay?.setupIds ?? null) : null,
+      stage: useValues && phase === "payoff" && !!pay?.stage,
+      stageExplicit: useValues && !!p && phase === "payoff" && pay?.stage === false,
+      setupIds: useValues && phase === "payoff" ? (pay?.setupIds ?? null) : null,
     };
     if (edit) {
       if (edit.tokenId && hits.filter((h) => h.tokenId === edit.tokenId).length > 1) attrs.tokenId = newId();
@@ -623,7 +641,10 @@ function BodyPicker({
               </label>
             )}
             {pay ? (
-              <Binding options={options} value={pay} change={(patch) => setPay({ ...pay, ...patch })} />
+              <>
+                {editingPlan && <small>仅修改「{planTitle(editingPlan)}」这一次回收，保留计划关联。</small>}
+                <Binding inherit={editingPlan} options={options} value={pay} change={(patch) => setPay({ ...pay, ...patch })} />
+              </>
             ) : (
               <>
                 <div className="fp-pair">
@@ -640,7 +661,7 @@ function BodyPicker({
                 <button onClick={() => setPay({})}>指定对应铺垫或阶段回收…</button>
               </>
             )}
-            {plans.length > 0 && (
+            {!pay && plans.length > 0 && (
               <>
                 <b>沿用计划</b>
                 {plans.length > 6 && (
@@ -657,7 +678,7 @@ function BodyPicker({
                     const count = hits.filter((h) => (h.planId || h.tokenId) === p.id).length;
                     return (
                       <button key={p.id} className="fp-pick" onClick={() => apply(p.phase, p)}>
-                        <span data-phase={p.phase === "setup" ? "open" : "resolved"}>{phaseName(p)}</span>
+                        <span data-phase={p.phase === "setup" ? "open" : p.stage ? "stage" : "resolved"}>{phaseName(p)}</span>
                         <span>
                           {planTitle(p)}
                           {p.routeIds?.length ? (
@@ -684,7 +705,7 @@ function BodyPicker({
       {pay && doc && (
         <footer>
           <button onClick={close}>取消</button>
-          <button className="fp-primary" onClick={() => apply("payoff")}>
+          <button className="fp-primary" onClick={() => apply("payoff", editingPlan, true)}>
             {edit ? "保存对应" : "插入回收"}
           </button>
         </footer>
@@ -708,11 +729,12 @@ function BodyPanel(props: Props) {
       {hits.map((h, i) => {
         const d = flags.find((f) => f.id === h.targetId);
         const p = d && readPlans(d.content).find((p) => p.id === (h.planId || h.tokenId));
+        const stage = isStage(h, p);
         return (
           <div key={i} className="fp-hit">
             <button onClick={() => props.focus(h.targetId, h.tokenId || null, h.index)}>
-              <small data-phase={h.phase === "setup" ? "open" : "resolved"}>
-                {phaseName(p ?? h)} · {d?.title ?? "伏笔已删除"}
+              <small data-phase={h.phase === "setup" ? "open" : stage ? "stage" : "resolved"}>
+                {phaseName({ phase: h.phase, stage })} · {d?.title ?? "伏笔已删除"}
               </small>
               {p ? planTitle(p) : h.planId ? "计划已移除" : h.excerpt}
             </button>
@@ -736,7 +758,7 @@ function BodyPanel(props: Props) {
   );
 }
 type Panel = { kind: "form" | "leave"; plan: Plan } | { kind: "matrix" };
-function Notebook({ active, projectId, board, editor, chapters, docs, navigate, saved }: Props) {
+function Notebook({ active, projectId, board, editor, chapters, docs, navigate, saved, countHost }: Props) {
   const [panel, open] = useState<Panel>();
   const [error, fail] = useState("");
   const [data, set] = useState<{ result: Reports; key: string }>();
@@ -828,8 +850,7 @@ function Notebook({ active, projectId, board, editor, chapters, docs, navigate, 
   const seen = new Set<string>();
   return (
     <section className="fp fp-panel">
-      <h2>伏笔设计 · {plans.length}</h2>
-      <div className="fp-pair">
+      <div className="fp-pair" role="group" aria-label="伏笔设计">
         <button data-phase="open" disabled={!editor} onClick={() => add("setup")}>
           <Plus size={14} />
           铺垫
@@ -839,67 +860,10 @@ function Notebook({ active, projectId, board, editor, chapters, docs, navigate, 
           回收
         </button>
       </div>
-      {!!plans.length && (
-        <div>
-          {plans.map((p, i) => {
-            const used = hits.filter((h) => (h.planId || h.tokenId) === p.id);
-            const setupNames = p.setupIds?.map(
-              (id) => options.find((o) => o.id === id)?.short ?? "原铺垫已移除",
-            );
-            return (
-              <div className="fp-planned" key={p.id + i}>
-                <button className="fp-plan" onClick={() => open({ kind: "form", plan: p })}>
-                  <small>
-                    <span data-phase={p.phase === "setup" ? "open" : "resolved"}>{phaseName(p)}</span>　
-                    {used.length ? "已出现 " + used.length + " 次" : "尚未写入"}
-                  </small>
-                  <b>{planTitle(p)}</b>
-                  {p.phase === "payoff" && (
-                    <small>
-                      {setupNames == null
-                        ? "自动对应"
-                        : setupNames.length
-                          ? "回应 " + setupNames.join("、")
-                          : "待指定铺垫"}
-                    </small>
-                  )}
-                  {p.leaves?.length ? (
-                    <small>
-                      有意留白 ·{" "}
-                      {p.leaves
-                        .map((l) =>
-                          l.routeId === "*"
-                            ? "全部路线"
-                            : (routes.find((r) => r.id === l.routeId)?.title ?? "路线已失效"),
-                        )
-                        .join("、")}
-                    </small>
-                  ) : null}
-                  {p.settingId && (
-                    <small>设定 · {docs.find((d) => d.id === p.settingId)?.title ?? "已失效"}</small>
-                  )}
-                  {p.eventId && (
-                    <small>事件 · {board?.events.find((e) => e.id === p.eventId)?.title ?? "已失效"}</small>
-                  )}
-                  {p.secretId && (
-                    <small>
-                      秘密 · {board?.world?.secrets.find((s) => s.id === p.secretId)?.title ?? "已失效"}
-                    </small>
-                  )}
-                </button>
-                {p.phase === "setup" &&
-                  (!used.length ||
-                    (!report?.items.some((row) => row.key === p.id) && !!p.leaves?.length)) && (
-                    <button className="fp-leave" onClick={() => leave(p.id)}>
-                      {p.leaves?.length ? "管理留白" : "预设留白"}
-                    </button>
-                  )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-      <h2>回收情况</h2>
+      <h2 className="fp-status">
+        回收情况
+        {report && !error && <span data-phase={report.status}>{statusText[report.status]}</span>}
+      </h2>
       {!!routes.length && (
         <>
           {routes.length > 6 && (
@@ -923,12 +887,14 @@ function Notebook({ active, projectId, board, editor, chapters, docs, navigate, 
       {error ? (
         <small role="alert">{error}</small>
       ) : report ? (
-        <div className="fp-summary">
-          <strong data-phase={report.status}>{statusText[report.status]}</strong>
-          <small>
+        countHost && createPortal(
+          <>
+            {current && <span>{routes.find(r => r.id === current)?.title} · </span>}
+            {data?.result.incomplete && "可见部分 · "}
             已回收 {report.resolved} · 待交代 {report.pending} · 留白 {report.deferred}
-          </small>
-        </div>
+          </>,
+          countHost,
+        )
       ) : (
         <small>正在核对阅读顺序…</small>
       )}
@@ -943,7 +909,7 @@ function Notebook({ active, projectId, board, editor, chapters, docs, navigate, 
         return (
           <div key={i} className="fp-source">
             <button onClick={() => navigate(row.documentId, h?.tokenId || null, active.id, h?.index)}>
-              <small data-phase={row.issue ? "review" : row.phase === "setup" ? "open" : "resolved"}>
+              <small data-phase={row.issue ? "review" : row.phase === "setup" ? "open" : row.stage ? "stage" : "resolved"}>
                 {row.phase === "setup"
                   ? row.repeat
                     ? "再次铺垫"
@@ -982,11 +948,13 @@ function Notebook({ active, projectId, board, editor, chapters, docs, navigate, 
       })}
       {panel?.kind === "form" && (
         <PlanForm
+          current={current}
           docs={docs}
           board={board}
           routes={routes}
           options={options}
           initial={panel.plan}
+          hits={hits}
           existing={existing(panel.plan)}
           save={save}
           close={close}

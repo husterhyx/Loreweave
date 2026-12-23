@@ -53,6 +53,10 @@ export const FlagToken = Node.create({
       },
       planId: { default: null, parseHTML: el => el.dataset.planId ?? null, renderHTML: a => a.planId ? {"data-plan-id":a.planId}:{} },
       setupIds: { default: null, parseHTML: el => { try { const ids=JSON.parse(el.dataset.setupIds??"null");return Array.isArray(ids)?ids:null } catch {return null} }, renderHTML:a=>a.setupIds ? {"data-setup-ids":JSON.stringify(a.setupIds)}:{} },
+      stageExplicit: {
+        default: false, parseHTML: el => el.dataset.stageExplicit === "true",
+        renderHTML: a => a.stageExplicit ? { "data-stage-explicit": "true" } : {},
+      },
       stage: { default: false, parseHTML:el=>el.dataset.stage==="true", renderHTML:a=>a.stage?{"data-stage":"true"}:{} },
       tokenId: {
         default: null,

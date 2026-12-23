@@ -1,6 +1,6 @@
 [package]
 name = "loreweave"
-version = "2.0.1"
+version = "2.0.2"
 description = "A local-first rich-text editor for story creation"
 authors = ["Loreweave"]
 edition = "2021"
@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
+aho-corasick = "1"
 tauri = { version = "2.13.1", features = ["protocol-asset"] }
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 rusqlite = { version = "0.38", features = ["bundled", "backup"] }

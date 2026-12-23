@@ -1096,7 +1096,7 @@ fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
     );
     Ok(result)
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn project_timeline(project_id: String) -> Result<Value> {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();
     let c = store::open_database(&project_id)?;

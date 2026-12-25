@@ -77,6 +77,9 @@ export type Run = {
 };
 export type Projection = { board: Board; run: Run };
 export const emptyStory: Story = { groups: [], nodes: [], links: [], routes: [], overrides: [] };
+export function hasRouteStructure(story?: Story) {
+  return !!(story?.nodes.length || story?.overrides.length || story?.routes.length);
+}
 export const uid = () => crypto.randomUUID();
 export function initialRule(kind: Rule["kind"]): Rule {
   if (kind === "manual") return { kind, label: "", value: "unknown" };

@@ -18,6 +18,7 @@ import {
 import { scopeTitle } from "./PassageTools";
 import SearchSelect, { documentChoice } from "./SearchSelect";
 import SceneForm from "./SceneForm";
+import { povProblem } from "../lib/settings";
 import { scopeFromAttrs } from "../lib/branches";
 
 type Card = { scene: Scene; doc?: ProjectDocument; index: number; count?: number };
@@ -63,7 +64,7 @@ export default function SceneBoard({
     dialog.showModal();
     return () => dialog.close();
   }, []);
-  const names = useMemo(() => new Map(docs.map((d) => [d.id, d.title])), [docs]);
+  const byId = useMemo(() => new Map(docs.map((d) => [d.id, d])), [docs]);
   const rows = useMemo(
     () =>
       chapters.map((doc) => ({
@@ -78,11 +79,12 @@ export default function SceneBoard({
     [chapters],
   );
   const total = rows.reduce((a, r) => a + r.cards.length, 0);
-  const name = (id?: string) => (id ? (names.get(id) ?? "设定已移除") : "");
+  const name = (id?: string) => (id ? (byId.get(id)?.title ?? "设定已移除") : "");
   const details = (s: Scene) =>
     [
       name(s.place),
       s.view === "limited" ? name(s.pov) + "视角" : s.view && s.view !== "unset" ? views[s.view] : "",
+      s.view === "limited" && povProblem(byId.get(s.pov ?? "")) ? "视角资料待核对" : "",
     ].filter(Boolean);
   const route = (card: Card) =>
     scopeTitle(card.doc ? routeOf(card.doc, card.scene) : card.scene.storyScope, board);

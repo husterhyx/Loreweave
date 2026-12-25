@@ -866,6 +866,22 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
         "branches" => return branches::edit(c, b, a),
         "world" => return world::edit(c, b, a),
         "save" => {
+            if let Some(index) = a.get("expectedImpactIndex") {
+                if !time::impact_index(c, index)? {
+                    return Err("VERSION_CONFLICT: 预览的时间依据、正文或伏笔关联已变化，草稿已保留。请刷新后重新比较。".into());
+                }
+            }
+            // The board revision does not include edits to the cited prose.
+            // Check the preview's evidence in the same transaction as the event.
+            if let Some(expected) = a.get("expectedImpactDocuments") {
+                let documents = expected.as_object().ok_or("INVALID_ARGUMENT: expectedImpactDocuments")?;
+                for (id, revision) in documents {
+                    let revision = revision.as_str().ok_or("INVALID_ARGUMENT: document revision")?;
+                    if !super::reads::lookup(c, id)?.is_some_and(|d| d.revision == revision) {
+                        return Err("VERSION_CONFLICT: 预览中的资料已变化，草稿已保留。请刷新后重新比较。".into());
+                    }
+                }
+            }
             let (mut e, mut base) = prepare(c, b, &a["event"], true)?;
             if a["detachSame"] == true && !base.is_empty() {
                 b.detach_same(&e.id)?;
@@ -1024,6 +1040,61 @@ fn apply(c: &Connection, b: &mut Board, a: &Value) -> Result<String> {
     }
     Ok(selected)
 }
+fn display_times(e: &Event, times: &planning::SimultaneousTimes, v: &mut Value) {
+    let resolved = times.view(e);
+    v["schedules"] = json!(resolved.slots());
+    if let Some(slots) = v["schedules"].as_array_mut() {
+        for s in slots {
+            if let Some(from) = times.from(e, s["timelineId"].as_str().unwrap_or_default()) {
+                s["inheritedFrom"] = json!(from);
+            }
+        }
+    }
+    if times.from(e, &e.timeline_id).is_some() {
+        v["start"] = json!(resolved.start);
+        v["at"] = json!(resolved.at);
+        v["sequence"] = json!(resolved.sequence);
+    }
+    if let Some(lines) = times.conflict_lines(e) {
+        v["timeConflict"] = json!(true);
+        v["timeConflictLines"] = json!(lines);
+    }
+}
+
+// Run the same edit on a private board. Only timing fields can enter this
+// path. It never calls Board::save or changes the project's revision.
+fn preview_times(c: &Connection, revision: &str, event: &Value, detach: bool) -> Result<Value> {
+    let mut b = Board::load(c)?;
+    if doc::hash(&json!(b)) != revision {
+        return Err(conflict());
+    }
+    let patch = json!({
+        "eventId":string(event, "eventId")?, "expectedRevision":string(event, "expectedRevision")?,
+        "schedules":event["schedules"], "relations":event["relations"], "progress":event["progress"]
+    });
+    apply(c, &mut b, &json!({"type":"save","event":patch,"detachSame":detach}))?;
+    let times = planning::SimultaneousTimes::new(&b);
+    let mut result = json!({});
+    for e in &b.events {
+        let mut row = json!({"relations":e.relations});
+        display_times(e, &times, &mut row);
+        result[&e.id] = row;
+    }
+    Ok(result)
+}
+
+#[tauri::command(async)]
+pub(crate) fn preview_event_times(
+    project_id: String,
+    expected_revision: String,
+    event: Value,
+    detach_same: bool,
+) -> Result<Value> {
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    let c = store::open_read_only(&project_id)?;
+    preview_times(&c, &expected_revision, &event, detach_same)
+}
+
 fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
     let mut cache = Cache::default();
     let mut result = json!(b);
@@ -1053,28 +1124,15 @@ fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
     result["projectType"] = json!(memory::Profile::load(c)?.project_type);
     let times = planning::SimultaneousTimes::new(b);
     let pending_times = planning::SimultaneousTimes::default();
-    let mut row = |e: &Event, times: &planning::SimultaneousTimes| -> Result<Value> {
+    let mut row = |e: &Event, pending: bool| -> Result<Value> {
         let mut v = json!(e);
         v["revision"] = json!(e.revision());
-        let resolved = times.view(e);
-        v["schedules"] = json!(resolved.slots());
-        if let Some(slots) = v["schedules"].as_array_mut() {
-            for s in slots {
-                if let Some(from) = times.from(e, s["timelineId"].as_str().unwrap_or_default()) {
-                    s["inheritedFrom"] = json!(from);
-                }
-            }
-        }
-        if times.from(e, &e.timeline_id).is_some() {
-            v["start"] = json!(resolved.start);
-            v["at"] = json!(resolved.at);
-            v["sequence"] = json!(resolved.sequence);
+        display_times(e, if pending { &pending_times } else { &times }, &mut v);
+        if pending && e.violates_own_constraints(b) {
+            v["timeConflict"] = json!(true);
         }
         v.as_object_mut().unwrap().remove("extraTimes");
         v.as_object_mut().unwrap().remove("moves");
-        if times.conflict(e) || resolved.time_conflict(b) {
-            v["timeConflict"] = json!(true);
-        }
         for (i, s) in e.sources.iter().enumerate() {
             let (state, position) = cache.state(c, s)?;
             v["sources"][i]["state"] = json!(state);
@@ -1085,13 +1143,13 @@ fn display(c: &Connection, b: &Board, selected: String) -> Result<Value> {
     result["events"] = Value::Array(
         ordered
             .into_iter()
-            .map(|e| row(e, &times))
+            .map(|e| row(e, false))
             .collect::<Result<_>>()?,
     );
     result["pending"] = Value::Array(
         b.ordered_pending()
             .into_iter()
-            .map(|p| Ok(json!({"id":p.id,"base":p.base,"event":row(&p.event, &pending_times)?})))
+            .map(|p| Ok(json!({"id":p.id,"base":p.base,"event":row(&p.event, true)?})))
             .collect::<Result<_>>()?,
     );
     Ok(result)

@@ -1,19 +1,15 @@
 import type { JSONContent } from "@tiptap/core";
-import { snapshot, timeMoments, worldOf } from "./relations";
+import { snapshot, timeMoments, worldOf, type Change, type RecordAt } from "./relations";
 import { manuscript, type Scene, type SceneRange } from "./scenes";
 import type { ProjectDocument } from "./project-api";
 import { roles, type Board } from "./timeline";
 import type { Times } from "./storyTime";
 import type { Review } from "./reviews";
+import { sourceBlock } from "./sourceText";
 
-function prose(node: JSONContent): string {
-  if (node.type === "hardBreak") return "\n";
-  if (node.type === "image") return "[图片]";
-  return node.text ?? node.content?.map(prose).join("") ?? "";
-}
 export function sceneDetails(doc: ProjectDocument, r: SceneRange, board?: Board, reviews: Review[] = []) {
   const blocks = manuscript(doc.content).content ?? [];
-  const text = blocks.map(prose);
+  const text = blocks.map(sourceBlock);
   const passage = text.slice(r.start, r.end).join("\n");
   const full = text.join("\n");
   const mentions = new Set<string>(),
@@ -44,7 +40,7 @@ export function sceneDetails(doc: ProjectDocument, r: SceneRange, board?: Board,
       const via = new Set<string>();
       if (anchors.has(e.id)) via.add("时间锚点");
       for (const s of e.sources)
-        if (s.documentId === doc.id && s.state !== "missing" && contains(s.excerpt)) via.add(roles[s.role]);
+        if (s.documentId === doc.id && (!s.state || s.state === "current") && contains(s.excerpt)) via.add(roles[s.role]);
       if (!via.size && r.scene.events?.includes(e.id)) via.add("计划");
       return via.size ? [{ id: e.id, title: e.title, via: [...via].join("、") }] : [];
     });
@@ -52,26 +48,42 @@ export function sceneDetails(doc: ProjectDocument, r: SceneRange, board?: Board,
   return { passage, mentions, anchors, flags, events, threads };
 }
 
-// Only check secrets explicitly connected to the depicted events. A mention of
-// a character or a planned event is not evidence of a revelation.
-export function povCheck(s: Scene, b: Board, times: Times, events: Set<string>) {
+// Events select the information to inspect, never the time of acquisition.
+// The caller supplies the telling position and its independently projected route.
+export function povCheck(s: Pick<Scene, "view" | "pov">, b: Board, times: Times, events: Set<string>,
+  original = b, resolved?: ReturnType<typeof snapshot>) {
   if (s.view !== "limited" || !s.pov) return [];
   const linked = worldOf(b).secrets.filter((secret) => secret.eventIds.some((id) => events.has(id)));
   if (!linked.length) return [];
-  const uncertain = !times.size || [...times.values()].some((t) => t.point.warning);
-  const state = uncertain ? null : snapshot(b, timeMoments(times));
+  const moments = timeMoments(times);
+  const uncertain = !times.size || b.orderWarning || moments.some(t => t.uncertain);
+  const state = uncertain ? null : resolved ?? snapshot(b, moments);
+  const mine = (f: Change) => f.kind === "knowledge" && f.subject === s.pov;
+  const conflicts = new Set<string>(), pending = new Set<string>();
+  const unknown = new Set(b.uncertainEvents);
+  if (state && (state.conflicts.size || unknown.size)) {
+    for (const e of original.events) {
+      for (const f of e.changes ?? []) {
+        if (!mine(f) || !f.target) continue;
+        if (state.conflicts.has(f.id)) conflicts.add(f.target);
+        if (unknown.has(e.id)) pending.add(f.target);
+      }
+    }
+  }
+  const current = new Map<string, RecordAt>();
+  for (const row of state?.now.values() ?? []) {
+    if (mine(row.fact) && row.fact.target) {
+      if (current.has(row.fact.target)) conflicts.add(row.fact.target);
+      current.set(row.fact.target, row);
+    }
+  }
   return linked.map((secret) => {
-    const item = state?.rows.find(
-      (r) => r.fact.kind === "knowledge" && r.fact.subject === s.pov && r.fact.target === secret.id,
-    );
-    const label =
-      !state || state.conflicts.size || state.issues.length
-        ? "待核对"
-        : item?.fact.value === "知情"
-          ? "已知情"
-          : item
-            ? "仅有线索"
-            : "无知情记录";
-    return { id: secret.id, title: secret.title, label };
+    const item = current.get(secret.id);
+    const reason = !state ? "讲述时间待确定" : pending.has(secret.id) ? "相关事件条件未定"
+      : conflicts.has(secret.id) ? "依据冲突" : item?.warning;
+    const label = reason ? "待核对" : !item ? "无知情记录" : item.fact.ended ? "记录已结束"
+      : item.fact.value === "知情" ? "已知情" : "仅有线索";
+    return { id: secret.id, title: secret.title, label, reason, evidence: item,
+      eventIds: secret.eventIds.filter(id => events.has(id)) };
   });
 }

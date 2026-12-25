@@ -75,6 +75,16 @@ export const blankSetting = (): SettingProfile => ({
 export function typeLabel(doc: ProjectDocument) {
   return doc.setting?.custom || settingTypes[doc.setting?.base ?? "general"];
 }
+
+// Older projects allowed an untyped document as a scene POV. Keep that
+// selection editable, but do not use it to query structured knowledge.
+export function povProblem(doc?: ProjectDocument): string | undefined {
+  if (!doc || doc.kind !== "setting") return "原视角设定已失效，请重新选择人物。";
+  if (!doc.setting) return "尚未填写人物资料。请在原设定中选择人物类型并补充简介。";
+  if (doc.setting.base === "character") return;
+  if (doc.setting.base === "group") return "群体可在关系中心查询知情情况。本场视角请选择具体人物。";
+  return "当前类型为「" + typeLabel(doc) + "」，请重选人物或核对原设定类型。";
+}
 export function settingText(doc: ProjectDocument) {
   const p = doc.setting;
   return p

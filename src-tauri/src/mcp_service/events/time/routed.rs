@@ -29,7 +29,28 @@ pub(super) struct Page {
     pub id: String,
     pub attrs: Value,
     pub marks: Vec<(Pos, Value, Option<Value>)>,
+    pub linked: bool,
     routes: BTreeSet<String>,
+}
+
+// Matches bodyTime().eventLinks, including leaf blocks and inline marks.
+// Check each scope explicitly, even when a child overrides its parent.
+fn references_event(tree: &Value, event: &str) -> bool {
+    fn follows(attrs: &Value, event: &str) -> bool {
+        let scope = &attrs["storyScope"];
+        scope["kind"] == "event" && scope["id"] == event
+    }
+    fn passage(node: &Value, event: &str) -> bool {
+        follows(&node["attrs"], event)
+            || node["marks"].as_array().into_iter().flatten().any(|m| follows(&m["attrs"], event))
+            || node["content"].as_array().into_iter().flatten().any(|n| passage(n, event))
+    }
+    follows(&tree["attrs"], event) || tree["content"].as_array().into_iter().flatten().any(|block| {
+        let scene = &block["attrs"]["sceneBoundary"];
+        let planned = !field(scene, "id").is_empty() && (follows(scene, event)
+            || scene["events"].as_array().is_some_and(|ids| ids.iter().any(|id| id == event)));
+        planned || passage(block, event)
+    })
 }
 
 // An unmarked sentence can inherit a route's clock. Inspect its scope even
@@ -53,12 +74,14 @@ pub(super) fn manuscript(
     c: &Connection,
     replace: Option<(&str, &Value)>,
     dependencies: bool,
+    impact_event: Option<&str>,
 ) -> Result<Vec<Page>> {
     let mut stmt = c.prepare("SELECT d.id,CASE WHEN instr(d.content,'\"timeAnchor\"') OR instr(d.content,'\"timeMode\"')
-        OR instr(d.content,'\"routeId\"') OR instr(d.content,'\"storyScope\"') OR instr(d.content,'\"storyRoute\"') THEN d.content END
+        OR instr(d.content,'\"routeId\"') OR instr(d.content,'\"storyScope\"') OR instr(d.content,'\"storyRoute\"')
+        OR (?1 AND instr(d.content,'\"sceneBoundary\"')) THEN d.content END
         FROM documents d LEFT JOIN directories f ON d.directory_id=f.id WHERE d.kind='body'
         ORDER BY f.id IS NULL,f.sort_order,f.created_at,f.id,d.sort_order,d.id").map_err(err)?;
-    let mut rows = stmt.query([]).map_err(err)?;
+    let mut rows = stmt.query([impact_event.is_some()]).map_err(err)?;
     let mut pages = Vec::new();
     while let Some(row) = rows.next().map_err(err)? {
         let id: String = row.get(0).map_err(err)?;
@@ -97,6 +120,7 @@ pub(super) fn manuscript(
         pages.push(Page {
             id,
             attrs: attrs.clone(),
+            linked: impact_event.is_some_and(|event| references_event(tree, event)),
             routes,
             marks,
         });
@@ -108,7 +132,7 @@ impl Index {
     // Project each referenced route once, sharing it across all dependent
     // chapters. Explicit route reviews already have their own projected index.
     pub(in crate::mcp_service) fn dependencies(c: &Connection, b: &Board) -> Result<Self> {
-        let pages = manuscript(c, None, true)?;
+        let pages = manuscript(c, None, true, None)?;
         let mut index = Self::build(b, &pages);
         let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for page in &pages {
@@ -178,7 +202,7 @@ pub(super) fn at(
         request["routeId"] = json!(ids[0]);
     }
     let base = Board::load(c)?;
-    let pages = manuscript(c, None, false)?;
+    let pages = manuscript(c, None, false, None)?;
     if ids.len() > 1 && explicit.is_none() {
         let mut views = Vec::new();
         for route in ids {

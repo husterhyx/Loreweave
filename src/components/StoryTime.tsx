@@ -89,6 +89,7 @@ export function useStoryTime({
   const [draft, edit] = useState<Draft>();
   const [focus, jump] = useState<Point>();
   const seq = useRef(0);
+  const [timelineStatus, setTimelineStatus] = useState<"loading" | "ready" | "failed">("loading");
   const currentProject = useRef(projectId);
   useLayoutEffect(() => {
     currentProject.current = projectId;
@@ -96,10 +97,13 @@ export function useStoryTime({
   const refresh = useCallback(() => {
     if (!projectId || currentProject.current !== projectId) return;
     const n = ++seq.current;
+    setTimelineStatus("loading");
     timelineApi
       .load(projectId)
       .then((board) => {
-        if (seq.current === n) setData(current => {
+        if (seq.current !== n) return;
+        setTimelineStatus("ready");
+        setData(current => {
           if (current?.id === projectId && current.board.revision === board.revision && current.board.storyRevision) {
             return { id: projectId, board: { ...board, storyRevision: current.board.storyRevision } };
           }
@@ -107,7 +111,9 @@ export function useStoryTime({
         });
       })
       .catch(() => {
-        if (seq.current === n) status("时间线暂时不可用，已保留正文时间标记");
+        if (seq.current !== n) return;
+        setTimelineStatus("failed");
+        status("时间线暂时不可用，已保留正文时间标记");
       });
   }, [projectId, status]);
   function applyPreferences(preferences: CollaborationSave) {
@@ -117,6 +123,7 @@ export function useStoryTime({
     // changed the story. Only carry projections over a verified single write.
     if (board?.revision !== previousRevision) return refresh();
     ++seq.current;
+    setTimelineStatus("ready");
     setData(current => {
       if (current?.id !== projectId || current.board.revision !== previousRevision) return current;
       return {
@@ -142,7 +149,7 @@ export function useStoryTime({
   const selectTime = useMemo(() => timeInputs<ProjectDocument>(), [projectId]);
   const timelineDocs = useMemo(() => selectTime(docs), [selectTime, docs]);
   const baseChapters = useMemo(() => storyTime(timelineDocs, board), [timelineDocs, board]);
-  const { routes, loading } = useBodyRoutes(projectId, board, timelineDocs, activeId);
+  const { routes, loading, inspectRoute } = useBodyRoutes(projectId, board, timelineDocs, activeId);
   const active = docs.find((doc) => doc.id === activeId);
   // Read both values from the same editor snapshot, never the previous
   // document's last cursor while the new editor is being attached.
@@ -322,6 +329,7 @@ export function useStoryTime({
     };
     const b = await timelineApi.save(projectId, board.revision, { type: "save", event: eventInput(event) });
     ++seq.current;
+    setTimelineStatus("ready");
     setData({ id: projectId, board: b });
     backup();
     return b.events.find((e) => e.id === b.selected)!;
@@ -360,6 +368,9 @@ export function useStoryTime({
     chapters,
     chapter,
     chapterForRoute,
+    routes,
+    loading,
+    inspectRoute,
     editor,
     hidden,
     hide,
@@ -380,6 +391,7 @@ export function useStoryTime({
     locate,
     hover,
     openRelations,
+    timelineStatus,
     refresh,
     applyPreferences,
     preferences: data?.id === projectId ? data?.preferences : undefined,

@@ -332,6 +332,7 @@ export default function App() {
     if (activeProjectId.current !== next?.id) {
       clearExternalRefresh();
       setLinkBatch(null);
+      setRecallFocus(undefined);
       profileRequest.current++;
       setProfileDraft(null);
       setSavingDocumentForm(false);
@@ -412,6 +413,7 @@ export default function App() {
   const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
   const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string; exact?: boolean } | null>(null);
   const searchFocusSequenceRef = useRef(0);
+  const [recallFocus, setRecallFocus] = useState<import("../components/recall").RecallRequest>();
   const [outlineFocusRequest, setOutlineFocusRequest] = useState<{ id: number; index: number } | null>(null);
   const outlineFocusSequenceRef = useRef(0);
   const sidebarNavRef = useRef<HTMLElement | null>(null);
@@ -1305,6 +1307,7 @@ export default function App() {
   }
   function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean; readingPosition?: "start" | "end" } = {}) {
     if (!project || !workspaceDocs.some((document) => document.id === documentId)) return;
+    setRecallFocus(undefined);
     const nextPreview = options.preview ?? preview;
     const currentScroll = persistCurrentWorkspace();
     const targetScroll = options.readingPosition === "start" ? 0 : storedScrollTop(project.id, documentId);
@@ -1533,7 +1536,7 @@ export default function App() {
       const board = await timelineApi.load(project.id);
       if (!current()) return;
       let source;
-      if (request.stamp && !request.stamp.eventId && active?.kind === "body") {
+      if (request.edit && request.stamp && !request.stamp.eventId && active?.kind === "body") {
         const latest = await projectApi.readDocument(project.id, active.id);
         if (!current()) return;
         if (latest?.revision) source = { id: active.id, revision: latest.revision, excerpt };
@@ -1712,13 +1715,13 @@ export default function App() {
     setQuery("");
     setStatus(projects.length ? "选择一个项目继续创作，或创建新的故事世界" : "创建一个项目，开始编织故事世界");
   }
-  async function editSetting(doc: ProjectDocument) {
+  async function editSetting(doc: ProjectDocument, originId = doc.id) {
     if (!project || doc.kind !== "setting") return;
     const navigation = selecting.current;
     const request = ++profileRequest.current;
     const editGeneration = workspaceEditGeneration.current;
     const current = () => isActiveProject(navigation) && request === profileRequest.current &&
-      formContext.current.activeId === doc.id && !formContext.current.dialog;
+      formContext.current.activeId === originId && !formContext.current.dialog;
     try {
       await flushPendingSave();
       await settleLocalWrites();
@@ -3330,6 +3333,10 @@ export default function App() {
           {active ? (
             <>
               {active.kind==="body"&&sceneTools&&<ScenePanel key={"scene-panel:"+project.id+":"+active.id} doc={active} docs={documents} story={story} preview={preview} open={showScenes}
+                editSetting={doc=>void editSetting(doc, active.id)}
+                relations={(focus,routeId,stamp)=>void openRelations({focus,routeId,stamp,tab:"history"})}
+                recall={recallFocus?.projectId===project.id && recallFocus.documentId===active.id ? recallFocus : undefined}
+                consumed={()=>setRecallFocus(undefined)}
                 ask={id=>void openReviews(undefined,undefined,false,undefined,id)}
                 event={eventId=>void openTimeline({eventId})} review={id=>void openReviews(undefined,id)} link={id=>navigateToDocument(id,{preview:false})} threads={reviews.board.threads}/>}
               {preview && active.kind === "body" && story.board && (
@@ -3653,8 +3660,16 @@ export default function App() {
         <Suspense fallback={<div role="status" className="lw-opening">正在打开时间线…</div>}><Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={active?.recovery ? null : activeId}
           request={timelineSession.request} paused={timelineSession.paused} preferences={story.preferences}
+          refreshDocuments={()=>refreshExternalChanges()}
           audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
+          inspectRecall={sceneTools ? (documentId,eventId,excerpt,revision)=>{
+            navigateToDocument(documentId, { preview: false });
+            pendingScrollRestoreRef.current=null;
+            setSearchFocusRequest(null);
+            if (story.board?.revision !== revision && story.timelineStatus !== "loading") story.refresh();
+            setRecallFocus({projectId:project.id,documentId,eventId,excerpt,revision});
+          } : undefined}
           ready={() => !mcpBusyRef.current()} close={() => setTimelineSession({ ...timelineSession, paused: true })}
           onSaved={(changed,preferences)=>{
             if(preferences) story.applyPreferences(preferences);

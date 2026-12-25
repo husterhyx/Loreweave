@@ -288,7 +288,9 @@ pub(in crate::mcp_service) fn read(c: &Connection, a: &Value, name: &str) -> Res
             v["inheritedFrom"] = json!(from)
         }
         v["revision"] = json!(e.revision());
-        if times.conflict(e) || resolved.time_conflict(&b) {
+        if (candidate && e.violates_own_constraints(&b))
+            || line.map_or_else(|| times.conflict(e), |l| times.conflict_on(e, l))
+        {
             v["timeConflict"] = json!(true);
         }
         if let Some(anchors) = usage.get(&e.id) {
@@ -525,7 +527,7 @@ impl Board {
                 if let Some(from) = times.from(e, line.unwrap_or(&e.timeline_id)) {
                     item["inheritedFrom"] = json!(from)
                 }
-                if times.conflict(e) || resolved.time_conflict(self) {
+                if line.map_or_else(|| times.conflict(e), |l| times.conflict_on(e, l)) {
                     item["timeConflict"] = json!(true)
                 }
                 item.as_object_mut()
@@ -591,7 +593,9 @@ impl Board {
             if let Some(from) = times.from(e, local.unwrap_or(&e.timeline_id)) {
                 v["inheritedFrom"] = json!(from)
             }
-            if times.conflict(e) || resolved.time_conflict(self) {
+            if shared.is_some_and(|t| t.conflict)
+                || local.map_or_else(|| times.conflict(e), |l| times.conflict_on(e, l))
+            {
                 v["timeConflict"] = json!(true);
             }
             if !e.people.is_empty() {

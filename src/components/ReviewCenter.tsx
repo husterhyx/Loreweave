@@ -1,5 +1,6 @@
 import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
 import { chapterScenes, routeOf, sceneTitle, singleRoute } from "../lib/scenes";
+import { povProblem } from "../lib/settings";
 import AuditPanel from "./AuditPanel";
 import type { AuditOpen, AuditPreview } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
@@ -289,7 +290,8 @@ export default function ReviewCenter({
   const range = sceneId && active ? chapterScenes(active).find(r => r.scene.id === sceneId) : undefined;
   const character = range?.scene.view === "limited" ? doc(range.scene.pov) : undefined;
   const sceneOnly = scope === "当前场景";
-  const sceneReady = !!(active && range && character?.kind === "setting");
+  const sceneIssue = range?.scene.view === "limited" ? povProblem(character) : "当前场景或限知人物已变化，请返回正文重新选择。";
+  const sceneReady = !!(active && range && character && !sceneIssue);
   const scoped = threads.filter((t) => !current || t.documentId === activeId);
   const pending = scoped.filter(needsReview).length;
   const stale = scoped.filter((t) => t.stale).length;
@@ -602,7 +604,7 @@ export default function ReviewCenter({
               {sceneOnly && <blockquote>
                 {sceneReady && range && character
                   ? `${sceneTitle(range.scene)} · 第 ${range.start+1} 至 ${range.end} 段 · ${character.title}的限知视角`
-                  : "当前场景或限知人物已变化，请返回正文重新选择。"}
+                  : sceneIssue}
               </blockquote>}
               <label>
                 检查方向

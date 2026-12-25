@@ -14,7 +14,7 @@ import type {StoryModel} from "./StoryTime";
 import SettingCard, { SettingHistoryDialog } from "./SettingCard";
 import { SceneBoundary, sceneHeaders, dispatchScene, sceneKey, crossesSceneBoundary } from "./SceneBoundary";
 import type { SettingHistory } from "../lib/storyTime";
-import { reviewKey, reviewPlugin, textMap } from "./reviewMarks";
+import { reviewKey, reviewPlugin, selectionSource, textMap } from "./reviewMarks";
 import type { Review } from "../lib/reviews";
 import { EditorContent, useEditor } from "@tiptap/react";
 import type { Editor } from "@tiptap/core";
@@ -652,14 +652,14 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     {!preview && !linkPickerOpen && menu.visible && <div ref={toolbarRef} className={`selection-toolbar is-${menu.placement}`} style={{ left: menu.left, top: menu.top }} onMouseDown={(event) => event.preventDefault()}>
       {onReview && <button title="添加批注或审阅选区" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;
-        const selection=editor.state.doc.textBetween(from,to,"\n",n=>n.type.name==="timeAnchor"?"":n.type.name==="flagToken"?n.attrs.title:n.type.name==="image"?"[图片]":"\n").trim();
+        const selection=selectionSource(editor.state.doc,from,to);
         hideMenu(); if(selection)onReview(selection);
       }}>评</button>}
       {sceneTools&&<button title="将选中段落设为场景" onMouseDown={keepSelection} onClick={()=>{hideMenu();dispatchScene(editor)}}>场</button>}
       {story&&<button title="为选区设置故事时间" onMouseDown={keepSelection} onClick={()=>{hideMenu();story.open()}}>时</button>}
       {onEvent && <button title="创建或关联时间线事件" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;
-        const selection=editor.state.doc.textBetween(from,to,"\n",n=>n.type.name==="timeAnchor"?"":n.type.name==="flagToken"?n.attrs.title:n.type.name==="image"?"[图片]":"\n").trim();
+        const selection=selectionSource(editor.state.doc,from,to);
         hideMenu(); if(selection)onEvent(selection);
       }}>事</button>}
       {onRemember && <button title="添加到项目记忆" onMouseDown={keepSelection} onClick={() => {

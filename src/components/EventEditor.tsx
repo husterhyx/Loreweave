@@ -1,7 +1,8 @@
 import { Condition } from "./BranchForms";
 import { emptyStory, initialRule } from "../lib/branches";
 import { ChangesEditor, changeError, bindFields } from "./FactEditor";
-import EventSchedules from "./EventSchedules";
+import EventSchedules, { useDraftSchedules } from "./EventSchedules";
+import { useEventImpact } from "./EventImpact";
 import { useEffect, useMemo, useState } from "react";
 import { Copy, GitBranch, ListTree, Plus, X } from "lucide-react";
 import { matchesSetting } from "../lib/settings";
@@ -10,6 +11,7 @@ import type { ProjectDocument } from "../lib/project-api";
 import {
   blank,
   dateLabel,
+  detachesSame,
   eventInput,
   levels,
   stages,
@@ -275,6 +277,7 @@ type Props = {
   busy: boolean;
   cancel: () => void;
   save: (action: Record<string, unknown>) => void;
+  impactConflict?: boolean;
 };
 export default function EventEditor({
   projectId,
@@ -288,6 +291,7 @@ export default function EventEditor({
   busy,
   cancel,
   save,
+  impactConflict = false,
 }: Props) {
   const active = docs.find((d) => d.id === activeId);
   const memory = request?.memory;
@@ -311,7 +315,8 @@ export default function EventEditor({
     }
     return item;
   }
-  const [draft, set] = useState(() => seed(initial));
+  const [form, set] = useState(() => seed(initial));
+  const { draft, scheduleBoard } = useDraftSchedules(board, form);
   useEffect(() => {
     if (!createdTimelineId) return;
     set((d) => {
@@ -353,12 +358,22 @@ export default function EventEditor({
   const patch = (v: Partial<StoryEvent>) => set((d) => ({ ...d, ...v }));
 
   const pendingDetach = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === false);
-  const detachSame = schedules(draft).some((s) => s.position === "waiting" && s.detachSame === true);
+  const detachSame = detachesSame(draft);
   const incomplete =
     !!changeError(bindFields(board, draft.changes ?? [])) ||
     pendingDetach ||
     schedules(draft).some((s) => (s.position === "before" || s.position === "after") && !s.relativeTo);
   const outdated = !!draft.id && board.events.find((e) => e.id === draft.id)?.revision !== draft.revision;
+  const next = {
+    ...draft,
+    ...(detachSame ? { relations: draft.relations.filter((r) => r.kind !== "same") } : {}),
+    people: linked.map((a) => a.name),
+    participantIds: linked.some((a) => a.id) ? linked.map((a) => a.id) : [],
+    placeId: draft.placeId ?? "",
+    tags: split(tags),
+  };
+  const impact = useEventImpact(board, docs, next, impactConflict, projectId);
+  const canSave = !busy && !outdated && !incomplete && !impact.blocked && !!draft.title.trim();
   const events = useMemo(() => {
     const clocks = new Map(board.clocks.map((c) => [c.id, c]));
     return board.events.map((e) => {
@@ -382,18 +397,14 @@ export default function EventEditor({
       className="tl-editor"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!busy && !outdated && !incomplete && draft.title.trim())
+        if (canSave)
           save({
             type: "save",
             ...(detachSame ? { detachSame: true } : {}),
+            ...impact.guard,
             event: eventInput({
-              ...draft,
+              ...next,
               ...(draft.changes ? { changes: bindFields(board, draft.changes) } : {}),
-              ...(detachSame ? { relations: draft.relations.filter((r) => r.kind !== "same") } : {}),
-              people: linked.map((a) => a.name),
-              participantIds: linked.some((a) => a.id) ? linked.map((a) => a.id) : [],
-              placeId: draft.placeId ?? "",
-              tags: split(tags),
             }),
             memoryId: memory?.id,
             memoryRevision: memory?.revision,
@@ -406,11 +417,12 @@ export default function EventEditor({
         <button type="button" disabled={busy} onClick={cancel}>
           取消
         </button>
-        <button className="memory-primary" disabled={busy || outdated || incomplete || !draft.title.trim()}>
+        <button className="memory-primary" disabled={!canSave}>
           保存事件
         </button>
       </div>
       <fieldset disabled={busy}>
+        {impact.panel}
         {!draft.id && <ExtractionRequest key={activeId} projectId={projectId} active={active} />}
         {outdated && (
           <div role="alert" className="tl-notice">
@@ -460,7 +472,7 @@ export default function EventEditor({
             placeholder="只填名称即可保存"
           />
         </label>
-        <EventSchedules board={board} draft={draft} patch={patch} createTimeline={createTimeline} />
+        <EventSchedules board={scheduleBoard} draft={draft} patch={patch} createTimeline={createTimeline} />
         <div className="lw-binding-list">
           <div className="lw-field-head">
             <b>参与者</b>
@@ -601,7 +613,7 @@ export default function EventEditor({
               </select>
             </div>
           ))}
-          <small>在正文选中文字，点「事」可追加来源。需重新定位时，移除旧来源并关联新选区。</small>
+          <small>在正文选中文字，点「事」可追加来源。选「回忆」可按讲述时点核对人物所知。需重新定位时，移除旧来源并关联新选区。</small>
           {active && !draft.sources.some((s) => s.documentId === active.id && !s.excerpt) && (
             <button
               type="button"

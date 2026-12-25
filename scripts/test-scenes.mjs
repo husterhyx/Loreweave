@@ -75,8 +75,35 @@ try {
     docs[1].content = JSON.stringify(second);
     const shared = location.search === "?shared";
     const structure = location.search === "?structure";
+    const recall = location.search === "?recall";
     const collaboration = { direct: true, directAnchors: true, world: { direct: true, initial: [], secrets: [], types: [], views: [], pending: [] } };
+    if (recall) {
+      localStorage.clear();
+      second.content[0].attrs = {sceneBoundary:{id:"memoir",title:"口述",view:"limited",pov:"d2",stage:"draft",
+        storyScope:{kind:"event",id:"find"}}};
+      docs[1].content = JSON.stringify(second);
+      delete docs[2].setting;
+      docs.push({ ...docs[1], id: "keys", kind: "flag", title: "旧钥匙", content: JSON.stringify({
+        type: "doc", content: [{ type: "flagPlan", attrs: {
+          id: "try-lock", title: "试开旧锁", phase: "payoff", stage: true, eventId: "knock",
+        } }],
+      }) });
+      collaboration.world.secrets.push({id:"letter",title:"信件下落",content:"信件的内容",settingIds:[],eventIds:["find"]});
+    }
     let revision = 1;
+    let letterDay = "1";
+    let parcelDay = "5";
+    if (location.search === "?order") {
+      localStorage.clear();
+      docs[0].content = JSON.stringify({ type: "doc", content: ["letter", "bell"].map((eventId, i) => ({
+        type: "paragraph", content: [
+          { type: "timeAnchor", attrs: { stamp: { id: eventId, eventId, name: "故事时间", timelineId: "main",
+            mode: "day", value: i ? "3" : "1", phase: "after" } } },
+          { type: "text", text: i ? "钟声传遍了长街。" : "她捡起了地上的信。" },
+        ],
+      })) });
+    }
+    if (recall) window.advanceRecall = () => { revision++; };
     window.previews = 0;
     window.preferenceWrites = 0;
     localStorage.setItem("loreweave.theme-mode", "light");
@@ -163,6 +190,8 @@ try {
             return structuredClone(docs.filter(d => a.documentIds.includes(d.id)));
           case "list_documents":
             return structuredClone(docs);
+          case "read_project_document":
+            return structuredClone(docs.find(d => d.id === a.documentId));
           case "list_setting_types":
           case "list_setting_type_colors":
             return {};
@@ -180,14 +209,60 @@ try {
               board: await window.__TAURI_INTERNALS__.invoke("project_timeline"),
               run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
             };
+          case "preview_event_times": {
+            const board = await window.__TAURI_INTERNALS__.invoke("project_timeline");
+            if (a.expectedRevision !== board.revision) throw Error("stale timeline");
+            const letter = a.event.eventId === "letter" && a.event.schedules[0];
+            if (letter) window.comparedTime = letter;
+            return Object.fromEntries(board.events.map(e => {
+              const row = e.id === a.event.eventId ? a.event : e;
+              const { timelineId, start, end, duration } = row;
+              const inherited = e.id === "letter" && letter && !letter.start && a.event.relations.length;
+              const conflict = letter && letter.start === "4" && (e.id === "bell" || location.search === "?outline");
+              return [e.id, { relations: row.relations, timeConflict: !!conflict,
+                schedules: inherited ? e.schedules : row.schedules ?? [{ timelineId, start, end, duration }] }];
+            }));
+          }
           case "save_timeline":
             if (a.expectedRevision !== String(revision)) throw Error("stale preferences");
+            if (location.search === "?order" && a.action.type === "save") {
+              const { eventId, schedules } = a.action.event;
+              if (eventId === "letter") letterDay = schedules[0].start;
+              else if (eventId === "parcel") parcelDay = schedules[0].start;
+              else throw Error("unexpected event");
+              revision++;
+              return { ...await window.__TAURI_INTERNALS__.invoke("project_timeline"), selected: eventId };
+            }
             if (a.action.type === "world") collaboration.world.direct = a.action.direct;
             else collaboration[a.action.type] = a.action.enabled;
             revision++;
             window.preferenceWrites++;
             return window.__TAURI_INTERNALS__.invoke("project_timeline");
           case "project_timeline":
+            if (location.search === "?outline" || location.search === "?order") {
+              const reverse = location.search === "?order";
+              const slot = { timelineId: "main", start: "3", at: "09:30", end: "", duration: "" };
+              const timed = day => ({ ...slot, revision: "v1", progress: "idea", people: [], tags: [], sources: [], documentIds: [], memoryIds: [],
+                ...(reverse && Number(day) > 3 ? { timeConflict: true, timeConflictLines: ["main"] } : {}) });
+              const base = timed(letterDay);
+              return { clocks: [{ id: "main", name: "故事时间", mode: "day" }], revision: String(revision),
+                selected: "", pending: [], views: [], direct: false, events: [
+                  { ...base, id: "bell", title: "钟声响起", schedules: [slot],
+                    relations: reverse ? [{ kind: "after", target: "letter" }] : [] },
+                  { ...base, id: "letter", title: "捡到信", start: reverse ? letterDay : "3", revision: String(revision),
+                    schedules: [reverse ? { ...slot, start: letterDay } : { ...slot, inheritedFrom: "bell" }],
+                    relations: reverse ? [] : [{ kind: "same", target: "bell" }] },
+                  ...(reverse ? [
+                    { ...timed(parcelDay), id: "parcel", title: "寄出包裹", start: parcelDay,
+                      schedules: [{ ...slot, start: parcelDay }], relations: [{ kind: "before", target: "arrival" }] },
+                    { ...timed(parcelDay), id: "arrival", title: "包裹送达", schedules: [slot], relations: [] },
+                  ] : []),
+                ] };
+            }
+            if (recall) {
+              window.recallLoaded = true;
+              if (window.delayRecall) await new Promise(resolve => { window.resumeRecall = resolve; });
+            }
             return {
               branches: structure ? {
                 nodes: [{ id: "join", groupId: "inn", kind: "merge", title: "旅店会合" }],
@@ -202,8 +277,14 @@ try {
                 { id: "inn", name: "旅店时间", mode: "free" },
               ],
               events: [
+                ...(recall && revision > 1 ? [{
+                  id: "find", title: "捡到信件", timelineId: "inn", start: "傍晚", end:"", duration:"",
+                  progress: "written", people: [], tags: [], relations: [], documentIds: [], memoryIds: [],
+                  sources: [{role:"recall", documentId:"d1", sourceRevision:"1", excerpt:"门外传来脚步声。", state:"current", position:0}],
+                }] : []),
                 {
                   id: "knock",
+                  ...(recall ? { changes: [{id:"k",kind:"knowledge",subject:"d2",target:"letter",value:"知情",phase:"during"}] } : {}),
                   timelineId: "inn",
                   title: "旅客敲门",
                   start: "深夜",
@@ -462,9 +543,203 @@ try {
   await title("引用块").click();
   await page.locator(".ProseMirror blockquote [data-time-id=night]").first().waitFor();
   await page.locator(".sc-more").click();
-  assert.match(await page.locator(".sc-context strong").innerText(), /开场 · 深夜 · 旅客敲门 · 进行中/);
+  assert.match(await page.locator(".sc-context > strong").innerText(), /开场 · 深夜 · 旅客敲门 · 进行中/);
   await button("编辑开场时间").click();
   await page.getByText("编辑时间节点", { exact: true }).waitFor();
+  await page.goto("http://127.0.0.1/?recall");
+  // The timeline opens with a newer source than the body. Hold the body
+  // refresh until we have observed the pending state following a single click.
+  await page.waitForFunction(() => window.recallLoaded);
+  await page.evaluate(() => window.advanceRecall());
+  await button("时间线").click();
+  await page.locator(".tl-card").filter({ hasText: "捡到信件" }).first().click();
+  await page.evaluate(() => { window.delayRecall = true; });
+  await button("核对这段").click();
+  await page.getByText(/正在同步回忆来源/).waitFor();
+  assert.equal(await page.getByText(/请重新关联原文/).count(), 0);
+  await page.evaluate(() => { window.delayRecall = false; window.resumeRecall(); });
+  await page.locator(".sc-pov").getByText(/尚未填写人物资料/).waitFor();
+  await page.locator(".sc-pov").getByText(/所述事件 · 捡到信件/).waitFor();
+  assert.equal(await page.getByText(/请重新关联原文/).count(), 0);
+  assert.ok(await button("请求本场视角审阅 ↗").isDisabled());
+  const original = await page.evaluate(() => window.docs[1].content);
+  // Simulate an intervening edit to the same setting. A failed save must
+  // leave the draft open, and cancelling must keep the chapter in place.
+  await button("查看设定 ↗").click();
+  await page.getByLabel(/主类型/).selectOption("character");
+  const summary = page.getByPlaceholder("用一两句话介绍这项设定");
+  await summary.fill("第一次填写");
+  await page.evaluate(() => { window.docs[2].revision = "2"; });
+  await button("保存设定").click();
+  await page.locator(".lw-profile-dialog").getByText(/stale/).waitFor();
+  assert.equal(await summary.inputValue(), "第一次填写");
+  await button("×", page.locator(".lw-profile-dialog header")).click();
+  await page.locator(".lw-profile-dialog").waitFor({ state: "detached" });
+  await page.locator(".sc-pov").getByText(/所述事件 · 捡到信件/).waitFor();
+  assert.equal(await page.evaluate(() => window.docs[2].setting), undefined);
+  assert.equal(await page.evaluate(() => window.docs[1].content), original);
+  await button("查看设定 ↗").click();
+  await page.getByLabel(/主类型/).selectOption("character");
+  await summary.fill("旅店的守夜人");
+  await button("保存设定").click();
+  await page.locator(".sc-pov").getByText("已知情", {exact:true}).waitFor();
+  await page.locator(".sc-pov").getByText(/讲述时点 · 深夜 · 旅客敲门 · 进行中/).waitFor();
+  assert.equal(await page.evaluate(() => window.previews), 0);
+  await page.locator(".sc-pov").getByText(/依据 · 旅客敲门 · 进行中/).waitFor();
+  assert.ok(await button("请求本场视角审阅 ↗").isEnabled());
+  assert.equal(await page.evaluate(() => window.docs[1].content), original);
+  assert.equal(await page.evaluate(() => window.docs[2].setting.base), "character");
+  assert.equal(await page.evaluate(() => window.docs[2].revision), "3");
+  console.log("Delayed revision, cross-chapter recall, legacy POV conflict, cancel, repair and knowledge evidence passed.");
+  await photo("perspective");
+  await page.locator(".sc-pov").getByText(/依据 · 旅客敲门 · 进行中/).click();
+  await button("编辑", page.locator(".tl-panel")).click();
+  await page.locator(".tl-editor").getByLabel("开始", { exact: true }).fill("次日清晨");
+  await page.getByRole("button", { name: /预览修改影响/ }).click();
+  const impact = page.getByLabel("修改影响预览");
+  await impact.getByRole("button", { name: "伏笔计划 1" }).click();
+  await impact.getByText(/旧钥匙.*试开旧锁/).waitFor();
+  await impact.getByText("阶段回收计划关联本事件").waitFor();
+  assert.equal(await impact.getByText(/原文 · 02/).count(), 0);
+  await impact.getByRole("button", { name: /全部/ }).click();
+  await impact.getByText(/原文 · 02.*第 1 段/).click();
+  await impact.getByText("门外传来脚步声。", { exact: true }).waitFor();
+  await impact.getByText(/随本事件移动/).waitFor();
+  await impact.getByText(/讲述时点跟随本事件.*次日清晨/).waitFor();
+  assert.equal(await impact.locator("details").filter({hasText:"门外传来脚步声。"}).count(), 1);
+  assert.ok(await impact.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  const previousSize = page.viewportSize();
+  await page.setViewportSize({ width: 1340, height: 1100 });
+  await photo("impact");
+  await page.setViewportSize(previousSize);
+  const eventName = page.locator(".tl-editor").getByLabel("事件名称");
+  await eventName.fill("旅客到达");
+  await impact.getByText(/讲述时点跟随本事件.*次日清晨.*旅客到达/).waitFor();
+  await impact.getByRole("button", { name: /收起修改影响/ }).click();
+  await eventName.fill("客人抵达");
+  await impact.getByRole("button", { name: /预览修改影响/ }).click();
+  await impact.getByText(/原文 · 02.*第 1 段/).click();
+  await impact.getByText(/讲述时点跟随本事件.*次日清晨.*客人抵达/).waitFor();
+  assert.equal(await impact.getByText(/旅客敲门|旅客到达/).count(), 0);
+  // Another client links a scene in an uncited chapter, without changing
+  // the timeline revision or any existing source. Keep the in-flight draft.
+  await page.evaluate(() => {
+    const doc = window.docs[0];
+    const body = JSON.parse(doc.content);
+    body.content[0].attrs = { sceneBoundary: { id: "arrival", title: "到店", stage: "draft", events: ["knock"] } };
+    Object.assign(doc, { revision: "2", content: JSON.stringify(body) });
+    window.mcpChange({ payload: { projectId: "p", delta: { documentIds: [doc.id], directories: false,
+      types: false, drafts: false, timeline: false, workbench: false } } });
+  });
+  await impact.getByText(/预览依据已更新/).waitFor();
+  const saveEvent = button("保存事件", page.locator(".tl-editor"));
+  assert.ok(await saveEvent.isDisabled());
+  await impact.getByRole("button", { name: /重新比较/ }).click();
+  await impact.getByText(/场景「到店」计划关联本事件/).waitFor();
+  assert.ok(await saveEvent.isEnabled());
+  assert.equal(await page.locator(".tl-editor").getByLabel("开始", { exact: true }).inputValue(), "次日清晨");
+  const progress = page.locator(".tl-editor").getByLabel("创作进度");
+  await progress.selectOption("discarded");
+  assert.ok(await saveEvent.isDisabled());
+  await impact.getByRole("button", { name: /重新比较/ }).click();
+  await impact.getByText(/原文 · 02.*第 1 段/).click();
+  await impact.getByText(/讲述时点.*废弃.*失效/).waitFor();
+  assert.equal(await impact.getByText(/随本事件移动|讲述时点跟随本事件/).count(), 0);
+  await progress.selectOption("idea");
+  await page.locator(".tl-editor").getByLabel("移除时间安排 旅店时间").click();
+  await impact.getByRole("button", { name: /重新比较/ }).click();
+  await impact.getByText(/原文 · 02.*第 1 段/).click();
+  await impact.getByText(/讲述时点.*移除.*不可用/).waitFor();
+  assert.equal(await impact.getByText(/随本事件移动|讲述时点跟随本事件/).count(), 0);
+  await button("取消", page.locator(".tl-editor")).click();
+  assert.equal(await page.evaluate(() => window.docs[1].content), original);
+  assert.equal(await page.evaluate(() => window.preferenceWrites), 0);
+  console.log("Event edit impact, live rename, stale scene refresh, draft time, discard, removal and cancel without writes passed.");
+  await page.goto("http://127.0.0.1/?outline");
+  await button("时间线").click();
+  const editLetter = async () => {
+    await page.locator(".tl-card").filter({ hasText: "捡到信" }).first().click();
+    await button("编辑", page.locator(".tl-panel")).click();
+  };
+  const editor = page.locator(".tl-editor");
+  const day = editor.getByLabel("开始（第几天）");
+  await editLetter();
+  await editor.getByText(/随「钟声响起」同时发生/).waitFor();
+  await editor.getByText(/父事件与先后关系/).click();
+  await editor.getByLabel("移除关系").click();
+  assert.equal(await day.inputValue(), "");
+  assert.equal(await editor.getByLabel("时刻（可选）").inputValue(), "");
+  assert.equal(await editor.locator(".pl-inherited").count(), 0);
+  const placement = editor.getByLabel("同日位置");
+  assert.deepEqual(await placement.evaluate(select => Array.from(select.options)
+    .filter(o => o.value === "first" || o.value === "last").map(o => o.matches(":disabled"))), [true, true]);
+  await placement.press("ArrowDown");
+  assert.equal(await placement.inputValue(), "before");
+  await button("取消", editor).click();
+  await editLetter();
+  await placement.selectOption("last");
+  await editor.getByRole("button", { name: /预览修改影响/ }).click();
+  await impact.getByText(/移至末尾.*随「钟声响起」/).waitFor();
+  const compared = await page.evaluate(() => window.comparedTime);
+  assert.deepEqual([compared.start, compared.at, compared.position], ["", "", "last"]);
+  await button("取消", editor).click();
+  await editLetter();
+  await day.fill("4");
+  await editor.getByRole("button", { name: /预览修改影响/ }).click();
+  await impact.getByText("时间冲突", { exact: true }).waitFor();
+  assert.ok(await saveEvent.isEnabled());
+  assert.equal(await impact.getByText(/原文 ·/).count(), 0);
+  await button("取消", editor).click();
+  assert.equal(await page.evaluate(() => window.preferenceWrites), 0);
+  console.log("Unlinking an inherited date and advisory conflict without prose anchors passed.");
+  await page.goto("http://127.0.0.1/?order");
+  const checkOrderAnchor = async (text, expected) => {
+    await page.locator(".ProseMirror").getByText(text).click();
+    await page.locator(".story-chip strong").filter({ hasText: expected }).waitFor();
+  };
+  await checkOrderAnchor("她捡起了地上的信。", "第 1 天");
+  await button("时间线").click();
+  await editLetter();
+  await day.fill("4");
+  await editor.getByRole("button", { name: /预览修改影响/ }).click();
+  await impact.getByText("时间冲突", { exact: true }).waitFor();
+  assert.ok(await saveEvent.isEnabled());
+  await saveEvent.click();
+  const conflictNotice = page.locator(".tl-detail .tl-alert").filter({ hasText: "时间冲突 · 故事时间" });
+  await conflictNotice.waitFor();
+  assert.equal(await page.locator(".tl-detail h2").innerText(), "捡到信");
+  await page.locator(".tl-card").filter({ hasText: "钟声响起" }).first().click();
+  await conflictNotice.waitFor();
+  assert.equal(await page.locator(".tl-detail h2").innerText(), "钟声响起");
+  await button("关闭时间线").click();
+  await checkOrderAnchor("她捡起了地上的信。", "关联事件存在时间冲突");
+  await checkOrderAnchor("钟声传遍了长街。", "关联事件存在时间冲突");
+  await button("时间线").click();
+  await button("事件库").click();
+  await button("时间待核对 4").click();
+  await editLetter();
+  await day.fill("2");
+  await impact.getByRole("button", { name: /预览修改影响/ }).click();
+  await impact.getByRole("button", { name: /收起修改影响/ }).waitFor();
+  assert.equal(await impact.getByText("时间冲突", { exact: true }).count(), 0);
+  await saveEvent.click();
+  await editor.waitFor({ state: "detached" });
+  await page.locator(".tl-detail h2").filter({ hasText: "寄出包裹" }).waitFor();
+  assert.equal(await button("时间待核对 2").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator(".pl-library-row").count(), 2);
+  await button("编辑", page.locator(".tl-panel")).click();
+  await day.fill("1");
+  await saveEvent.click();
+  await page.getByText("当前筛选范围内没有时间冲突").waitFor();
+  assert.equal(await button("时间待核对 0").getAttribute("aria-pressed"), "true");
+  await button("全部事件 4").click();
+  await page.locator('.pl-library-row [data-event="letter"]').click();
+  await page.locator(".tl-detail h2").filter({ hasText: "捡到信" }).waitFor();
+  assert.equal(await conflictNotice.count(), 0);
+  await button("关闭时间线").click();
+  await checkOrderAnchor("她捡起了地上的信。", "第 2 天");
+  await checkOrderAnchor("钟声传遍了长街。", "第 3 天");
+  console.log("Inherited sorting, saved warnings, consecutive repairs in the filtered library and both body anchors passed.");
   await page.goto("http://127.0.0.1/?shared");
   await page.locator(".project-select").click();
   await page.getByPlaceholder("搜索项目").fill("雪");
@@ -479,7 +754,7 @@ try {
     await page.locator(".story-chip strong").filter({ hasText: expected }).waitFor();
     assert.equal(await page.locator(".story-line b").first().innerText(), expected);
     await page.getByText("本场资料", { exact: true }).click();
-    assert.equal(await page.locator(".sc-context strong").innerText(), "开场 · " + expected);
+    assert.equal(await page.locator(".sc-context > strong").innerText(), "开场 · " + expected);
   }
   assert.match(await page.locator(".story-line .story-end").innerText(), /按各路线恢复/);
   await photo("shared");

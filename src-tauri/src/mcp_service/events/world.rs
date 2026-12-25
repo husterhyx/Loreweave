@@ -612,7 +612,7 @@ fn resolve<'a>(b: &'a Board, points: &[Value]) -> Result<State<'a>> {
                 if let Some(old) = result.now.get(key) {
                     local.entry(key).or_insert(*old);
                 }
-                if point["uncertain"] == true || times.conflict(e) || resolved.time_conflict(b) {
+                if point["uncertain"] == true || times.conflict_on(e, line) {
                     invalid.insert(key);
                     continue;
                 }
@@ -710,7 +710,7 @@ fn event_point(b: &Board, id: &str, line: Option<&str>, at: &str) -> Result<Valu
         return Err("INVALID_ARGUMENT: 此时间线没有可用安排".into());
     }
     Ok(
-        json!({"eventId":id,"timelineId":line,"phase":at,"uncertain":times.conflict(e)||e.time_conflict(b)}),
+        json!({"eventId":id,"timelineId":line,"phase":at,"uncertain":times.conflict_on(e,line)}),
     )
 }
 fn points(b: &Board, args: &Value, time: &Value) -> Result<Vec<Value>> {

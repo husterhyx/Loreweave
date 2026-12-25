@@ -413,6 +413,76 @@
   display: block;
   margin: 5px 0 10px;
 }
+.tl-impact {
+  border: 1px solid var(--mc-line);
+  border-radius: 10px;
+  margin: 0 0 15px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow: hidden;
+}
+.timeline .tl-impact-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  background: var(--mc-soft);
+  color: var(--mc-accent);
+  padding: 10px 12px;
+  border-radius: 0;
+  font-weight: 600;
+}
+.tl-impact-trigger span {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+}
+.tl-impact-body { padding: 12px; }
+.tl-impact p, .tl-impact small { color: var(--mc-muted); margin: 5px 0; font-size: 12px; }
+.tl-impact > p { color: var(--mc-warning); padding: 5px 12px; }
+.tl-impact p.tl-impact-warning {
+  color: var(--mc-warning);
+  border-left: 3px solid currentColor;
+  padding: 3px 9px;
+  margin: 0 0 12px;
+}
+.tl-impact-delta { margin-bottom: 12px; }
+.tl-impact-delta div {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 6px;
+  margin-top: 5px;
+}
+.tl-impact-delta span {
+  border-radius: 5px;
+  font-size: 12px;
+  text-align: center;
+  align-self: start;
+  background: var(--mc-card);
+  color: var(--mc-muted);
+}
+.tl-impact-delta div:last-child span { color: var(--mc-accent); background: var(--mc-soft); }
+.tl-impact-filters { display: flex; flex-wrap: wrap; gap: 5px; margin: 12px 0; }
+.timeline .tl-impact-filters button {
+  border: 1px solid var(--mc-line);
+  font-size: 12px;
+  padding: 4px 7px;
+  min-height: 0;
+}
+.timeline .tl-impact-filters button[aria-pressed="true"] { background: var(--mc-soft); color: var(--mc-accent); }
+.tl-impact-static { padding: 9px 0 9px 15px; border-top: 1px solid var(--mc-line); }
+.tl-panel .tl-impact-row summary { cursor: pointer; padding: 9px 0; }
+.tl-impact-row summary small { margin: 3px 0 0 15px; }
+.tl-impact-row ul { margin: 0 0 8px; padding-left: 18px; }
+.tl-impact-row blockquote {
+  background: var(--mc-card);
+  border-left: 2px solid var(--mc-accent);
+  margin: 4px 0;
+  padding: 8px 10px;
+  max-height: 14em;
+  overflow: auto;
+  white-space: pre-wrap;
+}
 .tl-relations summary span {
   float: right;
   margin-top: 1px;

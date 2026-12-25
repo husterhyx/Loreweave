@@ -56,6 +56,8 @@ export type StoryEvent = {
   sequence?: number | null;
   at?: string;
   timeConflict?: boolean;
+  // Read-only scope of the warning. Older boards supply just the summary.
+  timeConflictLines?: string[];
   id: string;
   revision: string;
   title: string;
@@ -158,8 +160,17 @@ export function openTimelineSession(
   if (!request && current?.paused && current.projectId === projectId) return { ...current, paused: false };
   return { projectId, request: request ?? {}, paused: false, key: (current?.key ?? 0) + 1 };
 }
+export type PreviewTimes = Record<string, Pick<StoryEvent, "relations" | "timeConflict" | "timeConflictLines"> & { schedules: Schedule[] }>;
 export const timelineApi = {
   load: (projectId: string) => invoke<Board>("project_timeline", { projectId }),
+  previewTimes: async (projectId: string, expectedRevision: string, draft: StoryEvent) => {
+    const { eventId, expectedRevision: revision, progress, relations, schedules: slots } =
+      eventInput({ ...draft, schedules: schedules(draft) });
+    return invoke<PreviewTimes>("preview_event_times", {
+      projectId, expectedRevision, detachSame: detachesSame(draft),
+      event: { eventId, expectedRevision: revision, progress, relations, schedules: slots },
+    });
+  },
   save: (projectId: string, expectedRevision: string, action: Record<string, unknown>) =>
     invoke<Board>("save_timeline", { projectId, expectedRevision, action }),
 };
@@ -189,8 +200,9 @@ export function eventInput(e: StoryEvent) {
     ...(e.schedules
       ? {
           schedules: e.schedules.map(({ sequence, rank, inheritedFrom, detachSame, ...s }) => {
-            // Display-only time must not become an explicit date on a title edit.
-            return inheritedFrom && !s.position ? { ...s, start: "", at: "" } : s;
+            // A placement moves the group. Only editing start/at clears the
+            // inheritance marker and makes the displayed time an assignment.
+            return inheritedFrom ? { ...s, start: "", at: "" } : s;
           }),
         }
       : {}),
@@ -203,7 +215,7 @@ export function eventInput(e: StoryEvent) {
     title,
     description,
     outcome,
-    start,
+    start: e.schedules?.[0]?.inheritedFrom ? "" : start,
     end,
     duration,
     rank,
@@ -252,6 +264,9 @@ export function schedules(e: StoryEvent): Schedule[] {
   const { timelineId, start, end, at, duration, rank, sequence } = e;
   return timelineId ? [{ timelineId, start, end, duration, at, rank, sequence }] : [];
 }
+// Confirming on one slot detaches this event in both directions on every clock.
+export const detachesSame = (e: StoryEvent) =>
+  schedules(e).some(s => s.position === "waiting" && s.detachSame === true);
 export const vacant = (timelineId: string): Schedule => ({ timelineId, start: "", end: "", duration: "" });
 export function useSlots(slots: Schedule[]): Partial<StoryEvent> {
   const s = slots[0] ?? vacant("");
@@ -266,10 +281,13 @@ export function useSlots(slots: Schedule[]): Partial<StoryEvent> {
     sequence: s.sequence,
   };
 }
+export function conflictOn(e: StoryEvent, line: string) {
+  return e.timeConflictLines?.includes(line) ?? !!e.timeConflict;
+}
 export function onLine(e: StoryEvent, line: string): StoryEvent | undefined {
   if (!e.schedules) return e.timelineId === line ? e : undefined;
   const s = e.schedules.find((s) => s.timelineId === line);
-  return s ? { ...e, ...s, rank: s.rank ?? null, at: s.at, sequence: s.sequence } : undefined;
+  return s ? { ...e, ...s, rank: s.rank ?? null, at: s.at, sequence: s.sequence, timeConflict: conflictOn(e, line) } : undefined;
 }
 const projected = new WeakMap<Board, Map<string, StoryEvent[]>>();
 export function lineEvents(b: Board, line: string) {
@@ -320,6 +338,62 @@ export function simultaneous(events: StoryEvent[]) {
   }
   return groups;
 }
+// The editor needs synchronous group membership while a relation is being edited.
+// The desktop comparison supplies the native save projection instead of re-solving it.
+function localTimes(board: Board, events: StoryEvent[], draft: StoryEvent): PreviewTimes {
+  const detach = detachesSame(draft);
+  const dated = new Set(board.clocks.filter(c => c.mode === "day" || c.mode === "date").map(c => c.id));
+  const rows: PreviewTimes = Object.fromEntries(events.map(e => [e.id, {
+    relations: e.relations.filter(r => !(detach && r.kind === "same" && (r.target === draft.id || e.id === draft.id))),
+    schedules: schedules(e).map(s => {
+      const { inheritedFrom, ...raw } = s;
+      if (s.position === "waiting" || inheritedFrom || (dated.has(s.timelineId) && !s.start))
+        return { timelineId: s.timelineId, start: "", end: s.position === "waiting" ? "" : s.end, duration: s.duration };
+      return raw;
+    }),
+  }]));
+  const active = events.filter(e => e.progress !== "discarded").map(e => ({ ...e, relations: rows[e.id].relations }));
+  for (const { id: line, mode } of board.clocks) {
+    const slots = new Map(active.map(e => [e.id, rows[e.id].schedules.find(s => s.timelineId === line)]));
+    const groups = simultaneous(active.filter(e => slots.get(e.id)));
+    const precision = (s: Schedule) => (s.start ? 2 : 0) + (s.at ? 1 : 0);
+    for (const group of new Set(groups.values())) {
+      if (group.length < 2) continue;
+      const fixed = group.filter(id => !unscheduled(slots.get(id)!));
+      const donor = fixed.sort((a, b) => precision(slots.get(b)!) - precision(slots.get(a)!))[0];
+      if (!donor) continue;
+      const source = slots.get(donor)!;
+      const conflict = (mode === "day" || mode === "date") && fixed.some(id => {
+        const s = slots.get(id)!;
+        if (!s.start || !source.start) return false;
+        const same = mode === "day" ? Number(s.start) === Number(source.start) : s.start === source.start;
+        return !same || (!!s.at && !!source.at && s.at !== source.at);
+      });
+      for (const id of group) {
+        const slot = slots.get(id)!;
+        if (conflict) {
+          rows[id].timeConflict = true;
+          (rows[id].timeConflictLines ??= []).push(line);
+        } else if (unscheduled(slot)) Object.assign(slot, {
+          inheritedFrom: donor, start: source.start, at: source.at, sequence: source.sequence ?? source.rank,
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+export function projectTimes(board: Board, draft: StoryEvent, native?: PreviewTimes): Board {
+  const events = board.events.map(e => e.id === draft.id ? draft : e);
+  if (!draft.id) events.push(draft);
+  const times = native ?? localTimes(board, events, draft);
+  return { ...board, events: events.map(e => {
+    const row = times[e.id];
+    return { ...e, ...useSlots(row.schedules), relations: row.relations,
+      timeConflict: !!row.timeConflict, timeConflictLines: row.timeConflictLines };
+  }) };
+}
+
 export function plotIds(f: Filters) {
   return f.plots?.split(",").filter(Boolean) ?? [];
 }

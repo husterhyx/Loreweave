@@ -289,6 +289,10 @@ pub(crate) fn migrate_documents(connection: &Connection) -> Result<(), String> {
     connection.execute_batch(include_str!("../migrations/012_scene_plans.sql")).map_err(|e| e.to_string())?;
     connection.execute_batch(include_str!("../migrations/013_setting_link_undo.sql")).map_err(|e| e.to_string())
 }
+pub(crate) fn open_read_only(id: &str) -> Result<Connection, String> {
+    Connection::open_with_flags(database_path(id)?, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| error.to_string())
+}
 pub(crate) fn open_database(id: &str) -> Result<Connection, String> {
     let path = database_path(id)?;
     if !path.exists() { return Err("Project not found".into()); }

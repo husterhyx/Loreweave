@@ -33,6 +33,81 @@ pub(in crate::mcp_service) struct Index {
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+
+fn time_mode(attrs: &Value) -> &'static str {
+    match field(attrs, "timeMode") {
+        "independent" => "independent",
+        "reset" => "reset",
+        _ => "continuous",
+    }
+}
+
+// Match scopeFromAttrs, including legacy chapters and route marks.
+fn impact_scope(attrs: &Value) -> Value {
+    if attrs["storyScope"].is_object() {
+        return attrs["storyScope"].clone();
+    }
+    match field(attrs, "routeId") {
+        "" => json!({"kind":"common"}),
+        "?" => json!({"kind":"pending"}),
+        id => json!({"kind":"routes","ids":[id]}),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImpactIndex {
+    event_id: String,
+    lines: BTreeSet<String>,
+    all_anchors: bool,
+    peers: BTreeMap<String, BTreeSet<String>>,
+    recalls: BTreeSet<String>,
+    flags: BTreeSet<String>,
+    links: BTreeSet<String>,
+    pages: Vec<Value>,
+}
+
+// Rebuild the same ordered evidence as impactIndex in eventImpact.ts inside
+// the save transaction. Only cited documents also require a full revision.
+pub(super) fn impact_index(c: &Connection, expected: &Value) -> Result<bool> {
+    let index: ImpactIndex = serde_json::from_value(expected.clone())
+        .map_err(|_| "INVALID_ARGUMENT: expectedImpactIndex")?;
+    let pages = manuscript(c, None, false, Some(&index.event_id))?;
+    let linked: BTreeSet<_> = pages.iter().filter(|p| p.linked).map(|p| p.id.clone()).collect();
+    if linked != index.links {
+        return Ok(false);
+    }
+    let last = pages.iter().rposition(|p| index.recalls.contains(&p.id));
+    let mut rows = index.pages.iter();
+    for (i, page) in pages.iter().enumerate() {
+        let prior = last.is_some_and(|end| i <= end);
+        let mode = time_mode(&page.attrs);
+        let mut inputs = Vec::new();
+        for (_, stamp, scope) in &page.marks {
+            let Some(line) = stamp["timelineId"].as_str() else { continue };
+            if field(stamp, "id").is_empty() {
+                continue;
+            }
+            let affected = index.lines.is_empty() || index.lines.contains(line);
+            let event = field(stamp, "eventId");
+            let linked = if event == index.event_id {
+                index.all_anchors || affected
+            } else {
+                index.peers.get(line).is_some_and(|ids| ids.contains(event))
+            };
+            if (prior && affected) || (linked && field(stamp, "endOf").is_empty()) {
+                inputs.push(json!([stamp, scope.as_ref().map(impact_scope)]));
+            }
+        }
+        if !inputs.is_empty() || index.recalls.contains(&page.id) || (prior && mode != "continuous") {
+            let row = json!([page.id, mode, impact_scope(&page.attrs), inputs]);
+            if rows.next() != Some(&row) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(rows.next().is_none() && branches::flags::linked_notebooks(c, &index.event_id)? == index.flags)
+}
 // Only a time reference, never evidence that this event or its effects
 // have actually been reached on an undecided route.
 pub(super) type AnchorTimes = BTreeMap<String, BTreeMap<String, AnchorTime>>;
@@ -107,13 +182,8 @@ fn event_time<'a>(
         return Err("当前路线不经过此事件");
     }
     let event = b.get(eid).filter(|e| e.active()).ok_or("关联事件已失效")?;
-    let view = times.view(event);
-    let slot = view.slot(line).ok_or("事件在此时间线没有安排")?;
-    Ok((
-        &event.title,
-        slot,
-        times.conflict(event) || view.time_conflict(b),
-    ))
+    let slot = times.slot(event, line).ok_or("事件在此时间线没有安排")?;
+    Ok((&event.title, slot, times.conflict_on(event, line)))
 }
 
 fn resolve(b: &Board, times: &planning::SimultaneousTimes, s: &Value, id: &str) -> Value {
@@ -302,7 +372,7 @@ impl Index {
         Self::scan(c, b, None)
     }
     fn scan(c: &Connection, b: &Board, replace: Option<(&str, &Value)>) -> Result<Self> {
-        Ok(Self::build(b, &manuscript(c, replace, false)?))
+        Ok(Self::build(b, &manuscript(c, replace, false, None)?))
     }
     fn build(b: &Board, pages: &[Page]) -> Self {
         let mut index = Self {
@@ -319,11 +389,7 @@ impl Index {
             }
             let route = b.route_id.as_deref().unwrap_or(scoped);
             let routes = b.time_routes(attrs);
-            let mode = match field(attrs, "timeMode") {
-                "independent" => "independent",
-                "reset" => "reset",
-                _ => "continuous",
-            };
+            let mode = time_mode(attrs);
             // A visible scene can override an otherwise hidden chapter. Start
             // on its route's incoming clock and ignore the chapter's own anchors.
             let reset_here = mode == "reset" && routes.as_ref().is_none_or(|ids| ids.iter().any(|id| id == route));

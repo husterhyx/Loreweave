@@ -102,6 +102,21 @@ impl Slot {
             },
         )
     }
+
+    fn violates(&self, kind: &str, other: &Slot, clock: &Clock) -> bool {
+        let Some(cmp) = self.compare(other, clock) else {
+            return false;
+        };
+        // Two dates on the same day can still be ordered unless both
+        // specify the exact same time.
+        let tied = cmp.is_eq() && !self.at.is_empty() && !other.at.is_empty();
+        match kind {
+            "before" => cmp.is_gt() || tied,
+            "after" => cmp.is_lt() || tied,
+            "same" => !cmp.is_eq(),
+            _ => false,
+        }
+    }
 }
 
 impl Event {
@@ -165,6 +180,19 @@ impl Event {
         }
         slots
     }
+    // A blank draft may be joining a clock or changing group at the same
+    // time as a move. Use its new edges in place of the saved event's edges.
+    fn has_dated_peer(&self, b: &Board, line: &str) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let mut members = vec![self];
+        members.extend(b.events.iter().filter(|e| e.id != self.id && e.active() && e.on(line)));
+        let groups = clusters(&members);
+        members.iter().zip(&groups).skip(1).any(|(e, group)| {
+            *group == groups[0] && e.slot(line).is_some_and(|s| !s.start.is_empty())
+        })
+    }
     pub(super) fn set_schedules(&mut self, b: &Board, mut slots: Vec<Slot>) -> Result<()> {
         for slot in &mut slots {
             let line = &slot.timeline_id;
@@ -185,6 +213,9 @@ impl Event {
             {
                 return Err("INVALID_ARGUMENT: relativeTo 需要 before 或 after".into());
             }
+            let inherited_move = is_date && slot.start.is_empty()
+                && matches!(slot.position.as_str(), "first" | "last" | "before" | "after")
+                && self.has_dated_peer(b, line);
             match slot.position.as_str() {
                 "" => continue,
                 "waiting" => {
@@ -211,17 +242,17 @@ impl Event {
                         .and_then(|e| e.slot(line))
                         .filter(|p| !p.waiting())
                         .ok_or("INVALID_ARGUMENT: 请选择同线已安排的其他事件")?;
-                    if is_date && slot.start.is_empty() {
+                    if is_date && slot.start.is_empty() && !inherited_move {
                         slot.start = target.start.clone();
                     }
-                    if is_date && slot.start != target.start {
+                    if is_date && !inherited_move && slot.start != target.start {
                         return Err("请选择同一天的事件，或先调整日期".into());
                     }
                 }
                 "first" | "last" => {}
                 _ => return Err("INVALID_ARGUMENT: schedules.position".into()),
             }
-            if is_date && slot.start.is_empty() {
+            if is_date && slot.start.is_empty() && !inherited_move {
                 return Err("请先填写日期或天数".into());
             }
             self.moves.push(Slot {
@@ -272,7 +303,9 @@ impl Event {
         }
         Ok(())
     }
-    pub(super) fn time_conflict(&self, b: &Board) -> bool {
+    // Only used to validate a placement or an unconfirmed proposal. Saved
+    // boards compute both endpoints together after resolving inheritance.
+    pub(super) fn violates_own_constraints(&self, b: &Board) -> bool {
         self.relations.iter().any(|r| {
             let Some(target) = b.get(&r.target) else {
                 return false;
@@ -284,15 +317,7 @@ impl Event {
                 let Some(c) = b.clocks.iter().find(|c| c.id == s.timeline_id) else {
                     return false;
                 };
-                let Some(cmp) = s.compare(&t, c) else {
-                    return false;
-                };
-                match r.kind.as_str() {
-                    "before" => cmp.is_gt() || cmp.is_eq() && !s.at.is_empty() && !t.at.is_empty(),
-                    "after" => cmp.is_lt() || cmp.is_eq() && !s.at.is_empty() && !t.at.is_empty(),
-                    "same" => !cmp.is_eq(),
-                    _ => false,
-                }
+                s.violates(&r.kind, &t, c)
             })
         })
     }
@@ -353,6 +378,18 @@ impl Board {
             .find(|c| &c.id == line)
             .ok_or("NOT_FOUND: timeline")?;
         let dated = matches!(clock.mode.as_str(), "day" | "date");
+        let event = self.get(id).ok_or("NOT_FOUND: event")?;
+        if event.slot(line).is_some_and(|s| s.waiting()) {
+            let times = SimultaneousTimes::new(self);
+            if let Some(donor) = times.from(event, line) {
+                // The donor is independently scheduled. Move its group so that
+                // even the initiating follower keeps both date and sequence empty.
+                return self.place(donor, m);
+            }
+            if dated || times.conflict_on(event, line) {
+                return Err("同时事件存在时间冲突，请先核对时间再调整排序。".into());
+            }
+        }
         let order = self.line_order(line)?;
         let groups = clusters(&order);
         let src = order
@@ -447,7 +484,7 @@ impl Board {
         if actual != expected.iter().collect::<Vec<_>>()
             || self.events.iter().any(|e| {
                 (movable.contains(&e.id) || e.relations.iter().any(|r| movable.contains(&r.target)))
-                    && e.time_conflict(self)
+                    && e.violates_own_constraints(self)
             })
         {
             return Err(
@@ -614,16 +651,51 @@ impl Board {
     }
 }
 
-// Resolve simultaneous times for reads only. Never persist a peer's date,
-// end, duration or revision on the receiving event.
+// Resolve inheritance and conflicts for reads only. A broken constraint
+// affects both endpoints on its clock, without changing either revision.
 #[derive(Default)]
 pub(super) struct SimultaneousTimes {
     inherited: BTreeMap<String, BTreeMap<String, (String, Slot)>>,
-    conflicts: BTreeSet<String>,
+    conflicts: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl SimultaneousTimes {
     pub(super) fn new(b: &Board) -> Self {
+        let mut result = Self::resolve_groups(b);
+        let ordered = |r: &Relation| matches!(r.kind.as_str(), "before" | "after");
+        if !b.events.iter().any(|e| e.relations.iter().any(ordered)) {
+            return result;
+        }
+        // Index once per board, rather than searching all incoming relations
+        // for every event and every manuscript anchor.
+        let active: BTreeMap<_, _> = b.events.iter()
+            .filter(|e| e.active())
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+        let clocks: BTreeMap<_, _> = b.clocks.iter()
+            .filter(|c| matches!(c.mode.as_str(), "day" | "date"))
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        for owner in active.values() {
+            if !owner.relations.iter().any(ordered) {
+                continue;
+            }
+            for s in result.view(owner).slots() {
+                let Some(clock) = clocks.get(s.timeline_id.as_str()) else { continue };
+                for r in owner.relations.iter().filter(|r| ordered(r)) {
+                    let Some(target) = active.get(r.target.as_str()) else { continue };
+                    let Some(t) = result.slot(target, &s.timeline_id) else { continue };
+                    if s.violates(&r.kind, &t, clock) {
+                        result.mark(owner, clock);
+                        result.mark(target, clock);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn resolve_groups(b: &Board) -> Self {
         let mut result = Self::default();
         if !b
             .events
@@ -656,11 +728,11 @@ impl SimultaneousTimes {
                 };
                 if group
                     .iter()
-                    .any(|(_, s)| s.compare(source, clock).is_some_and(|cmp| !cmp.is_eq()))
+                    .any(|(_, s)| s.violates("same", source, clock))
                 {
-                    result
-                        .conflicts
-                        .extend(group.iter().map(|(e, _)| e.id.clone()));
+                    for (e, _) in group {
+                        result.mark(e, clock);
+                    }
                     continue;
                 }
                 for (e, raw) in group {
@@ -681,8 +753,23 @@ impl SimultaneousTimes {
         }
         result
     }
+    fn mark(&mut self, e: &Event, clock: &Clock) {
+        self.conflicts.entry(e.id.clone()).or_default().insert(clock.id.clone());
+    }
+    pub(super) fn conflict_lines(&self, e: &Event) -> Option<&BTreeSet<String>> {
+        self.conflicts.get(&e.id)
+    }
     pub(super) fn conflict(&self, e: &Event) -> bool {
-        self.conflicts.contains(&e.id)
+        self.conflict_lines(e).is_some()
+    }
+    pub(super) fn conflict_on(&self, e: &Event, line: &str) -> bool {
+        self.conflict_lines(e).is_some_and(|lines| lines.contains(line))
+    }
+    pub(super) fn slot(&self, e: &Event, line: &str) -> Option<Slot> {
+        match self.inherited.get(&e.id).and_then(|lines| lines.get(line)) {
+            Some((_, slot)) => Some(slot.clone()),
+            None => e.slot(line),
+        }
     }
     pub(super) fn view<'a>(&self, e: &'a Event) -> std::borrow::Cow<'a, Event> {
         let mut result = std::borrow::Cow::Borrowed(e);

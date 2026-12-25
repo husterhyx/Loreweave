@@ -4,6 +4,7 @@ import type { ProjectDocument } from "../lib/project-api";
 import type { Board } from "../lib/timeline";
 import type { Scope } from "../lib/branches";
 import { sceneStages, views, type Scene } from "../lib/scenes";
+import { povProblem } from "../lib/settings";
 import SearchSelect, { documentChoice, type Choice } from "./SearchSelect";
 import { scopeTitle } from "./PassageTools";
 
@@ -141,7 +142,9 @@ export default function SceneForm({ initial, board, docs, plan, create, hint, cl
   const [error, fail] = useState("");
   const patch = (diff: Partial<Scene>) => edit({ ...s, ...diff });
   const settings = docs.filter((d) => d.kind === "setting");
-  const people = settings.filter((d) => d.setting?.base === "character" || !d.setting).map(documentChoice);
+  const people = settings.filter((d) => !d.setting || !povProblem(d)).map(documentChoice);
+  const viewer = settings.find((d) => d.id === s.pov);
+  const problem = s.pov ? povProblem(viewer) : undefined;
   const cast = settings
     .filter((d) => ["character", "group"].includes(d.setting?.base ?? "character"))
     .map(documentChoice);
@@ -251,13 +254,21 @@ export default function SceneForm({ initial, board, docs, plan, create, hint, cl
             </label>
           </div>
           {s.view === "limited" && (
-            <SearchSelect
-              label="限知人物"
-              options={people}
-              empty="选择视角人物"
-              value={s.pov ?? ""}
-              change={(pov) => patch({ pov })}
-            />
+            <div>
+              <SearchSelect
+                label="限知人物"
+                options={people}
+                empty="选择视角人物"
+                value={s.pov ?? ""}
+                missing={viewer?.title ?? "原视角设定已失效"}
+                change={(pov) => patch({ pov })}
+              />
+              {problem ? (
+                <small className="sc-caution" role="status">{problem} 可先保存{plan ? "计划" : "场景"}，暂不核对知情。</small>
+              ) : !s.pov && (
+                <small>找不到人物？请检查设定的主类型是否为人物或继承人物的自定义类型。</small>
+              )}
+            </div>
           )}
           <label>
             场景摘要

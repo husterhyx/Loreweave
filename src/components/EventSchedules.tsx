@@ -1,5 +1,5 @@
 import { Plus, X, CalendarDays, Layers3 } from "lucide-react";
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import SearchSelect from "./SearchSelect";
 import {
   type Board,
@@ -8,6 +8,7 @@ import {
   type Plot,
   schedules,
   lineEvents,
+  projectTimes,
   simultaneous,
   unscheduled,
   vacant,
@@ -69,6 +70,42 @@ export function PlotPicker({
   );
 }
 
+const groupsOnLine = (board: Board, line: string) =>
+  simultaneous(lineEvents(board, line).filter(e => e.progress !== "discarded"));
+
+// Keep author input separate from resolved dates. In particular, a placement
+// selected while inheriting must not turn an orphaned date into a new donor.
+export function useDraftSchedules(board: Board, form: StoryEvent) {
+  const view = useMemo(() => {
+    const original = board.events.find(e => e.id === form.id);
+    if (original && original.schedules === form.schedules && original.relations === form.relations &&
+      original.progress === form.progress && original.timelineId === form.timelineId) return board;
+    const slots = schedules(form);
+    if (!slots.some(s => s.inheritedFrom) && !form.relations.some(r => r.kind === "same") &&
+      !original?.relations.some(r => r.kind === "same") &&
+      !board.events.some(e => e.relations.some(r => r.kind === "same" && r.target === form.id))) return board;
+    return projectTimes(board, form);
+  }, [board, form.id, form.relations, form.progress, form.schedules, form.timelineId, form.start, form.at, form.rank, form.sequence]);
+  if (view === board) return { draft: form, scheduleBoard: view };
+  const current = view.events.find(e => e.id === form.id);
+  if (!current || !form.schedules) return { draft: form, scheduleBoard: view };
+  const slots = form.schedules.map((slot, index) => {
+    const resolved = current.schedules![index];
+    if (slot.position === "waiting") {
+      if (slot.detachSame !== false) return slot.inheritedFrom
+        ? { ...resolved, position: slot.position, detachSame: slot.detachSame } : slot;
+      if ((groupsOnLine(view, slot.timelineId).get(form.id)?.length ?? 0) > 1) return slot;
+      return slot.inheritedFrom ? resolved : { ...slot, detachSame: undefined };
+    }
+    // Re-linking can make a previously selected sorting target a group member.
+    if (slot.relativeTo && groupsOnLine(view, slot.timelineId).get(form.id)?.includes(slot.relativeTo))
+      return { ...resolved, position: undefined, relativeTo: undefined };
+    if (resolved.inheritedFrom) return { ...slot, ...resolved };
+    return slot.inheritedFrom ? resolved : slot;
+  });
+  return { draft: { ...form, ...useSlots(slots) }, scheduleBoard: view };
+}
+
 function LocalSchedule({
   board,
   slot,
@@ -88,7 +125,7 @@ function LocalSchedule({
 }) {
   const clock = board.clocks.find((c) => c.id === slot.timelineId);
   const dated = clock?.mode === "day" || clock?.mode === "date";
-  const groups = useMemo(() => simultaneous(lineEvents(board, slot.timelineId)), [board, slot.timelineId]);
+  const groups = useMemo(() => groupsOnLine(board, slot.timelineId), [board, slot.timelineId]);
   const targets = useMemo(
     () =>
       lineEvents(board, slot.timelineId).filter(
@@ -134,15 +171,11 @@ function LocalSchedule({
         : draft.relations.filter((r) => r.target !== target.id || r.kind !== slot.position),
     });
   }
-  const peer = board.events.find(
-    (e) =>
-      e.id !== draft.id &&
-      e.progress !== "discarded" &&
-      (groups.get(draft.id)?.includes(e.id) ||
-        draft.relations.some((r) => r.kind === "same" && r.target === e.id)) &&
-      schedules(e).some((s) => s.timelineId === slot.timelineId),
-  );
+  const peer = board.events.find(e => e.id !== draft.id && groups.get(draft.id)?.includes(e.id));
   const inherited = board.events.find((e) => e.id === slot.inheritedFrom);
+  // While replacing a date, leave the cleared field empty until the user
+  // finishes typing. Otherwise the inherited day reappears on every Backspace.
+  const [clearing, setClearing] = useState(false);
   const update = (v: Partial<Schedule>) =>
     setSlot({
       ...slot,
@@ -156,7 +189,8 @@ function LocalSchedule({
       {clock?.mode === "day" ? "（第几天）" : ""}
       <input
         type={clock?.mode === "date" ? "date" : clock?.mode === "day" ? "number" : "text"}
-        value={slot[k]}
+        value={k === "start" && clearing && inherited ? "" : slot[k]}
+        onBlur={() => setClearing(false)}
         maxLength={120}
         placeholder={
           k === "end"
@@ -167,18 +201,19 @@ function LocalSchedule({
                 ? "如 星历三年 · 初夏"
                 : "如 第三声钟响"
         }
-        onChange={(e) =>
+        onChange={(e) => {
+          if (k === "start") setClearing(!e.target.value);
           update({
             [k]: e.target.value,
             ...(k === "start"
               ? {
                   position: slot.position === "waiting" || dated ? undefined : slot.position,
                   relativeTo: dated ? undefined : slot.relativeTo,
-                  at: e.target.value ? slot.at : "",
+                  at: e.target.value && !clearing ? slot.at : "",
                 }
               : {}),
-          })
-        }
+          });
+        }}
       />
     </label>
   );
@@ -196,7 +231,7 @@ function LocalSchedule({
             .map((c) => ({ id: c.id, label: c.name, detail: modes[c.mode] }))}
           change={(id) => {
             if (!id || id === slot.timelineId) return;
-            const compatible = board.clocks.find((c) => c.id === id)?.mode === clock?.mode;
+            const compatible = !slot.inheritedFrom && board.clocks.find((c) => c.id === id)?.mode === clock?.mode;
             setSlot({
               ...vacant(id),
               duration: slot.duration,
@@ -215,7 +250,7 @@ function LocalSchedule({
       </div>
       {inherited && slot.position !== "waiting" && (
         <small className="pl-inherited">
-          随「{inherited.title}」同时发生。修改开始时间后将使用单独填写的时间。
+          随「{inherited.title}」同时发生。排序会移动整组，之后仍随该事件改期。修改开始时间或时刻后将使用独立时间。
         </small>
       )}
       {clock?.mode !== "order" && (
@@ -236,9 +271,10 @@ function LocalSchedule({
         {dated ? "同日位置" : "发生位置"}
         <select
           value={slot.position ?? ""}
-          onChange={(e) =>
-            update({ position: (e.target.value || undefined) as Schedule["position"], relativeTo: undefined })
-          }
+          onChange={(e) => {
+            if (e.target.selectedOptions[0]?.disabled) return;
+            update({ position: (e.target.value || undefined) as Schedule["position"], relativeTo: undefined });
+          }}
         >
           <option value="">
             {dated
@@ -305,7 +341,7 @@ function LocalSchedule({
           change={(id) =>
             update({
               relativeTo: id,
-              ...(dated && id ? { start: targets.find((e) => e.id === id)?.start ?? "" } : {}),
+              ...(dated && id && !slot.inheritedFrom ? { start: targets.find((e) => e.id === id)?.start ?? "" } : {}),
             })
           }
         />

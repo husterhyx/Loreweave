@@ -323,6 +323,7 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
         let mut projected = b.clone();
         projected.project(&run, (!rid.is_empty()).then_some(rid.as_str()))?;
         if check {
+            let times = planning::SimultaneousTimes::new(&projected);
             for (stamp, _, source) in &reading.anchors {
                 let Some(id) = stamp["eventId"].as_str() else {
                     continue;
@@ -336,7 +337,7 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
                     Some("当前路线不经过此时间锚点的事件")
                 } else if projected
                     .get(id)
-                    .is_some_and(|e| e.time_conflict(&projected))
+                    .is_some_and(|e| stamp["timelineId"].as_str().is_some_and(|line| times.conflict_on(e, line)))
                 {
                     Some("事件时间顺序存在冲突")
                 } else {

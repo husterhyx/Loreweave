@@ -9,8 +9,8 @@ import {
   type Schedule,
 } from "./timeline";
 import type { JSONContent } from "@tiptap/core";
-import { scopeFromAttrs, type Scope } from "./branches";
-import { singleRoute } from "./scenes";
+import { hasRouteStructure, scopeFromAttrs, type Scope } from "./branches";
+import { singleRoute, starts } from "./scenes";
 
 export const phases = { before: "发生前", during: "进行中", after: "发生后" };
 export const continuity = { continuous: "连续", reset: "重新起始", independent: "独立" };
@@ -107,6 +107,12 @@ export function parseTime(content: string) {
   let scope: Scope = { kind: "common" };
   const localRoutes = new Set<string>();
   const groups = new Map<string, string[]>();
+  // Keep explicit links separate from time anchors. Even a chapter with no
+  // clock can start following an event or list it in a scene plan.
+  const eventLinks = new Set<string>();
+  function link(scope?: Scope) {
+    if (scope?.kind === "event") eventLinks.add(scope.id);
+  }
   function remember(scope: Scope) {
     localRoutes.add(singleRoute(scope));
     if (scope.kind === "routes" && scope.ids.length > 1) {
@@ -114,10 +120,11 @@ export function parseTime(content: string) {
       for (const id of scope.ids) localRoutes.add(id);
     }
   }
-  if (/"(timeAnchor|timeMode|routeId|storyScope)"/.test(content)) {
+  if (/"(timeAnchor|timeMode|routeId|storyScope|sceneBoundary)"/.test(content)) {
     try {
       const root = JSON.parse(content) as JSONContent;
       scope = scopeFromAttrs(root.attrs);
+      link(scope);
       routeId = singleRoute(scope);
       if (scope.kind === "routes" && scope.ids.length > 1) remember(scope);
       if (root.attrs?.timeMode === "reset" || root.attrs?.timeMode === "independent")
@@ -126,9 +133,11 @@ export function parseTime(content: string) {
       function visit(n: JSONContent, pos: number, local?: Scope): number {
         if (n.type !== "doc" && n.attrs?.storyScope) {
           local = scopeFromAttrs(n.attrs);
+          link(local);
           remember(local);
         }
         for (const mark of n.marks ?? []) {
+          link(mark.attrs?.storyScope);
           // An empty ID explicitly selects the shared route inside a scoped chapter.
           if (mark.type === "storyRoute") {
             local = scopeFromAttrs(mark.attrs);
@@ -147,6 +156,10 @@ export function parseTime(content: string) {
       for (const block of root.content ?? []) {
         const boundary = block.attrs?.sceneBoundary;
         if (boundary) {
+          if (starts(boundary)) {
+            link(boundary.storyScope);
+            for (const id of boundary.events ?? []) eventLinks.add(id);
+          }
           scene = boundary.storyScope;
           if (scene) remember(scene);
         }
@@ -156,7 +169,7 @@ export function parseTime(content: string) {
       /* Plain legacy text has no markers. */
     }
   }
-  return { mode, marks, routeId, scope, localRoutes, groups };
+  return { mode, marks, routeId, scope, localRoutes, groups, eventLinks };
 }
 const cache = new WeakMap<Body, ReturnType<typeof parseTime>>();
 export function bodyTime(doc: Body) {
@@ -185,12 +198,20 @@ export function timeInputs<T extends Body>() {
 
 // A named view follows that route and shared chapters. The unprojected
 // index keeps distinct clocks for named chapters, seeded by common time.
-function timeRoutes(scope: Scope, board?: Board): string[] | undefined {
+function timeRoutes(scope: Scope, events: ReadonlyMap<string, StoryEvent>, board?: Board): string[] | undefined {
   if (scope.kind === "common") return undefined;
   if (scope.kind === "routes") return scope.ids;
   const route = board?.projectedRoute;
+  if (scope.kind === "event") {
+    const followed = events.get(scope.id);
+    if (!board || !followed || followed.progress === "discarded" ||
+        board.uncertainEvents?.includes(scope.id) || board.excludedEvents?.includes(scope.id)) return [];
+    // In a linear manuscript a confirmed event belongs to the sole clock
+    // stream, including when the following chapter inherits its time.
+    if (!route && !hasRouteStructure(board.branches)) return undefined;
+    return route && route !== "?" ? [route] : [];
+  }
   if (!route || route === "?") return [];
-  if (scope.kind === "event" && board.events.some(e => e.id === scope.id && e.progress !== "discarded")) return [route];
   if (scope.kind === "node" && board.projectedNodes?.status[scope.id] === "reached" &&
     (!scope.optionId || board.projectedNodes.choices[scope.id] === scope.optionId)) return [route];
   return [];
@@ -219,7 +240,7 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
   const targets = (ids?: string[]) => !ids ? streams.keys() : view === undefined ? ids : ids.filter(id => id === view);
   for (const doc of docs) {
     const { mode, marks, scope, routeId } = bodyTime(doc);
-    const routes = timeRoutes(scope, board);
+    const routes = timeRoutes(scope, events, board);
     const route = view ?? routeId;
     // A hidden chapter can contain a visible scene or inline exception. Its
     // first visible words continue the selected route, never the hidden one.
@@ -229,7 +250,7 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
     const chapter: Chapter = { initial: state, points: [], states: [], mode };
     chapters.set(doc.id, chapter);
     for (const { pos, stamp: s, scope: local } of marks) {
-      const paths = local ? timeRoutes(local, board) : routes;
+      const paths = local ? timeRoutes(local, events, board) : routes;
       const onRoute = !paths || paths.includes(route);
       const applies = onRoute || (!local && view === undefined);
       const line = s.timelineId, clock = clocks.get(line);

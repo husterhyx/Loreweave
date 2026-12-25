@@ -140,7 +140,7 @@ pub(super) fn point(
         let Some(slot) = times.view(e).slot(line) else {
             return Ok(p);
         };
-        if slot.waiting() || times.conflict(e) || e.time_conflict(b) {
+        if slot.waiting() || times.conflict_on(e, line) {
             return Ok(p);
         }
         args["eventId"] = json!(e.id);
@@ -152,8 +152,7 @@ pub(super) fn point(
     p.facts = world::rows(c, b, &args, &Value::Null)?;
     for (i, e) in list.iter().enumerate() {
         let status = if times.view(e).slot(line).is_none_or(|s| s.waiting())
-            || times.conflict(e)
-            || e.time_conflict(b)
+            || times.conflict_on(e, line)
         {
             Unknown
         } else if position

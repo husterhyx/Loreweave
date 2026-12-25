@@ -25,11 +25,13 @@ import {
   sceneKey,
   selectionBlocks,
 } from "./SceneBoundary";
-import { sceneDetails, povCheck } from "../lib/sceneContext";
+import { sceneDetails } from "../lib/sceneContext";
+import { povProblem } from "../lib/settings";
+import Perspective from "./Perspective";
+import { recallSelection, recallSpans, type RecallRequest } from "./recall";
 import SceneForm from "./SceneForm";
 import type { StoryModel } from "./StoryTime";
 import { isSharedTimeKey, timeScopeKey, timesAt, type Times } from "../lib/storyTime";
-import { cardState } from "../lib/relations";
 import { scopeTitle } from "./PassageTools";
 import type { Review } from "../lib/reviews";
 import "../styles/scenes.css";
@@ -165,6 +167,10 @@ export function SceneTree({ doc, projectId, jump, children }: {
   );
 }
 type PanelProps = Inputs & {
+  editSetting: (doc: ProjectDocument) => void;
+  relations: (id: string, routeId: string, stamp: import("../lib/storyTime").Stamp) => void;
+  recall?: RecallRequest;
+  consumed: () => void;
   open: () => void;
   event: (id: string) => void;
   review: (id: string) => void;
@@ -175,9 +181,11 @@ type PanelProps = Inputs & {
 function labels(times?: Times, empty = "未指定") {
   return [...(times?.values() ?? [])].map((t) => t.point.warning || t.point.label).join("、") || empty;
 }
-function Current({ r, editor, props }: { r: SceneRange; editor: Editor; props: PanelProps }) {
+function Current({ r, editor, props, more, expand, source }: {
+  source?: RecallRequest;
+  r: SceneRange; editor: Editor; props: PanelProps; more: boolean; expand: (v: boolean) => void;
+}) {
   const { story: m, doc, docs, preview, threads } = props;
-  const [more, expand] = useState(false);
   const s = r.scene;
   const { positions, ranges } = sceneIndex(editor.state.doc);
   const finish = positions[r.end];
@@ -202,23 +210,9 @@ function Current({ r, editor, props }: { r: SceneRange; editor: Editor; props: P
     () => (more ? sceneDetails(doc, r, m.board, threads) : null),
     [more, doc, r, m.board, threads],
   );
-  const visible =
-    m.routeStatus === "ready" && !(m.visibleBoard?.uncertainEvents?.length && !m.routeId)
-      ? m.visibleBoard
-      : undefined;
-  const check = useMemo(
-    () => (info && visible ? povCheck(s, visible, m.current, info.anchors) : []),
-    [info, visible, m.current, s],
-  );
+  const problem = s.view === "limited" ? povProblem(docs.find(d => d.id === s.pov)) : undefined;
   const name = (id?: string) => (id ? (docs.find((d) => d.id === id)?.title ?? "设定已失效") : "");
   const cast = info ? docs.filter((d) => d.kind === "setting" && info.mentions.has(d.id)) : [];
-  const facts = useMemo(
-    () =>
-      more && s.pov && visible && m.current.size && ![...m.current.values()].some((t) => t.point.warning)
-        ? cardState(visible, m.current, s.pov, docs).facts.slice(0, 3)
-        : [],
-    [s.pov, more, visible, m.current, docs],
-  );
   return (
     <div className="sc-current">
       <div className="sc-row">
@@ -244,6 +238,7 @@ function Current({ r, editor, props }: { r: SceneRange; editor: Editor; props: P
       )}
       {s.storyScope && <p>{scopeTitle(s.storyScope, m.board)}</p>}
       {s.summary && <p className="sc-summary">{s.summary}</p>}
+      {!more && problem && <small className="sc-caution">{problem} 请打开本场资料。</small>}
       <div className="sc-tabs" role="group" aria-label="资料范围">
         <button aria-pressed={!more} onClick={() => expand(false)}>
           全文资料
@@ -291,27 +286,9 @@ function Current({ r, editor, props }: { r: SceneRange; editor: Editor; props: P
               批注 · {t.text.slice(0, 36)} ↗
             </button>
           ))}
-          {s.view === "limited" && (
-            <>
-              <strong>光标处 · {name(s.pov)}的视角</strong>
-              {facts.map((fact, i) => (
-                <span key={i}>{fact}</span>
-              ))}
-              {check.map((x) => (
-                <span key={x.id} className={x.label !== "已知情" ? "sc-caution" : ""}>
-                  {x.label} · {x.title}
-                </span>
-              ))}
-              <small>
-                {!visible
-                  ? "路线未确定，暂不判断知情。"
-                  : check.length
-                    ? "请核对叙述是否超出人物所知。有意透露可保留。"
-                    : "本场锚点没有关联秘密，未推断人物知情。"}
-              </small>
-              {!preview && <button onClick={() => props.ask(s.id)}>请求本场视角审阅 ↗</button>}
-            </>
-          )}
+          <Perspective {...props} editor={editor} source={source} range={r} edit={preview ? undefined : props.editSetting} />
+          {s.view === "limited" && !preview &&
+            <button disabled={!!problem} title={problem} onClick={() => props.ask(s.id)}>请求本场视角审阅 ↗</button>}
           {!preview && (
             <button
               disabled={selectionBlocks(editor).end === r.end && r.end < editor.state.doc.childCount}
@@ -341,6 +318,34 @@ export function ScenePanel(props: PanelProps) {
     [editor],
   );
   const state = useSyncExternalStore(subscribe, () => (editor && !editor.isDestroyed ? editor.state : null));
+  const [more, expand] = useState(false);
+  const [inspection, resetInspection] = useState(0);
+  const [pin, setPin] = useState<{ request: RecallRequest; doc: Node; selection: Editor["state"]["selection"] }>();
+  const source = pin && state?.doc === pin.doc && state.selection.eq(pin.selection) ? pin.request : undefined;
+  useEffect(() => {
+    if (pin && !source) setPin(undefined);
+  }, [pin, source]);
+  const [notice, setNotice] = useState("");
+  const { recall, consumed, story: { board, timelineStatus } } = props;
+  const waiting = !!recall && board?.revision !== recall.revision;
+  useEffect(() => {
+    if (!recall || waiting || !editor || editor.isDestroyed || !board || props.preview) return;
+    const target = recallSpans(editor.state.doc, recall.documentId, board)
+      .find(s => s.eventId === recall.eventId && s.excerpt === recall.excerpt);
+    const selection = target && recallSelection(editor.state.doc, target);
+    consumed();
+    if (!selection) {
+      setPin(undefined);
+      setNotice("回忆已变化或无法唯一定位，请重新关联原文。");
+      expand(false);
+      return;
+    }
+    setNotice("");
+    editor.view.dispatch(editor.state.tr.setSelection(selection).scrollIntoView());
+    setPin({ request: recall, doc: editor.state.doc, selection: editor.state.selection });
+    resetInspection(n => n + 1);
+    expand(true);
+  }, [recall, waiting, consumed, editor, board, props.preview]);
   if (!editor || !state) return null;
   const r = sceneAt(state.doc, state.selection.from);
   const count = sceneIndex(state.doc).ranges.length;
@@ -371,7 +376,19 @@ export function ScenePanel(props: PanelProps) {
           </button>
         )}
       </div>
-      {r && <Current key={r.scene.id} r={r} editor={editor} props={props} />}
+      {waiting && <div role="status" className="sc-caution">
+        {timelineStatus === "failed" ? "时间线读取失败，尚未核对原文。" :
+          timelineStatus === "ready" ? "时间线版本已变化，请返回时间线重新核对。" : "正在同步回忆来源…"}
+        {timelineStatus === "failed" && <button onClick={props.story.refresh}>重新读取</button>}
+        {timelineStatus === "ready" && <button onClick={() => { consumed(); props.event(recall.eventId); }}>返回时间线</button>}
+        <button onClick={consumed}>取消核对</button>
+      </div>}
+      {!waiting && notice && <p className="sc-caution" role="status">{notice}<button onClick={() => setNotice("")}>知道了</button></p>}
+      {!waiting && r && <Current key={r.scene.id + ":" + inspection} r={r} editor={editor} props={props} source={source} more={more} expand={expand} />}
+      {!waiting && !r && !preview && <button aria-expanded={more} onClick={() => expand(!more)}>
+        {more ? "收起视角核对" : "核对此处视角"}
+      </button>}
+      {!waiting && !r && more && <Perspective key={inspection} {...props} editor={editor} source={source} edit={preview ? undefined : props.editSetting} />}
       {!!count && !r && (
         <button onClick={() => goToScene(editor, sceneIndex(state.doc).ranges[0].scene.id)}>定位首场 ↗</button>
       )}

@@ -95,6 +95,21 @@ fn plans(tree: &Value) -> impl Iterator<Item = &Value> {
 fn id(v: &Value) -> &str {
     v["id"].as_str().unwrap_or_default()
 }
+pub(in crate::mcp_service::events) fn linked_notebooks(c: &Connection, event: &str) -> Result<BTreeSet<String>> {
+    let mut stmt = c.prepare(
+        "SELECT id,content FROM documents WHERE kind='flag' AND instr(content,'\"flagPlan\"')",
+    ).map_err(err)?;
+    let mut rows = stmt.query([]).map_err(err)?;
+    let mut ids = BTreeSet::new();
+    while let Some(row) = rows.next().map_err(err)? {
+        let content: String = row.get(1).map_err(err)?;
+        let tree = doc::parse(&content);
+        if plans(&tree).any(|p| !id(p).is_empty() && p["eventId"] == event) {
+            ids.insert(row.get(0).map_err(err)?);
+        }
+    }
+    Ok(ids)
+}
 fn on_route(p: &Value, route: &str) -> bool {
     let ids = array(&p["routeIds"]);
     ids.is_empty() || ids.iter().any(|v| v == route)

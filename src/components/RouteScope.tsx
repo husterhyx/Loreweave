@@ -1,6 +1,6 @@
 import { Mark, type Editor } from "@tiptap/core";
 import { useEffect, useMemo, useState } from "react";
-import { previewRoute, type Projection, scopeFromAttrs } from "../lib/branches";
+import { hasRouteStructure, previewRoute, type Projection, scopeFromAttrs } from "../lib/branches";
 import { sceneAt, singleRoute } from "../lib/scenes";
 import { bodyTime, sharedChapter, storyTime, timeScopeKey } from "../lib/storyTime";
 import type { ProjectDocument } from "../lib/project-api";
@@ -51,7 +51,7 @@ export const StoryRoute = Mark.create({
     ];
   },
 });
-function scopeAt(editor?: Editor, pos?: number): Scope {
+export function scopeAt(editor?: Editor, pos?: number): Scope {
   if (!editor || editor.isDestroyed) return { kind: "common" };
   const { doc, selection } = editor.state;
   const at=Math.max(0, Math.min(pos ?? selection.from, doc.content.size));
@@ -236,13 +236,16 @@ export function useBodyRoutes(
   activeId?: string | null,
 ) {
   const revision = board?.revision;
+  // The inspector can review a shared/conditional passage on one named
+  // route without changing the editor's actual binding or saved decisions.
+  const [inspected, inspectRoute] = useState("");
   const plan = useMemo(() => {
     const i = docs.findIndex((d) => d.id === activeId);
     const branch = board?.branches;
-    if (i < 0 || !branch || (!branch.nodes.length && !branch.overrides.length && !branch.routes.length))
-      return "";
+    if (i < 0 || !branch || !hasRouteStructure(branch)) return "";
     const { routeId, localRoutes, groups } = bodyTime(docs[i]);
     const active = new Set([routeId, ...localRoutes]);
+    if (inspected && branch.routes.some(r => r.id === inspected)) active.add(inspected);
     active.delete("?");
     const load = new Set(active);
     for (const neighbor of [docs[i - 1], docs[i + 1]]) {
@@ -250,7 +253,7 @@ export function useBodyRoutes(
     }
     load.delete("?");
     return JSON.stringify({ active: [...active], load: [...load], groups: [...groups] });
-  }, [board, docs, activeId]);
+  }, [board, docs, activeId, inspected]);
 
   // Only a confirmed change to AI write preferences can keep this key
   // across revisions. New previews still check the full server revision.
@@ -335,5 +338,5 @@ export function useBodyRoutes(
     const ids = groups.get(id);
     return !!plan && id !== "?" && (ids ? ["", ...ids] : [id]).some(key => !boards?.has(key));
   }
-  return { routes, loading };
+  return { routes, loading, inspectRoute };
 }

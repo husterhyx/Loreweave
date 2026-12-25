@@ -14,6 +14,300 @@ fn source(c: &Connection) -> Value {
     json!({"documentId":"a","sourceRevision":Source::load(c,"a").unwrap().unwrap().revision,"excerpt":"阿棠离开","role":"primary"})
 }
 #[test]
+fn preview_rechecks_only_cited_documents_before_applying_an_event() {
+    let c = fixture();
+    let mut b = Board::default();
+    let id = write(&c, &mut b, json!({"title":"告别","people":["甲"]}));
+    let rev = b.get(&id).unwrap().revision();
+    let mut action = json!({
+        "type":"save", "event":{"eventId":id, "expectedRevision":rev, "title":"告别","people":["乙"]},
+        "expectedImpactDocuments":{"a":source(&c)["sourceRevision"]}
+    });
+    let original = json!(b);
+    c.execute("UPDATE documents SET content='新的证词' WHERE id='a'", []).unwrap();
+    assert!(apply(&c, &mut b, &action).unwrap_err().contains("VERSION_CONFLICT"));
+    assert_eq!(json!(b), original);
+    action["expectedImpactDocuments"]["a"] = source(&c)["sourceRevision"].clone();
+    c.execute("UPDATE documents SET content='无关改动' WHERE id='b'", []).unwrap();
+    apply(&c, &mut b, &action).unwrap();
+    assert_eq!(b.get(&id).unwrap().people, vec!["乙"]);
+    c.execute("DELETE FROM documents WHERE id='a'", []).unwrap();
+    action["event"]["expectedRevision"] = json!(b.get(&id).unwrap().revision());
+    assert!(apply(&c, &mut b, &action).unwrap_err().contains("预览中的资料"));
+}
+#[test]
+fn preview_rechecks_the_inherited_clock_and_new_links_inside_the_write() {
+    let c = fixture();
+    let mut b = Board::default();
+    let id = write(&c, &mut b, json!({"title":"告知"}));
+    let mark = |event: &str| json!({"id":"time","timelineId":"main","eventId":event,"phase":"after"});
+    let chapter = |stamp: Value| json!({"type":"doc","content":[{"type":"paragraph","content":[
+        {"type":"timeAnchor","attrs":{"stamp":stamp}}, {"type":"text","text":"证词"}
+    ]}]}).to_string();
+    c.execute("UPDATE documents SET content=?1 WHERE id='a'", [chapter(mark("witness"))]).unwrap();
+    c.execute("INSERT INTO documents(id,kind,title,content,sort_order) VALUES('c','body','回忆','昨日',2),('d','body','尾声','今日',3)", []).unwrap();
+    let action = json!({
+        "type":"save", "event":{"eventId":id, "expectedRevision":b.get(&id).unwrap().revision(), "title":"告知修改"},
+        "expectedImpactDocuments":{"a":source(&c)["sourceRevision"]},
+        "expectedImpactIndex":{"eventId":id,"lines":["main"],"recalls":["c"],"peers":{"main":["peer"]},
+            "allAnchors":false,"flags":[],"links":[],"pages":[
+                ["a","continuous",{"kind":"common"},[[mark("witness"),null]]],
+                ["c","continuous",{"kind":"common"},[]]
+            ]}
+    });
+    let original = json!(b);
+    for content in [
+        chapter(mark(&id)),
+        chapter(mark("other")),
+        json!({"type":"doc","attrs":{"timeMode":"reset"},"content":[]}).to_string(),
+    ] {
+        c.execute("UPDATE documents SET content=?1 WHERE id='b'", [content]).unwrap();
+        assert!(apply(&c, &mut b, &action).unwrap_err().contains("VERSION_CONFLICT"));
+        assert_eq!(json!(b), original);
+    }
+    c.execute("UPDATE documents SET content='普通改稿' WHERE id='b'", []).unwrap();
+    c.execute("UPDATE documents SET sort_order=-1 WHERE id='c'", []).unwrap();
+    assert!(apply(&c, &mut b, &action).unwrap_err().contains("VERSION_CONFLICT"));
+    c.execute("UPDATE documents SET sort_order=2 WHERE id='c'", []).unwrap();
+    for event in [&id[..], "peer"] {
+        c.execute("UPDATE documents SET content=?1 WHERE id='d'", [chapter(mark(event))]).unwrap();
+        assert!(apply(&c, &mut b, &action).unwrap_err().contains("VERSION_CONFLICT"));
+    }
+    c.execute("UPDATE documents SET content=?1 WHERE id='d'", [chapter(mark("other"))]).unwrap();
+    let flag = |event: &str| json!({"type":"doc","content":[{"type":"flagPlan",
+        "attrs":{"id":"key","phase":"setup","eventId":event}}]}).to_string();
+    c.execute("INSERT INTO documents(id,kind,title,content) VALUES('key','flag','旧钥匙',?1)", [flag(&id)]).unwrap();
+    assert!(apply(&c, &mut b, &action).unwrap_err().contains("VERSION_CONFLICT"));
+    c.execute("UPDATE documents SET content=?1 WHERE id='key'", [flag("other")]).unwrap();
+    apply(&c, &mut b, &action).unwrap();
+    assert_eq!(b.get(&id).unwrap().title, "告知修改");
+}
+#[test]
+fn preview_rechecks_scene_plans_and_event_scopes_on_unrelated_chapters() {
+    let mut c = fixture();
+    let mut b = Board::default();
+    let id = write(&c, &mut b, json!({"title":"信号"}));
+    b.save(&c).unwrap();
+    let mut action = json!({
+        "type":"save","event":{"eventId":id,"expectedRevision":b.get(&id).unwrap().revision(),"title":"新信号"},
+        "expectedImpactDocuments":{},
+        "expectedImpactIndex":{"eventId":id,"lines":["main"],"recalls":[],"peers":{},
+            "allAnchors":false,"flags":[],"links":[],"pages":[]}
+    });
+    let scope = json!({"kind":"event","id":id});
+    let block = |n: Value| json!({"type":"doc","content":[n]});
+    for tree in [
+        block(json!({"type":"paragraph","attrs":{"sceneBoundary":{"id":"s","events":[id]}}})),
+        json!({"type":"doc","attrs":{"storyScope":scope},"content":[{"type":"paragraph"}]}),
+        block(json!({"type":"paragraph","attrs":{"sceneBoundary":{"id":"s","storyScope":scope}}})),
+        block(json!({"type":"paragraph","content":[{"type":"text","text":"灯亮了。",
+            "marks":[{"type":"storyRoute","attrs":{"storyScope":scope}}]}]})),
+        block(json!({"type":"image","attrs":{"storyScope":scope}})),
+        block(json!({"type":"horizontalRule","attrs":{"storyScope":scope}})),
+    ] {
+        c.execute("UPDATE documents SET content=?1 WHERE id='a'", [tree.to_string()]).unwrap();
+        let tx = c.transaction().unwrap();
+        let mut current = Board::load(&tx).unwrap();
+        assert!(apply(&tx, &mut current, &action).unwrap_err().contains("VERSION_CONFLICT"));
+        assert_eq!(current.get(&id).unwrap().title, "信号");
+        tx.rollback().unwrap();
+    }
+    let unrelated = block(json!({"type":"paragraph","attrs":{"sceneBoundary":{"id":"s","events":["other"]}},
+        "content":[{"type":"text","text":id}]}));
+    c.execute("UPDATE documents SET content=?1 WHERE id='b'", [unrelated.to_string()]).unwrap();
+    action["expectedImpactIndex"]["links"] = json!(["a"]);
+    action["expectedImpactDocuments"]["a"] = source(&c)["sourceRevision"].clone();
+    let tx = c.transaction().unwrap();
+    let mut current = Board::load(&tx).unwrap();
+    apply(&tx, &mut current, &action).unwrap();
+    current.save(&tx).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(Board::load(&c).unwrap().get(&id).unwrap().title, "新信号");
+}
+#[test]
+fn preview_guards_secondary_anchors_when_detaching_incoming_relations_or_discarding() {
+    for detach in [true, false] {
+        let mut c = fixture();
+        let mut b = Board::default();
+        let line = apply(&c, &mut b, &json!({"type":"clock","name":"次线","mode":"day"})).unwrap();
+        let signal = write(&c, &mut b, json!({"title":"发出信号","schedules":[
+            {"timelineId":"main","start":"早晨"},{"timelineId":line,"start":"2"}]}));
+        let light = write(&c, &mut b, json!({"title":"举灯","relations":[{"kind":"same","target":signal}],
+            "schedules":[{"timelineId":"main","position":"waiting"},{"timelineId":line,"position":"waiting"}]}));
+        b.save(&c).unwrap();
+        let times = planning::SimultaneousTimes::new(&b);
+        assert_eq!(times.from(b.get(&light).unwrap(), &line), Some(signal.as_str()));
+        let main = if detach { json!({"timelineId":"main","position":"waiting"}) }
+            else { json!({"timelineId":"main","start":"傍晚"}) };
+        let mut action = json!({
+            "type":"save","detachSame":detach,
+            "event":{"eventId":signal,"expectedRevision":b.get(&signal).unwrap().revision(),
+                "progress":if detach {"written"} else {"discarded"},
+                "schedules":[main,{"timelineId":line,"start":"2"}]},
+            "expectedImpactDocuments":{},
+            "expectedImpactIndex":{"eventId":signal,"lines":[],"allAnchors":false,
+                "recalls":[],"flags":[],"links":[],"peers":{"main":[light],(line.clone()):[light]},"pages":[]}
+        });
+        let stamp = json!({"id":"late","timelineId":line,"eventId":if detach {&light} else {&signal}});
+        let body = json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"timeAnchor","attrs":{"stamp":stamp}},{"type":"text","text":"灯亮了。"}
+        ]}]});
+        c.execute("UPDATE documents SET content=?1 WHERE id='a'", [body.to_string()]).unwrap();
+        let tx = c.transaction().unwrap();
+        let mut current = Board::load(&tx).unwrap();
+        assert!(apply(&tx, &mut current, &action).unwrap_err().contains("VERSION_CONFLICT"));
+        assert_eq!(json!(current), json!(b));
+        tx.rollback().unwrap();
+
+        action["expectedImpactIndex"]["pages"] = json!([["a","continuous",{"kind":"common"},[[stamp,null]]]]);
+        action["expectedImpactDocuments"]["a"] = source(&c)["sourceRevision"].clone();
+        let tx = c.transaction().unwrap();
+        let mut current = Board::load(&tx).unwrap();
+        apply(&tx, &mut current, &action).unwrap();
+        current.save(&tx).unwrap();
+        tx.commit().unwrap();
+        let saved = Board::load(&c).unwrap();
+        let peer = saved.get(&light).unwrap();
+        assert!(planning::SimultaneousTimes::new(&saved).from(peer, &line).is_none());
+        assert_eq!(saved.get(&signal).unwrap().active(), detach);
+        assert_eq!(peer.relations.is_empty(), detach);
+    }
+}
+#[test]
+fn sorting_an_inherited_time_moves_the_group_without_pinning_the_follower() {
+    for position in ["first", "last", "before", "after"] {
+        let c = fixture();
+        let mut b = Board::default();
+        let line = apply(&c, &mut b, &json!({"type":"clock","name":"主线","mode":"day"})).unwrap();
+        let donor = write(&c, &mut b, json!({"title":"钟响",
+            "schedules":[{"timelineId":line,"start":"3","at":"09:30"}]}));
+        let follower = write(&c, &mut b, json!({"title":"捡到信",
+            "schedules":[{"timelineId":"main","start":"清晨"},{"timelineId":line}],
+            "relations":[{"kind":"same","target":donor}]}));
+        let other = write(&c, &mut b, json!({"title":"开门",
+            "schedules":[{"timelineId":line,"start":"3","at":"09:30"}]}));
+        b.save(&c).unwrap();
+        let mut slot = json!({"timelineId":line,"start":"","at":"","duration":"一刻钟","position":position});
+        if matches!(position, "before" | "after") {
+            slot["relativeTo"] = json!(other);
+        }
+        let draft = json!({"eventId":follower,"expectedRevision":b.get(&follower).unwrap().revision(),
+            "schedules":[{"timelineId":"main","start":"清晨"},slot],
+            "relations":[{"kind":"same","target":donor}],"progress":"written"});
+        let preview = preview_times(&c, &doc::hash(&json!(b)), &draft, false).unwrap();
+        assert_eq!(preview[&follower]["schedules"][1]["inheritedFrom"], donor);
+        write(&c, &mut b, draft);
+        b.save(&c).unwrap();
+        b = Board::load(&c).unwrap();
+        let raw = b.get(&follower).unwrap().slot(&line).unwrap();
+        assert!(raw.waiting(), "{position} must leave the original date and sequence empty");
+        assert_eq!(raw.duration, "一刻钟");
+        assert_eq!(b.get(&follower).unwrap().start, "清晨");
+        let order = titles_on(&b, &line);
+        assert_eq!(order.iter().position(|s| s == "开门"), Some(if matches!(position, "before" | "first") { 2 } else { 0 }));
+        let rev = b.get(&donor).unwrap().revision();
+        write(&c, &mut b, json!({"eventId":donor,"expectedRevision":rev,
+            "schedules":[{"timelineId":line,"start":"5","at":"11:20"}]}));
+        b.save(&c).unwrap();
+        let shown = display(&c, &Board::load(&c).unwrap(), follower.clone()).unwrap();
+        let event = shown["events"].as_array().unwrap().iter().find(|e| e["id"] == follower).unwrap();
+        assert_eq!(event["schedules"][1]["start"], "5");
+        assert_eq!(event["schedules"][1]["at"], "11:20");
+        assert_eq!(event["schedules"][1]["inheritedFrom"], donor);
+        assert_ne!(event["timeConflict"], true);
+    }
+}
+#[test]
+fn inherited_placement_uses_the_draft_group_and_only_the_shared_clock() {
+    let c = fixture();
+    let mut b = Board::default();
+    let date = apply(&c, &mut b, &json!({"type":"clock","name":"日期","mode":"date"})).unwrap();
+    let day = apply(&c, &mut b, &json!({"type":"clock","name":"天数","mode":"day"})).unwrap();
+    let first = write(&c, &mut b, json!({"title":"第一天","schedules":[{"timelineId":day,"start":"1"}]}));
+    let letter = write(&c, &mut b, json!({"title":"信","schedules":[{"timelineId":date,"start":"2026-05-01"}]}));
+    let relay = write(&c, &mut b, json!({"title":"传递","schedules":[{"timelineId":date}],
+        "relations":[{"kind":"same","target":letter}]}));
+    let bell = write(&c, &mut b, json!({"title":"钟","schedules":[{"timelineId":date,"start":"2026-05-01"}],
+        "relations":[{"kind":"same","target":relay}]}));
+    let rev = b.get(&letter).unwrap().revision();
+    let edit = json!({"eventId":letter,"expectedRevision":rev,"schedules":[
+        {"timelineId":date,"position":"last"},{"timelineId":day,"position":"before","relativeTo":first}]});
+    write(&c, &mut b, edit);
+    let raw = b.get(&letter).unwrap();
+    assert!(raw.slot(&date).unwrap().waiting());
+    assert_eq!(raw.slot(&day).unwrap().start, "1");
+    assert_eq!(planning::SimultaneousTimes::new(&b).from(raw, &date), Some(bell.as_str()));
+    // A manually entered date stays independent, even with the same relation.
+    let rev = raw.revision();
+    write(&c, &mut b, json!({"eventId":letter,"expectedRevision":rev,
+        "schedules":[{"timelineId":date,"start":"2026-05-01","position":"first"}]}));
+    assert_eq!(b.get(&letter).unwrap().start, "2026-05-01");
+    let rev = b.get(&relay).unwrap().revision();
+    assert!(prepare(&c, &b, &json!({"eventId":relay,"expectedRevision":rev,"relations":[],
+        "schedules":[{"timelineId":day,"position":"first"}]}), true).is_err());
+}
+#[test]
+fn preview_times_matches_saved_inheritance_and_conflicts_without_writing() {
+    let c = fixture();
+    let mut b = Board::default();
+    let line = apply(&c, &mut b, &json!({"type":"clock","name":"主线","mode":"day"})).unwrap();
+    let bell = write(&c, &mut b, json!({"title":"钟响","schedules":[{"timelineId":line,"start":"3"}]}));
+    let same = json!([{"kind":"same","target":bell}]);
+    let letter = write(&c, &mut b, json!({"title":"捡到信","relations":same,
+        "schedules":[{"timelineId":line,"position":"waiting"}]}));
+    b.save(&c).unwrap();
+    for (start, linked, inherited, conflict) in [
+        ("", false, false, false), ("6", false, false, false), ("3", true, false, false),
+        ("", true, true, false), ("4", true, false, true), ("3", true, false, false),
+        ("4", true, false, true), ("4", false, false, false),
+    ] {
+        let event = json!({"eventId":letter,"expectedRevision":b.get(&letter).unwrap().revision(),
+            "schedules":[{"timelineId":line,"start":start,"end":"","duration":""}],
+            "relations": if linked {same.clone()} else {json!([])}, "progress":"written"});
+        let version = doc::hash(&json!(b));
+        c.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(preview_times(&c, "stale", &event, false).unwrap_err().contains("VERSION_CONFLICT"));
+        let preview = preview_times(&c, &version, &event, false).unwrap();
+        assert_eq!(version, doc::hash(&json!(Board::load(&c).unwrap())));
+        c.execute_batch("PRAGMA query_only=OFF").unwrap();
+        assert_eq!(preview[&letter]["schedules"][0]["start"], if inherited { "3" } else { start });
+        assert_eq!(preview[&letter]["schedules"][0]["inheritedFrom"] == bell, inherited);
+        assert_eq!(preview[&letter]["timeConflict"] == true, conflict);
+        assert_eq!(preview[&bell]["timeConflict"] == true, conflict);
+        write(&c, &mut b, event);
+        b.save(&c).unwrap();
+        let shown = display(&c, &Board::load(&c).unwrap(), letter.clone()).unwrap();
+        for actual in shown["events"].as_array().unwrap() {
+            let proposed = &preview[actual["id"].as_str().unwrap()];
+            for key in ["schedules", "timeConflict", "relations"] {
+                assert_eq!(proposed[key], actual[key]);
+            }
+        }
+    }
+}
+#[test]
+fn preview_peer_cases_match_persisted_simultaneous_times() {
+    let c = fixture();
+    let mut b = Board::default();
+    let day = apply(&c, &mut b, &json!({"type":"clock","name":"次线","mode":"day"})).unwrap();
+    let signal = write(&c, &mut b, json!({"title":"信号","timelineId":"main","start":"早晨"}));
+    let close = write(&c, &mut b, json!({"title":"关门","relations":[{"kind":"same","target":signal}],
+        "schedules":[{"timelineId":"main","start":"早晨"},{"timelineId":day,"start":"1"}]}));
+    let light = write(&c, &mut b, json!({"title":"举灯","relations":[{"kind":"same","target":close}],
+        "schedules":[{"timelineId":day,"position":"waiting"}]}));
+    for (start, conflict) in [("4", true), ("1", false), ("4", true)] {
+        let rev = b.get(&signal).unwrap().revision();
+        write(&c, &mut b, json!({"eventId":signal,"expectedRevision":rev,
+            "schedules":[{"timelineId":"main","start":"早晨"},{"timelineId":day,"start":start}]}));
+        b.save(&c).unwrap();
+        b = Board::load(&c).unwrap();
+        let times = planning::SimultaneousTimes::new(&b);
+        let e = b.get(&light).unwrap();
+        assert_eq!(times.conflict(e), conflict);
+        assert_eq!(times.from(e, &day).is_none(), conflict);
+    }
+}
+#[test]
 fn dates_hierarchy_and_order_are_independent() {
     let c = fixture();
     let mut b = Board::default();
@@ -442,6 +736,96 @@ fn changed_rows_require_the_same_page_and_order() {
 }
 
 #[test]
+fn saved_order_warnings_follow_both_endpoints_and_their_own_anchors() {
+    for incoming in [true, false] {
+        let c = fixture();
+        let mut b = Board { direct_anchors: true, ..Board::default() };
+        let day = apply(&c, &mut b, &json!({"type":"clock","name":"故事","mode":"day"})).unwrap();
+        let alt = apply(&c, &mut b, &json!({"type":"clock","name":"另一时间线","mode":"day"})).unwrap();
+        let slots = |start: &str, at: &str| json!([
+            {"timelineId":day,"start":start,"at":at}, {"timelineId":alt,"start":"1"}
+        ]);
+        let letter = write(&c, &mut b, json!({"title":"捡到信","schedules":slots("1","")}));
+        let bell = write(&c, &mut b, json!({"title":"钟声响起","schedules":slots("3","09:30")}));
+        let (owner, target, kind) = if incoming { (&bell, &letter, "after") } else { (&letter, &bell, "before") };
+        let rev = b.get(owner).unwrap().revision();
+        write(&c, &mut b, json!({"eventId":owner,"expectedRevision":rev,
+            "relations":[{"kind":kind,"target":target}]}));
+        b.save(&c).unwrap();
+        for (doc_id, id) in [("a", &letter), ("b", &bell)] {
+            let revision = Source::load(&c, doc_id).unwrap().unwrap().revision;
+            time::propose(&c, &json!({"documentId":doc_id,"expectedRevision":revision,"items":[
+                {"timelineId":day,"blockIndex":0,"offset":0,"eventId":id},
+                {"timelineId":alt,"blockIndex":0,"offset":1,"eventId":id}
+            ]}), true).unwrap();
+        }
+        let bell_revision = b.get(&bell).unwrap().revision();
+        for (start, at, conflict) in [
+            ("5", "", true), ("2", "", false), ("3", "10:00", true),
+            ("3", "09:30", true), ("3", "", false), ("3", "09:00", false),
+        ] {
+            let event = json!({"eventId":letter,"expectedRevision":b.get(&letter).unwrap().revision(),
+                "schedules":slots(start, at),"relations":b.get(&letter).unwrap().relations,"progress":"written"});
+            let preview = preview_times(&c, &doc::hash(&json!(b)), &event, false).unwrap();
+            write(&c, &mut b, event);
+            b.save(&c).unwrap();
+            b = Board::load(&c).unwrap();
+            assert_eq!(b.get(&bell).unwrap().revision(), bell_revision);
+            let shown = display(&c, &b, letter.clone()).unwrap();
+            for (doc_id, id) in [("a", &letter), ("b", &bell)] {
+                let row = shown["events"].as_array().unwrap().iter().find(|v| v["id"] == *id).unwrap();
+                assert_eq!(row["timeConflict"] == true, conflict, "{id} {start} {at} incoming={incoming}");
+                assert_eq!(row["timeConflict"], preview[id]["timeConflict"]);
+                assert_eq!(row["timeConflictLines"], if conflict { json!([day]) } else { Value::Null });
+                assert_eq!(row["timeConflictLines"], preview[id]["timeConflictLines"]);
+                let d = super::super::reads::lookup(&c, doc_id).unwrap().unwrap();
+                let view = time::query(&c, doc_id, &doc::parse(&d.content), &json!({"offset":2})).unwrap();
+                let anchors = view["segments"][0]["times"].as_array().unwrap();
+                assert_eq!(anchors.len(), 2);
+                for anchor in anchors {
+                    assert_eq!(anchor["eventId"], *id);
+                    assert_eq!(anchor["uncertain"] == true, conflict && anchor["timelineId"] == day);
+                }
+                for line in [&day, &alt] {
+                    let list = read(&c, &json!({"eventId":id,"timelineId":line}), "get_timeline").unwrap();
+                    assert_eq!(list["items"][0]["timeConflict"] == true, conflict && *line == day);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn inherited_order_warning_stops_at_the_broken_edge() {
+    let c = fixture();
+    let mut b = Board::default();
+    let line = apply(&c, &mut b, &json!({"type":"clock","name":"日期","mode":"date"})).unwrap();
+    let date = |start: &str| json!([{"timelineId":line,"start":start}]);
+    let donor = write(&c, &mut b, json!({"title":"发信","schedules":date("2026-05-05")}));
+    let letter = write(&c, &mut b, json!({"title":"收到信","schedules":date(""),
+        "relations":[{"kind":"same","target":donor}]}));
+    let bell = write(&c, &mut b, json!({"title":"钟响","schedules":date("2026-05-03"),
+        "relations":[{"kind":"after","target":letter}]}));
+    let gate = write(&c, &mut b, json!({"title":"开门","schedules":date("2026-05-07"),
+        "relations":[{"kind":"after","target":bell}]}));
+    let check = |b: &Board, expected: bool| {
+        let times = planning::SimultaneousTimes::new(b);
+        for (id, conflict) in [(&letter, expected), (&bell, expected), (&donor, false), (&gate, false)] {
+            assert_eq!(times.conflict_on(b.get(id).unwrap(), &line), conflict);
+        }
+    };
+    check(&b, true);
+    let rev = b.get(&bell).unwrap().revision();
+    write(&c, &mut b, json!({"eventId":bell,"expectedRevision":rev,"progress":"discarded"}));
+    check(&b, false);
+    let rev = b.get(&bell).unwrap().revision();
+    write(&c, &mut b, json!({"eventId":bell,"expectedRevision":rev,"progress":"written"}));
+    check(&b, true);
+    let rev = b.get(&donor).unwrap().revision();
+    write(&c, &mut b, json!({"eventId":donor,"expectedRevision":rev,"schedules":date("2026-05-01")}));
+    check(&b, false);
+    assert!(b.get(&letter).unwrap().slot(&line).unwrap().waiting());
+}
+#[test]
 fn conflict_hints_only_compare_dates_within_one_clock() {
     let c = fixture();
     let mut board = Board::default();
@@ -468,7 +852,9 @@ fn conflict_hints_only_compare_dates_within_one_clock() {
             &mut board,
             json!({"title":"离开","timelineId":id,"start":"2","relations":[{"target":a,"kind":"after"}]}),
         );
-        assert_eq!(board.get(&event).unwrap().time_conflict(&board), expected);
+        let times = planning::SimultaneousTimes::new(&board);
+        assert_eq!(times.conflict(board.get(&event).unwrap()), expected);
+        assert_eq!(times.conflict_on(board.get(&a).unwrap(), id), expected);
     }
 }
 

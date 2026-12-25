@@ -77,8 +77,10 @@ type Props = {
   preferences?: CollaborationSave;
   close: () => void;
   ready: () => boolean;
+  refreshDocuments?: () => Promise<void>;
   onSaved: (documentChanged?: boolean, preferences?: CollaborationSave) => void;
   locate: (id: string, q?: string) => void;
+  inspectRecall?: (documentId: string, eventId: string, excerpt: string, revision: string) => void;
 };
 const layouts = [
   ["story", "故事顺序", GitCommitVertical],
@@ -234,7 +236,9 @@ function Details({
   timeLinks = [],
   jump,
   locateTime,
+  inspectRecall,
 }: {
+  inspectRecall?: (documentId: string, eventId: string, excerpt: string) => void;
   timeLinks?: Point[];
   jump?: (id: string) => void;
   locateTime?: Props["locateTime"];
@@ -246,12 +250,15 @@ function Details({
   source?: Occurrence["source"];
 }) {
   const find = (id: string) => board.events.find((e) => e.id === id);
+  const conflictClocks = board.clocks.filter(c => item.timeConflictLines?.includes(c.id)).map(c => c.name);
   return (
     <div className="tl-detail">
       <h2>{item.title}</h2>
       <Positions board={board} event={item} jump={jump} />
       {item.timeConflict && (
-        <small className="tl-alert">日期与关联事件的先后或同时关系不一致，请核对时间。</small>
+        <small className="tl-alert">
+          时间冲突{conflictClocks.length > 0 && " · " + conflictClocks.join("、")}。请核对日期、时刻及事件之间的时间关系。
+        </small>
       )}
       <div className="tl-chips">
         <span>{levels[item.importance]}</span>
@@ -347,6 +354,12 @@ function Details({
             </small>
           )}
           {s.excerpt && <blockquote>{s.excerpt}</blockquote>}
+          {s.role === "recall" && inspectRecall && s.state === "current" && s.excerpt.trim() &&
+            docs.some(d => d.id === s.documentId && d.kind === "body") && (
+              <button className="review-outline" onClick={() => inspectRecall(s.documentId, item.id, s.excerpt)}>
+                核对这段
+              </button>
+            )}
         </div>
       ))}
     </div>
@@ -367,6 +380,7 @@ function Timeline(props: Props) {
   const route = useRouteView(projectId, canonical);
   const data = route.result?.board ?? canonical;
   const [fault, setFault] = useState("");
+  const [impactConflict, setImpactConflict] = useState(false);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [plotForm, resetPlotForm] = useState(0);
@@ -421,6 +435,8 @@ function Timeline(props: Props) {
     return map;
   }, [props.timeChapters]);
   const [minor, setMinor] = useState(false);
+  const checkingTimes = layout === "library" && panel === "browse" &&
+    filters.range === "conflict" && filters.progress !== "discarded";
   const allRows = useMemo(
     () =>
       timelineRows(
@@ -514,13 +530,15 @@ function Timeline(props: Props) {
     discard(false);
     setFault("");
   };
-  const cancelEvent = () => {
+  const clearEventDraft = () => {
+    setImpactConflict(false);
     edit(undefined);
     discard(false);
     setSeed(undefined);
     setFault("");
   };
   function start(item?: StoryEvent) {
+    setImpactConflict(false);
     if (route.id) {
       if (item) item = canonical?.events.find((e) => e.id === item?.id);
       route.set("");
@@ -625,11 +643,13 @@ function Timeline(props: Props) {
     setNote("");
     try {
       if (action && !props.ready()) throw Error("请先处理未保存的正文或等待同步完成");
+      if (!action && draft) await props.refreshDocuments?.();
       const b = action
         ? await timelineApi.save(projectId, data!.revision, action)
         : await timelineApi.load(projectId);
       setData(b);
       if (!action) {
+        setImpactConflict(false);
         if (anchor) {
           const sources = b.events.find((e) => e.id === selected)?.sources;
           setAnchor(
@@ -645,16 +665,23 @@ function Timeline(props: Props) {
         props.onSaved(false, { previousRevision: data!.revision, board: b });
       } else props.onSaved(action.type === "acceptAnchors");
       ask("");
+      if (action.type === "save") clearEventDraft();
+      if (action.type === "detachSame") setNote("已解除此事件的同时关系。");
+      const editedId = action.type === "save" ? b.selected
+        : action.type === "detachSame" || action.type === "delete" ? action.id : undefined;
+      const reviewIndex = checkingTimes && editedId ? rows.findIndex(r => r.event.id === editedId) : -1;
+      const updatedRows = action.type === "save" || reviewIndex >= 0
+        ? timelineRows(viewEvents(b, layout, filters), filters, layout, docs, collapsed, timeLinks, b)
+        : [];
+      if (reviewIndex >= 0) {
+        // One repair may clear several rows. Follow surviving IDs in the original reading order.
+        const remaining = new Set(updatedRows.map(r => r.event.id));
+        const next = rows.find((r, i) => i >= reviewIndex && remaining.has(r.event.id));
+        pickEvent(next?.event.id ?? updatedRows[0]?.event.id ?? "");
+        return;
+      }
       if (action.type === "save") {
-        edit(undefined);
-        discard(false);
-        setSeed(undefined);
-        if (
-          panel === "pending" ||
-          !timelineRows(viewEvents(b, layout, filters), filters, layout, docs, collapsed, timeLinks, b).some(
-            (r) => r.event.id === b.selected,
-          )
-        ) {
+        if (panel === "pending" || !updatedRows.some(r => r.event.id === b.selected)) {
           reset();
           setLayout("story");
           if (b.events.find((e) => e.id === b.selected)?.progress === "discarded")
@@ -681,7 +708,6 @@ function Timeline(props: Props) {
           }));
       }
       if (action.type === "batch") setNote("已更新所选事件，原有归属和时间安排均保留。");
-      if (action.type === "detachSame") setNote("已解除此事件的同时关系。");
       if (action.type === "delete") pickEvent("");
       if (action.type === "clock") {
         discard(false);
@@ -716,6 +742,7 @@ function Timeline(props: Props) {
         }
       }
     } catch (e) {
+      if (action?.expectedImpactDocuments && String(e).includes("VERSION_CONFLICT")) setImpactConflict(true);
       setFault(String(e));
     } finally {
       setPendingDirect(undefined);
@@ -906,7 +933,7 @@ function Timeline(props: Props) {
               clock
                 ? cancelClock
                 : () => {
-                    cancelEvent();
+                    clearEventDraft();
                     pause();
                   }
             }
@@ -1141,6 +1168,11 @@ function Timeline(props: Props) {
                     ))
                   )}
                 </div>
+              ) : checkingTimes && !rows.length ? (
+                <div className="tl-empty" role="status">
+                  <Check size={34} />
+                  <h2>当前筛选范围内没有时间冲突</h2>
+                </div>
               ) : !rows.length ? (
                 <div className="tl-empty">
                   <Clock3 size={34} />
@@ -1301,6 +1333,7 @@ function Timeline(props: Props) {
               {draft ? (
                 <EventEditor
                   projectId={projectId}
+                  impactConflict={impactConflict}
                   board={board}
                   docs={docs}
                   initial={draft}
@@ -1309,7 +1342,7 @@ function Timeline(props: Props) {
                   request={seed}
                   activeId={activeId}
                   busy={busy}
-                  cancel={cancelEvent}
+                  cancel={clearEventDraft}
                   save={save}
                 />
               ) : (
@@ -1499,6 +1532,10 @@ function Timeline(props: Props) {
                             }
                             docs={docs}
                             source={anchor}
+                            inspectRecall={panel === "browse" && props.inspectRecall ? (docId, eventId, text) => {
+                              pause();
+                              props.inspectRecall?.(docId, eventId, text, board.revision);
+                            } : undefined}
                             timeLinks={panel === "browse" ? timeLinks.get(current.id) : undefined}
                             locateTime={(point) => {
                               pause();

@@ -303,15 +303,15 @@ impl Board {
         for o in &self.branches.overrides {
             scheduled.insert(o.event_id.as_str());
         }
-        // Include both sides of simultaneous links so that a route-specific
-        // donor can change the time of an otherwise unscheduled anchor.
+        // A route can change either endpoint of a constraint, including
+        // the event supplying an inherited date.
         for e in &self.events {
-            for r in e.relations.iter().filter(|r| r.kind == "same") {
+            for r in e.relations.iter().filter(|r| matches!(r.kind.as_str(), "same" | "before" | "after")) {
                 scheduled.insert(&e.id);
                 scheduled.insert(&r.target);
             }
         }
-        let mut record = |e: &Event, times: &planning::SimultaneousTimes, view_board: &Board| {
+        let mut record = |e: &Event, times: &planning::SimultaneousTimes| {
             let view = times.view(e);
             let lines = result.entry(e.id.clone()).or_default();
             for slot in view.slots() {
@@ -325,7 +325,7 @@ impl Board {
                     });
                 t.varies |=
                     t.slot.start != slot.start || t.slot.at != slot.at || t.slot.end != slot.end;
-                t.conflict |= times.conflict(e) || view.time_conflict(view_board);
+                t.conflict |= times.conflict_on(e, &slot.timeline_id);
             }
         };
         let base = planning::SimultaneousTimes::new(self);
@@ -359,7 +359,7 @@ impl Board {
                     .apply_overrides(&mut view.events, &self.clocks, &route.id)?;
                 let times = planning::SimultaneousTimes::new(&view);
                 for e in &view.events {
-                    record(e, &times, &view);
+                    record(e, &times);
                     compared.insert(e.id.clone());
                 }
             }
@@ -370,7 +370,7 @@ impl Board {
             .filter(|e| e.active() && !compared.contains(&e.id))
         {
             if run.events.get(&e.id) == Some(&engine::Status::Unknown) {
-                record(e, &base, self);
+                record(e, &base);
             }
         }
         Ok(result)

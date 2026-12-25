@@ -65,6 +65,7 @@ function show(
   enabled = true,
   issues: ReturnType<typeof checkLocal> = [],
   local = false,
+  scene?: { documents: ProjectDocument[]; id: string },
 ) {
   const model = {
     board: { threads: [t, ...extra], checked: 0 },
@@ -79,7 +80,8 @@ function show(
   } as ReturnType<typeof useReviews>;
   render(
     <ReviewCenter
-      documents={[doc]}
+      documents={scene?.documents ?? [doc]}
+      sceneId={scene?.id}
       activeId="a"
       projectId="p"
       model={model}
@@ -95,6 +97,18 @@ function show(
   );
   return model;
 }
+it("keeps an untyped legacy POV out of the copied scene review without broadening the scope", () => {
+  const manuscript = { ...doc, content: JSON.stringify({ type: "doc", content: [
+    { type: "paragraph", attrs: { sceneBoundary: { id: "s", title: "回忆", view: "limited", pov: "p" } } },
+  ] }) };
+  const person = { ...doc, id: "p", title: "证人", kind: "setting" as const, setting: undefined };
+  show(undefined, thread, [], true, [], false, { documents: [manuscript, person], id: "s" });
+  expect(screen.getByText(/尚未填写人物资料/)).toBeTruthy();
+  const button = screen.getByText("复制审阅请求") as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(copy).not.toHaveBeenCalled();
+});
 it("matches sidebar and pending filter counts and keeps local checks separate", () => {
   const model = show(undefined, thread, [
     { ...thread, id: "s", text: "需复核", status: "resolved", stale: true },

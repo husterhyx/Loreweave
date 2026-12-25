@@ -155,6 +155,30 @@ it("checks simultaneous contradictions, duplicates and multi-clock disagreements
   expect(state.conflicts.has("x")).toBe(true);
   expect(state.rows).toHaveLength(0);
 });
+it.each([
+  ["day", "2", "", false],
+  ["day", "4", "09:15", false],
+  ["day", "4", "12:30", true],
+  ["day", "5", "", true],
+  ["date", "2026-03-02", "", false],
+  ["date", "2026-03-05", "", true],
+  ["order", "2", "", false],
+  ["order", "5", "", true],
+] as const)("opens history at the exact %s anchor %s %s without jumping to the latest change", (mode, value, detail, known) => {
+  const b = board();
+  b.clocks[0].mode = mode;
+  b.world!.initial = [];
+  b.world!.secrets = [{ id: "letter", title: "信件", content: "", settingIds: [], eventIds: ["reveal"] }];
+  b.events = [{ ...b.events[1], start: mode === "date" ? "2026-03-04" : mode === "day" ? "4" : "",
+    rank: 4, at: "10:00", changes: [{ kind: "knowledge", subject: "p0", target: "letter", value: "知情", id: "k" }] }];
+  const stamp = { id: "a", name: "主线", timelineId: "main", mode, value, detail };
+  mount(b, { stamp, focus: "p0", tab: "history" });
+  expect(screen.getByText(/截至当前时点/).textContent).toContain(known ? "1 条" : "0 条");
+  expect(!!screen.queryByRole("button", { name: "真相 ↗" })).toBe(known);
+  expect(screen.getByText(/正文 · /, { selector: "strong" }).textContent).toContain(value);
+  fireEvent.change(screen.getByLabelText("查看时点"), { target: { value: "reveal" } });
+  expect(screen.getByText(/截至当前时点/).textContent).toContain("1 条");
+});
 it("opens at the supplied scene phase or the last scheduled event on the projected route", async () => {
   const b = board();
   b.branches = { ...branches.emptyStory, routes: [{ id: "send", name: "寄信", choices: {} }] };

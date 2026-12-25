@@ -303,9 +303,8 @@ export function projectState(board: Board, points: Moment[]) {
 export function timeMoments(times: Times): Moment[] {
   return [...times.values()].map(({ point }) => ({ ...point.stamp, uncertain: !!point.warning }));
 }
-export function cardState(b: Board, times: Times, id: string, docs: ProjectDocument[]) {
-  const state = snapshot(b, timeMoments(times)),
-    names = labels(b, docs);
+export function cardState(b: Board, times: Times, id: string, docs: ProjectDocument[], state = snapshot(b, timeMoments(times))) {
+  const names = labels(b, docs);
   const facts = state.rows.filter(
     (r) => applies(r.fact, id) && !r.fact.secretId && r.fact.kind !== "knowledge",
   );

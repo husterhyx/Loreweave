@@ -41,6 +41,33 @@ function chapter(id: string, stamps: Stamp[], timeMode = "continuous") {
     }),
   };
 }
+it("keeps the saved warning on both endpoints and confines it to the affected clock", () => {
+  const events = ["letter", "bell"].map((id, i) => ({
+    ...blank("A"), id, title: i ? "钟响" : "捡到信", timeConflict: true, timeConflictLines: ["A"],
+    schedules: [
+      { timelineId: "A", start: i ? "3" : "5", end: "", duration: "" },
+      { timelineId: "B", start: i ? "6" : "2", end: "", duration: "" },
+    ],
+    relations: i ? [{ kind: "after" as const, target: "letter" }] : [],
+  }));
+  const marks = events.flatMap(({ id: eventId }, i) => ["A", "B"].map(line => ({
+    ...stamp(line + (i + 1)), eventId,
+  })));
+  const docs = [chapter("1", marks), chapter("2", [])];
+  const saved = storyTime(docs, { ...board, events });
+  expect(saved.get("1")!.points.map(p => p.label)).toEqual([
+    "关联事件存在时间冲突", "第 2 天 · 捡到信 · 进行中",
+    "关联事件存在时间冲突", "第 6 天 · 钟响 · 进行中",
+  ]);
+  expect(saved.get("2")!.initial.get("A")!.point.warning).toContain("时间冲突");
+  expect(saved.get("2")!.initial.get("B")!.point.warning).toBeUndefined();
+  const corrected = events.map(({ timeConflict, timeConflictLines, ...e }) => ({
+    ...e, schedules: e.schedules.map(s => e.id === "letter" && s.timelineId === "A" ? { ...s, start: "1" } : s),
+  }));
+  const fixed = storyTime(docs, { ...board, events: corrected });
+  expect(fixed.get("1")!.points.every(p => !p.warning)).toBe(true);
+  expect(fixed.get("2")!.initial.get("A")!.point.warning).toBeUndefined();
+});
 it("reuses a projection for plain edits only when the order, routes and anchor positions match", () => {
   const first = chapter("1", [stamp("A1")]), second = chapter("2", []);
   const select = timeInputs();
@@ -168,6 +195,20 @@ it("keeps common clocks open when only a branch ends them or adds a local common
   expect(storyTime(docs, { ...board, projectedRoute: "buy" }).get("next")!.initial.has("A")).toBe(false);
 });
 
+it("inherits linear event-bound time only for a confirmed, active event", () => {
+  const event = { ...blank("A"), id: "check" };
+  const docs = [chapter("start", [stamp("A1")]),
+    scopedChapter("event", { storyScope: { kind: "event", id: event.id } }, [stamp("A3")]),
+    chapter("next", [])];
+  const inherited = (extra: Partial<Board>) => storyTime(docs, { ...board, events: [event], ...extra })
+    .get("next")!.initial.get("A")!.point.stamp.id;
+  expect(inherited({})).toBe("A3");
+  expect(inherited({ projectedRoute: "" })).toBe("A3");
+  expect(inherited({ events: [] })).toBe("A1");
+  expect(inherited({ events: [{ ...event, progress: "discarded" }] })).toBe("A1");
+  expect(inherited({ uncertainEvents: ["check"] })).toBe("A1");
+  expect(inherited({ excludedEvents: ["check"] })).toBe("A1");
+});
 it("inherits confirmed event and choice scopes only on matching routes", () => {
   const shared = chapter("shared", [stamp("A1"), stamp("B1")]);
   const decision = scopedChapter("choice", { storyScope: { kind: "node", id: "ticket", optionId: "buy" } }, [stamp("A2")]);

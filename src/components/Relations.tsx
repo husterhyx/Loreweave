@@ -49,6 +49,7 @@ import {
   applies,
 } from "../lib/relations";
 import { settingTypes } from "../lib/settings";
+import { stampLabel, validValue } from "../lib/storyTime";
 import SearchSelect, { documentChoice } from "./SearchSelect";
 import {
   FactBadge,
@@ -183,8 +184,13 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   );
   // Undefined defers the default until the requested route has been projected.
   // An explicit empty selection still means the author's initial state.
+  const anchor = stamp && !stamp.eventId && !r.edit && !r.initial && stamp.timelineId === initialLine &&
+    ["day", "date", "order"].includes(stamp.mode) && validValue(stamp.mode, stamp.value) ? stamp : undefined;
+  const anchorChoice = anchor && {
+    id: "@anchor:" + anchor.id, label: "正文 · " + [stampLabel(anchor), anchor.detail].filter(Boolean).join(" · "),
+  };
   const [selectedMoment, go] = useState<string | undefined>(
-    origin?.id ?? (stamp || r.initial || r.line ? "" : undefined),
+    origin?.id ?? anchorChoice?.id ?? (stamp || r.initial || r.line ? "" : undefined),
   );
   const [phase, setPhase] = useState<Phase>(stamp?.phase ?? "after");
   const [compare, setCompare] = useState(false),
@@ -264,13 +270,14 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const local = activeEvents(b, line),
     scheduled = local.filter((e) => !unscheduled(e));
   const moment = selectedMoment ?? ((route.id ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id || "");
+  const atAnchor = anchorChoice && anchorChoice.id === moment && anchor?.timelineId === line ? anchor : undefined;
   const events = scheduled.filter((e) => showAll || !!e.changes?.length || [moment, other].includes(e.id));
   const current = scheduled.find((e) => e.id === moment);
   const event = b.events.find((e) => e.id === eventId);
   const index = events.findIndex((e) => e.id === moment);
   const state = useMemo(
-    () => snapshot(b, current ? [{ timelineId: line, eventId: current.id, phase }] : []),
-    [b, line, current?.id, phase],
+    () => snapshot(b, atAnchor ? [atAnchor] : current ? [{ timelineId: line, eventId: current.id, phase }] : []),
+    [b, atAnchor, line, current?.id, phase],
   );
   const comparison = useMemo(
     () => (compare ? snapshot(b, other ? [{ timelineId: line, eventId: other, phase: "after" }] : []) : null),
@@ -348,7 +355,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     .map(({ fact, delta }) => ({ f: fact, delta }));
   // A comparison can include events that have no counterpart in the initial state.
   const initialRelations = current ? [] : edges.filter(({ f }) => right.has(f.id));
-  const showInitial = !current && !details && tab !== "pending";
+  const showInitial = !current && !atAnchor && !details && tab !== "pending";
   const conflictTitle = (f: Change) => {
     const label = names.get(f.subject) || "已删除";
     return (
@@ -656,7 +663,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         <div className="br-info">
           {route.error || (!route.result ? "正在计算路线…" : (
             <>
-              {moment && !current ? "此路线未经过所选事件，当前显示初始资料。" : "正在查看路线状态 · "}
+              {moment && !current && !atAnchor ? "此路线未经过所选事件，当前显示初始资料。" : "正在查看路线状态 · "}
               修改资料请切回全部路线
             </>
           ))}
@@ -703,7 +710,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <button
                       aria-label="下一个变化事件"
                       title="下一个变化事件"
-                      disabled={index + 1 >= events.length}
+                      disabled={!!atAnchor || index + 1 >= events.length}
                       onClick={() => goto(events[index + 1].id)}
                     >
                       <ChevronRight size={16} />
@@ -712,8 +719,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                   <SearchSelect
                     label="查看时点"
                     empty="初始状态"
-                    options={eventOptions(b, line, events)}
-                    value={current?.id || ""}
+                    options={anchorChoice && anchor?.timelineId === line ?
+                      [anchorChoice, ...eventOptions(b, line, events)] : eventOptions(b, line, events)}
+                    value={atAnchor ? moment : current?.id || ""}
                     change={(id) => goto(id)}
                   />
                   <select
@@ -742,7 +750,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                 </div>
                 <div className="rw-line">
                   <small>初始</small>
-                  <input
+                  <input disabled={!!atAnchor}
                     type="range"
                     aria-label="时间浏览"
                     value={index + 1}
@@ -846,7 +854,8 @@ export default function Relations({ initial, docs, request: r, projectId, close,
               )}
               {tab === "graph" && (
                 <button
-                  disabled={editDisabled}
+                  disabled={editDisabled || !!atAnchor}
+                  title={atAnchor ? "保存视图前请选择事件或初始状态" : undefined}
                   onClick={() => {
                     nameView("");
                     panelFor("view");
@@ -1419,7 +1428,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     </button>
                   </div>
                 ) : (
-                  <strong>{current?.title || "初始状态"}</strong>
+                  <strong>{atAnchor ? anchorChoice?.label : current?.title || "初始状态"}</strong>
                 )}
                 {current && (
                   <>

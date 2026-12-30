@@ -1,4 +1,5 @@
 import { auditKey, grouped, type Inspection } from "./audit";
+import { localGroups, referenceRuns, type CheckGroup, type ReferenceRun } from "./localChecks";
 import { flagReport, markers, readPlans, type Reports } from "./flagPlans";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, type ProjectDocument } from "./project-api";
@@ -43,7 +44,8 @@ export function needsReview(t: Review) {
   return t.status === "pending" || t.stale;
 }
 export type Notice = { issueId?: string; documentId: string | null; text: string } & (
-  | { category: "reference" | "flag" | "route" }
+  | CheckGroup
+  | { category: "flag" | "route" }
   | { category: "memory"; memoryId: string; kind: Memory["kind"]; missing: boolean }
 );
 export const reviewApi = {
@@ -52,14 +54,8 @@ export const reviewApi = {
     invoke<Board>("save_review", { projectId, action }),
 };
 
-type Node = {
-  type?: string;
-  text?: string;
-  attrs?: { title?: string; targetId?: string; phase?: string; planId?: string; tokenId?: string };
-  marks?: Node[];
-  content?: Node[];
-};
-type Ref = { id: string; phase?: string; key?: string };
+type Node = import("@tiptap/core").JSONContent;
+type RefCache = Map<string, { content: string; refs: ReferenceRun[] }>;
 function parse(content: string): Node {
   try {
     const n = JSON.parse(content);
@@ -146,7 +142,7 @@ export function compareDraft(original: string, suggestions: Review[]) {
 export function checkLocal(
   docs: ProjectDocument[],
   memories: StaleMemory[],
-  cache = new Map<string, { content: string; refs: Ref[] }>(),
+  cache: RefCache = new Map(),
   includeOpen = true,
 ) {
   const ids = new Set(docs.map((d) => d.id));
@@ -157,26 +153,11 @@ export function checkLocal(
   for (const d of docs) {
     let row = cache.get(d.id);
     if (!row || row.content !== d.content) {
-      const refs: Ref[] = [];
-      function walk(n: Node) {
-        const id = n.attrs?.targetId;
-        if (id && ["documentReference", "manualLink", "flagReference", "flagToken"].includes(n.type ?? "")) {
-          refs.push({
-            id,
-            key: n.attrs?.planId || n.attrs?.tokenId,
-            phase: n.type?.startsWith("flag") ? (n.attrs?.phase ?? "setup") : undefined,
-          });
-        }
-        n.marks?.forEach(walk);
-        n.content?.forEach(walk);
-      }
-      walk(parse(d.content));
+      const refs = referenceRuns(parse(d.content));
       row = { content: d.content, refs };
       cache.set(d.id, row);
     }
-    const missing = new Set<string>();
     for (const r of row.refs) {
-      if (!ids.has(r.id)) missing.add(r.id);
       if (r.phase && d.kind === "body") {
         if (!phases.has(r.id)) phases.set(r.id, new Set());
         phases.get(r.id)!.add(r.phase);
@@ -186,13 +167,8 @@ export function checkLocal(
         }
       }
     }
-    if (missing.size)
-      issues.push({
-        category: "reference",
-        documentId: d.id,
-        text: "有 " + missing.size + " 个引用目标已失效",
-      });
   }
+  issues.push(...localGroups(docs, cache));
   for (const d of docs.filter((d) => d.kind === "flag")) {
     const seen = phases.get(d.id);
     if (!includeOpen && seen?.has("setup") && !seen.has("payoff")) continue;
@@ -346,11 +322,12 @@ export function useReviews(
   const [board, setBoard] = useState<Board>({ threads: [], checked: 0 });
   const [lastInspection, rememberInspection] = useState<{ key: string; result: Inspection }>();
   const [issues, setIssues] = useState<Notice[]>([]);
+  const [checkedAt, setCheckedAt] = useState<number>();
   const [enabled, setEnabled] = useState(() => localStorage.getItem("loreweave.local-check") !== "off");
   const [marks, setMarks] = useState(() => localStorage.getItem("loreweave.review-marks") !== "off");
   const [generation, refresh] = useState(0);
   const [error, setError] = useState("");
-  const cache = useRef(new Map<string, { content: string; refs: Ref[] }>());
+  const cache = useRef<RefCache>(new Map());
   const passageCache = useRef(new Map<string, Links>());
   const lastCheck = useRef<
     { generation: number; versions: Map<string, string | undefined>; stale: StaleMemory[] } | undefined
@@ -365,6 +342,7 @@ export function useReviews(
     lastCheck.current = undefined;
     setBoard({ threads: [], checked: 0 });
     setIssues([]);
+    setCheckedAt(undefined);
     setError("");
     const changed = (e: Event) => {
       if ((e as CustomEvent).detail === projectId) refresh((v) => v + 1);
@@ -381,6 +359,7 @@ export function useReviews(
     localStorage.setItem("loreweave.review-marks", marks ? "on" : "off");
     if (!enabled) {
       setIssues([]);
+      setCheckedAt(undefined);
       lastCheck.current = undefined;
     }
   }, [enabled, marks]);
@@ -453,6 +432,7 @@ export function useReviews(
             }
           }
           setIssues(next);
+          setCheckedAt(saved);
         }
       } catch (e) {
         if (token === seq.current) setError(String(e));
@@ -501,6 +481,7 @@ export function useReviews(
     board,
     rememberInspection,
     issues: displayed,
+    checking: enabled && checkedAt !== saved,
     enabled,
     marks,
     setEnabled,

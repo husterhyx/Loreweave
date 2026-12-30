@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { storyTime } from "../src/lib/storyTime";
+import * as branches from "../src/lib/branches";
 import Timeline from "../src/components/Timeline";
 import {
   blank,
@@ -54,6 +55,142 @@ const board: Board = {
 const locate = vi.fn(),
   close = vi.fn(),
   saved = vi.fn();
+const characters = ["阿棠", "小禾", "小禾", "白鸥队"].map((title, i) => ({
+  id: "p" + i, title, kind: "setting", setting: { base: i === 3 ? "group" : "character", aliases: [], attributes: [] },
+})) as ProjectDocument[];
+const shared = { ...event, title: "一起验物", participantIds: ["p0", "p1"] };
+const related = { ...event, id: "y", title: "翻阅小禾的档案", participantIds: ["p0", ""], documentIds: ["p1"] };
+it("matches an explicit pair in either order, never a mention, namesake, group or stale setting", () => {
+  const events = [shared, related, { ...shared, id: "z", participantIds: ["p0", "p2"] },
+    { ...shared, id: "g", participantIds: ["p0", "p3"] }];
+  const rows = (person: string, coPerson: string, people = characters) =>
+    timelineRows(events, { ...cleanFilter, person, coPerson }, "library", people, new Set()).map(r => r.event.id);
+  expect(rows("id:p0", "id:p1")).toEqual(["x"]);
+  expect(rows("id:p1", "id:p0", characters.map(d => ({ ...d, title: "同名" })))).toEqual(["x"]);
+  expect(rows("id:p0", "id:p3")).toEqual([]);
+  expect(rows("id:p0", "id:p0")).toEqual([]);
+  expect(rows("阿棠", "id:p1")).toEqual([]);
+  expect(rows("id:p0", "id:p1", characters.slice(0, 1))).toEqual([]);
+  expect(rows("id:p0", "")).toHaveLength(4);
+});
+it("keeps the pair when changing layouts, restores saved filters and opens two-way history", async () => {
+  const pairHistory = vi.fn();
+  vi.mocked(timelineApi.load).mockResolvedValue({
+    ...board, events: [{ ...shared, minor: true }, related],
+    views: [{ id: "v", name: "共同查案", filters: { ...cleanFilter, person: "id:p0", coPerson: "id:p1" } }],
+  });
+  render(<Timeline projectId="p" projectName="样例" docs={characters} activeId={null}
+    request={{}} pairHistory={pairHistory} close={close} locate={locate} onSaved={saved} ready={() => true} />);
+  fireEvent.click(await screen.findByText("筛选"));
+  expect(screen.queryByLabelText("共同参与者")).toBeNull();
+  fireEvent.change(screen.getByLabelText("全部参与者"), { target: { value: "id:p0" } });
+  const other = screen.getByLabelText("共同参与者") as HTMLSelectElement;
+  expect(Array.from(other.options, o => o.value)).toEqual(["", "id:p1", "id:p2"]);
+  fireEvent.change(other, { target: { value: "id:p1" } });
+  expect(screen.getByText("一起验物")).toBeTruthy();
+  expect(screen.queryByText("翻阅小禾的档案")).toBeNull();
+  fireEvent.click(screen.getByText("事件库"));
+  expect(screen.queryByText("翻阅小禾的档案")).toBeNull();
+  fireEvent.change(other, { target: { value: "" } });
+  expect(screen.getByText("翻阅小禾的档案")).toBeTruthy();
+  fireEvent.click(screen.getByText("共同查案"));
+  fireEvent.click(screen.getByText(/两人关系变化/));
+  expect(pairHistory).toHaveBeenCalledWith(expect.objectContaining({ focus: "p0", counterpart: "p1", tab: "history" }));
+  fireEvent.click(screen.getByText("新建事件"));
+  expect((screen.getByLabelText("人物") as HTMLInputElement).value).toBe("阿棠");
+  expect((screen.getByLabelText("参与者称谓 2") as HTMLInputElement).value).toBe("小禾");
+  fireEvent.click(screen.getByText("取消"));
+  fireEvent.change(screen.getByLabelText("全部参与者"), { target: { value: "id:p3" } });
+  expect(screen.queryByLabelText("共同参与者")).toBeNull();
+  expect(timelineApi.save).not.toHaveBeenCalled();
+});
+async function openPair(events: StoryEvent[], story?: Board["branches"]) {
+  const pairHistory = vi.fn();
+  const data: Board = { ...board, events, branches: story, clocks: [...board.clocks, { id: "other", name: "旅途", mode: "day" }] };
+  vi.mocked(timelineApi.load).mockResolvedValue(data);
+  render(<Timeline projectId="p" projectName="样例" docs={characters} activeId={null}
+    request={{}} pairHistory={pairHistory} close={close} locate={locate} onSaved={saved} ready={() => true} />);
+  fireEvent.click(await screen.findByText("筛选"));
+  fireEvent.change(screen.getByLabelText("全部参与者"), { target: { value: "id:p0" } });
+  fireEvent.change(screen.getByLabelText("共同参与者"), { target: { value: "id:p1" } });
+  return { data, pairHistory };
+}
+
+it("passes the precise clock from either participant cell, the story, and single-schedule library rows", async () => {
+  const slots = ["main", "other"].map((timelineId, i) => ({ timelineId, start: i ? "8" : "1", end: "", duration: "" }));
+  const { pairHistory } = await openPair([{ ...shared, schedules: slots },
+    { ...shared, title: "绝交", id: "z", ...slots[1], schedules: [slots[1]] }]);
+  const expectLine = (line: string) => {
+    fireEvent.click(screen.getByText(/两人关系变化/));
+    expect(pairHistory).toHaveBeenLastCalledWith(expect.objectContaining({ focus: "p0", counterpart: "p1", line }));
+  };
+  fireEvent.click(document.querySelector('[data-event="x"][data-line="other"] .tl-card')!);
+  expectLine("other");
+  fireEvent.click(screen.getByText("参与者对照"));
+  const cell = (clock: string, label: string) => within(screen.getByRole("table", { name: clock + " · 参与者对照" }))
+    .getByRole("button", { name: label });
+  fireEvent.click(cell("旅途", "一起验物"));
+  expectLine("other");
+  fireEvent.click(cell("旅店", "一起验物"));
+  expectLine("main");
+  fireEvent.click(cell("旅途", "阿棠参与《一起验物》"));
+  expectLine("other");
+  expect(cell("旅途", "一起验物").getAttribute("aria-pressed")).toBe("true");
+  expect(cell("旅店", "一起验物").getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(screen.getByText("事件库"));
+  fireEvent.click(screen.getByText("绝交"));
+  expectLine("other");
+  fireEvent.change(screen.getByLabelText("全部时间线"), { target: { value: "other" } });
+  fireEvent.click(screen.getByText("一起验物"));
+  expectLine("other");
+});
+
+it("drops excluded pair details on refresh and keeps a still-matching selection", async () => {
+  const { data } = await openPair([shared, { ...shared, id: "z", title: "另一次" }]);
+  fireEvent.click(screen.getByText("事件库"));
+  fireEvent.click(screen.getByText("一起验物"));
+  const refresh = async (revision: string, events: StoryEvent[]) => {
+    vi.mocked(timelineApi.load).mockResolvedValueOnce({ ...data, revision, events });
+    fireEvent.click(screen.getByTitle("刷新"));
+    await waitFor(() => expect(screen.getByRole("dialog").getAttribute("aria-busy")).toBe("false"));
+  };
+  await refresh("r1", [shared]);
+  expect(screen.getByText("事件详情")).toBeTruthy();
+  await refresh("r2", [{ ...shared, participantIds: ["p0", ""] }]);
+  expect(screen.getByText("当前范围内未找到两人共同参与的事件")).toBeTruthy();
+  expect(screen.queryByText("事件详情")).toBeNull();
+  expect(screen.queryByText("编辑")).toBeNull();
+  expect((screen.getByLabelText("共同参与者") as HTMLSelectElement).value).toBe("id:p1");
+  await refresh("r3", [shared]);
+  expect(screen.queryByText("事件详情")).toBeNull();
+  expect(timelineApi.save).not.toHaveBeenCalled();
+});
+it("checks refreshed pair details against the projected route and blocks fallback if that route disappears", async () => {
+  const { data, pairHistory } = await openPair([shared], {
+    ...branches.emptyStory, routes: [{ id: "stay", name: "留下", choices: {} }],
+  });
+  const run = { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} };
+  const revised = { ...data, revision: "r2" };
+  vi.spyOn(branches, "previewRoute").mockResolvedValueOnce({ board: data, run })
+    .mockResolvedValueOnce({ board: { ...revised, events: [] }, run });
+  vi.mocked(timelineApi.load).mockResolvedValueOnce(revised)
+    .mockResolvedValueOnce({ ...data, revision: "r3", branches: undefined });
+  const route = screen.getByLabelText("按剧情路线查看");
+  fireEvent.change(route, { target: { value: "stay" } });
+  await screen.findByText(/仅显示本路线/);
+  fireEvent.click(screen.getByText("一起验物"));
+  fireEvent.click(screen.getByText(/两人关系变化/));
+  expect(pairHistory).toHaveBeenCalledWith(expect.objectContaining({ routeId: "stay", line: "main" }));
+  fireEvent.click(screen.getByTitle("刷新"));
+  await screen.findByText("当前范围内未找到两人共同参与的事件");
+  expect(screen.queryByText("事件详情")).toBeNull();
+  fireEvent.click(screen.getByTitle("刷新"));
+  expect((await screen.findByRole("alert")).textContent).toContain("路线已失效");
+  expect(screen.queryByText(/两人关系变化/)).toBeNull();
+  fireEvent.change(route, { target: { value: "" } });
+  expect(screen.getByText("一起验物")).toBeTruthy();
+  expect(screen.queryByText("事件详情")).toBeNull();
+});
 beforeEach(() => {
   vi.clearAllMocks();
   HTMLDialogElement.prototype.showModal = function () {
@@ -876,6 +1013,118 @@ it("never resumes an old timeline across projects or over an explicit creation r
     request: { selection: "新选区" },
     key: current.key + 1,
   });
+  expect(openTimelineSession(current, "p", { eventId:"e", routeId:"stay", timelineId:"past" }).key).toBe(current.key + 1);
+  expect(openTimelineSession(current, "other", { eventId:"e", returnToPair:true }).key).toBe(current.key + 1);
+});
+
+it("applies successful relationship saves to the paused occurrence without resetting the view or replaying old saves", async () => {
+  const data = (value: string): Board => ({
+    ...board, revision:value, selected:related.id, events:[{ ...shared, changes:[
+      { id:"f", kind:"relation", subject:"p0", target:"p1", value },
+    ] }, related],
+  });
+  vi.mocked(timelineApi.load).mockResolvedValue(data("伙伴"));
+  let session = openTimelineSession(null, "p");
+  const view = () => <Timeline projectId="p" projectName="旅店" docs={[...docs, ...characters]} activeId="a"
+    request={session.request} paused={session.paused} relationBoard={session.relationBoard}
+    pairHistory={() => {
+      session = { ...session, paused:true };
+      ui.rerender(view());
+    }} close={close} locate={locate} onSaved={saved} ready={() => true} />;
+  const ui = render(view());
+  fireEvent.click(await screen.findByText("叙述顺序"));
+  fireEvent.click(screen.getByText("筛选"));
+  fireEvent.change(screen.getByLabelText("全部参与者"), { target:{ value:"id:p0" } });
+  fireEvent.change(screen.getByLabelText("共同参与者"), { target:{ value:"id:p1" } });
+  fireEvent.click(screen.getByText("她挥挥手"));
+  const dialog = screen.getByRole<HTMLDialogElement>("dialog");
+  const list = dialog.querySelector<HTMLElement>(".tl-scroll")!;
+  const pane = dialog.querySelector<HTMLElement>(".tl-panel")!;
+  list.scrollTop = 78;
+  pane.scrollTop = 210;
+  fireEvent.click(screen.getByText(/两人关系变化/));
+  expect(dialog.open).toBe(false);
+  list.scrollTop = pane.scrollTop = 0;
+  for (const value of ["同盟","疏远"]) {
+    session = { ...session, relationBoard:data(value) };
+    ui.rerender(view());
+  }
+  const resume = () => {
+    session = openTimelineSession(session, "p");
+    ui.rerender(view());
+  };
+  resume();
+  expect(dialog.querySelector(".rw-changes")?.textContent).toContain("疏远");
+  expect(dialog.querySelector(".tl-source.is-current")?.textContent).toContain("她挥挥手");
+  expect(screen.getByLabelText<HTMLSelectElement>("共同参与者").value).toBe("id:p1");
+  expect(screen.getByText("叙述顺序").getAttribute("aria-pressed")).toBe("true");
+  expect(list.scrollTop).toBe(78);
+  expect(pane.scrollTop).toBe(210);
+  expect(timelineApi.load).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(/请刷新查看/)).toBeNull();
+  act(() => { window.dispatchEvent(new CustomEvent("loreweave-timeline-changed", { detail:"p" })); });
+  expect(screen.getByText(/请刷新查看/).textContent).not.toContain("AI");
+  vi.mocked(timelineApi.load).mockResolvedValue(data("和好"));
+  fireEvent.click(screen.getByTitle("刷新"));
+  await waitFor(() => expect(dialog.querySelector(".rw-changes")?.textContent).toContain("和好"));
+  fireEvent.click(screen.getByText(/两人关系变化/));
+  resume();
+  expect(dialog.querySelector(".rw-changes")?.textContent).toContain("和好");
+});
+
+it("resumes the same pair view at the returned event, reloading route dates and following later clock changes", async () => {
+  const data: Board = {
+    ...board, clocks: [...board.clocks, { id:"past", name:"过往", mode:"day" }],
+    branches: { ...branches.emptyStory, routes: [{ id:"late", name:"延迟相遇", choices:{} }] },
+    events: [{ ...shared, start:"3", schedules:["main","past"].map(timelineId => ({timelineId,start:"3",end:"",duration:""})) },
+      { ...related, timelineId:"past" }],
+  };
+  vi.mocked(timelineApi.load).mockResolvedValue(data);
+  const projected = structuredClone(data);
+  projected.events[0].schedules![1].start = "8";
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: projected, run: { choices:{}, status:{}, events:{}, order:[], unanswered:0, reasons:{} },
+  });
+  let session = openTimelineSession(null, "p");
+  const pairHistory = vi.fn(() => {
+    session = { ...session, paused:true };
+    ui.rerender(view());
+  });
+  const view = () => <Timeline key={session.key} projectId="p" projectName="旅店" docs={characters} request={session.request}
+    activeId={null} paused={session.paused} pairHistory={pairHistory} close={close} onSaved={saved} locate={locate} ready={() => true}/>;
+  const ui = render(view());
+  const dialog = screen.getByRole("dialog");
+  fireEvent.click(await screen.findByText("筛选"));
+  fireEvent.change(screen.getByLabelText("全部参与者"), { target:{ value:"id:p0" } });
+  fireEvent.change(screen.getByLabelText("共同参与者"), { target:{ value:"id:p1" } });
+  fireEvent.click(screen.getByText("参与者对照"));
+  fireEvent.change(screen.getByLabelText("按剧情路线查看"), { target:{ value:"late" } });
+  await screen.findByText(/仅显示本路线/);
+  const jump = (eventId: string, routeId: string, timelineId: string) => {
+    fireEvent.click(screen.getByText(/两人关系变化/));
+    session = openTimelineSession(session, "p", { eventId, routeId, timelineId, returnToPair:true });
+    ui.rerender(view());
+    expect(screen.getByRole("dialog")).toBe(dialog);
+  };
+  jump("x","late","past");
+  await screen.findByText("事件详情");
+  expect(document.querySelector(".tl-detail .pl-positions")?.textContent).toContain("第 8 天");
+  expect((screen.getByLabelText("共同参与者") as HTMLSelectElement).value).toBe("id:p1");
+  expect(screen.getByText("参与者对照").getAttribute("aria-pressed")).toBe("true");
+  expect((screen.getByLabelText("按剧情路线查看") as HTMLSelectElement).value).toBe("late");
+  jump("y","late","past");
+  expect(pairHistory).toHaveBeenLastCalledWith(expect.objectContaining({ routeId:"late", line:"past" }));
+  await screen.findByRole("heading", { name: related.title });
+  expect(document.querySelector(".tl-scroll")?.textContent).not.toContain(related.title);
+  jump("x","","main");
+  expect(pairHistory).toHaveBeenLastCalledWith(expect.objectContaining({ routeId:"late", line:"past" }));
+  await screen.findByText("事件详情");
+  expect(document.querySelector(".tl-detail .pl-positions")?.textContent).not.toContain("第 8 天");
+  expect((screen.getByLabelText("按剧情路线查看") as HTMLSelectElement).value).toBe("");
+  expect((screen.getByLabelText("共同参与者") as HTMLSelectElement).value).toBe("id:p1");
+  fireEvent.click(screen.getByText(/两人关系变化/));
+  expect(pairHistory).toHaveBeenLastCalledWith(expect.objectContaining({ routeId:"", line:"main" }));
+  expect(timelineApi.save).not.toHaveBeenCalled();
 });
 
 it("resumes the most recent reading position after repeated close, Escape and source jumps", async () => {

@@ -343,6 +343,7 @@ export type Request = {
   routeId?: string;
   line?: string;
   focus?: string;
+  counterpart?: string;
   stamp?: Stamp;
   event?: string;
   edit?: boolean;

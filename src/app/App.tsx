@@ -16,6 +16,8 @@ import { openTimelineSession, type TimelineRequest, type TimelineSession } from 
 import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
 import { useReviews } from "../lib/reviews";
+import { LocalCheckBar, type VisitLocation } from "../components/LocalChecks";
+import { stillNeedsCheck, type CheckVisit } from "../lib/localChecks";
 import MemoryCenter, { ProfileFields, type LibraryRequest } from "../components/MemoryCenter";
 import { newProjectProfile, validProfile } from "../lib/memory";
 import { NewLayout, WorkbenchSettings, useWorkbench, withLayout, layoutFor } from "../components/Workbench";
@@ -411,7 +413,7 @@ export default function App() {
   const flagFocusSequenceRef = useRef(0);
   const [query, setQuery] = useState("");
   const [searchKind, setSearchKind] = useState<"all" | DocumentKind>("all");
-  const [searchFocusRequest, setSearchFocusRequest] = useState<{ id: number; query: string; exact?: boolean } | null>(null);
+  const [searchFocusRequest, setSearchFocusRequest] = useState<import("../components/RichEditor").SearchFocus | null>(null);
   const searchFocusSequenceRef = useRef(0);
   const [recallFocus, setRecallFocus] = useState<import("../components/recall").RecallRequest>();
   const [outlineFocusRequest, setOutlineFocusRequest] = useState<{ id: number; index: number } | null>(null);
@@ -472,6 +474,11 @@ export default function App() {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
   }, [project?.id]);
   const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean; inspection?:import("../lib/audit").AuditOpen; sceneId?:string} | null>(null);
+  const [visit, setVisit] = useState<CheckVisit>();
+  const [visitError, setVisitError] = useState("");
+  const [visitDeferred, deferVisit] = useState(false);
+  const localVisit = visit?.projectId === project?.id ? visit : undefined;
+  useEffect(() => { setVisit(undefined); setVisitError(""); }, [project?.id]);
   const [memoryRequest, setMemoryRequest] = useState<(LibraryRequest & { projectId: string }) | null>(null);
   const [projectName, setProjectName] = useState("");
   const [projectRenameName, setProjectRenameName] = useState("");
@@ -904,7 +911,29 @@ export default function App() {
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
-  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board,bench.shown("check")||!!reviewRequest);
+  const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board,bench.shown("check")||!!reviewRequest||!!localVisit);
+  useEffect(() => { if (!reviews.enabled) setVisit(undefined); }, [reviews.enabled]);
+  useEffect(() => { deferVisit(false); }, [reviews.issues]);
+  const localMessage = visitDeferred ? "资料正在更新，请检查保存状态后再定位。" : visitError;
+  const visitLocal: VisitLocation = (step, filter, settingId) => {
+    if (!project) return;
+    const { location, group } = step;
+    if (mcpBusyRef.current() || reviews.checking || reviews.error || !stillNeedsCheck(step, documents) ||
+        !reviews.issues.includes(group) || (settingId && !documents.some(d => d.id === settingId && d.kind === "setting"))) {
+      deferVisit(true);
+      reviews.reload();
+      return;
+    }
+    setVisitError("");
+    deferVisit(false);
+    setVisit({ projectId: project.id, step, filter });
+    setReviewRequest(null);
+    navigateToDocument(settingId || location.documentId, { preview: false, readingPosition: "start" });
+    if (!settingId) {
+      pendingScrollRestoreRef.current = null;
+      setSearchFocusRequest({ id: ++searchFocusSequenceRef.current, local: location });
+    }
+  };
   const sceneTools = bench.shown("scenes");
   function jumpScene(docId:string,id:string){
     if(!project)return;
@@ -1308,6 +1337,7 @@ export default function App() {
   function navigateToDocument(documentId: string, options: { preview?: boolean; record?: boolean; scrollSidebar?: boolean; readingPosition?: "start" | "end" } = {}) {
     if (!project || !workspaceDocs.some((document) => document.id === documentId)) return;
     setRecallFocus(undefined);
+    setSearchFocusRequest(null);
     const nextPreview = options.preview ?? preview;
     const currentScroll = persistCurrentWorkspace();
     const targetScroll = options.readingPosition === "start" ? 0 : storedScrollTop(project.id, documentId);
@@ -1541,6 +1571,7 @@ export default function App() {
         if (!current()) return;
         if (latest?.revision) source = { id: active.id, revision: latest.revision, excerpt };
       }
+      if (request.counterpart) setTimelineSession(session => session && { ...session, paused: true });
       showRelations({
         projectId: project.id, board,
         request: { routeId: active?.kind === "body" && !request.edit ? story.routeId : undefined, ...request, source },
@@ -1558,6 +1589,7 @@ export default function App() {
     if (!project) return;
     await withSavedProject(() => {
       reviews.reload();
+      setVisitError("");
       setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection, sceneId });
     });
   }
@@ -3205,6 +3237,10 @@ export default function App() {
             </span>
           </div>
         </header>
+        {localVisit && !reviewRequest && <LocalCheckBar session={localVisit} issues={reviews.issues}
+          documents={documents} visit={visitLocal} error={reviews.error || localMessage}
+          checking={reviews.checking} back={() => void openReviews(undefined, undefined, true)}
+          close={() => setVisit(undefined)} />}
         {active ? (
           <div
             className="page-wrap"
@@ -3307,7 +3343,7 @@ export default function App() {
                 flagFocusRequest={flagFocusRequest}
                 onFlagFocused={() => setFlagFocusRequest(null)}
                 searchFocusRequest={searchFocusRequest}
-                onSearchFocused={() => setSearchFocusRequest(null)}
+                onSearchFocused={(message) => { setSearchFocusRequest(null); if (message) setVisitError(message); }}
                 outlineFocusRequest={outlineFocusRequest}
                 onOutlineFocused={() => setOutlineFocusRequest(null)}
                 onOutlineActive={setActiveOutlineIndex}
@@ -3652,16 +3688,25 @@ export default function App() {
         openEvent={eventId=>{setBranchView({...branchView,active:false});void openTimeline({eventId})}}
         locate={(id,q)=>{setBranchView({...branchView,active:false});navigateToDocument(id,{preview:false});if(q)setSearchFocusRequest({id:++searchFocusSequenceRef.current,query:q,exact:true})}}/></Suspense>}
       {relationRequest?.projectId===project.id&&<Relations projectId={project.id} docs={documents} initial={relationRequest.board} request={relationRequest.request}
-        close={()=>showRelations(undefined)} saved={preferences=>{
-          if(preferences) story.applyPreferences(preferences);
-          else window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));
+        close={()=>{
+          showRelations(undefined);
+          if (relationRequest.request.counterpart) setTimelineSession(session => session && { ...session, paused: false });
+        }} saved={(update, preferencesOnly)=>{
+          if (preferencesOnly) story.applyPreferences(update);
+          else {
+            story.refresh();
+            setTimelineSession(session => session?.projectId === project.id && session.paused
+              ? { ...session, relationBoard: update.board } : session);
+          }
           void createAutomaticBackup(project.id);
         }}
-        onEvent={id=>{showRelations(undefined);void openTimeline(id.startsWith("pending:")?{proposalId:id.slice(8)}:{eventId:id})}}/>}
+        onEvent={request=>{showRelations(undefined);void openTimeline(request)}}/>}
       {timelineSession?.projectId === project.id && (
         <Suspense fallback={<div role="status" className="lw-opening">正在打开时间线…</div>}><Timeline key={timelineSession.key} projectId={project.id} projectName={project.name}
           docs={[...readingBodyDocuments, ...documents.filter(d => d.kind !== "body")]} activeId={active?.recovery ? null : activeId}
           request={timelineSession.request} paused={timelineSession.paused} preferences={story.preferences}
+          relationBoard={timelineSession.relationBoard}
+          pairHistory={request=>void openRelations(request)}
           refreshDocuments={()=>refreshExternalChanges()}
           audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
@@ -3689,7 +3734,8 @@ export default function App() {
         openEvent={eventId=>{setReviewRequest(null);void openTimeline({eventId})}}
         previewPath={seed=>{setReviewRequest(null);setBranchView({projectId:project.id,active:true,seed})}}
         routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={active?.recovery ? null : activeId}
-        ready={() => !mcpBusyRef.current()} onClose={() => setReviewRequest(null)}
+        localSession={reviewRequest.local ? localVisit : undefined} visitLocal={visitLocal} visitError={localMessage}
+        ready={() => !mcpBusyRef.current()} onClose={() => {setReviewRequest(null); if (reviewRequest.local) setVisit(undefined);}}
         locate={(id, excerpt) => {
           setReviewRequest(null);
           navigateToDocument(id,{preview:false});

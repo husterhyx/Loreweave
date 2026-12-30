@@ -187,7 +187,8 @@ export function RouteSelector({
   set: (id: string) => void;
   disabled: boolean;
 }) {
-  if (!board?.branches?.routes.length) return null;
+  const routes = board?.branches?.routes ?? [];
+  if (!board || (!routes.length && !id)) return null;
   return (
     <select
       aria-label="按剧情路线查看"
@@ -196,8 +197,9 @@ export function RouteSelector({
       value={id}
       onChange={(e) => set(e.target.value)}
     >
+      {id && !routes.some(r => r.id === id) && <option value={id} disabled>路线已失效</option>}
       <option value="">全部路线</option>
-      {board.branches.routes.map((r) => (
+      {routes.map((r) => (
         <option key={r.id} value={r.id}>
           {r.name}
         </option>
@@ -206,7 +208,8 @@ export function RouteSelector({
   );
 }
 export function useRouteView(projectId: string, board: Board | undefined, initial = "") {
-  const [id, set] = useState(initial);
+  // "?" is an unresolved passage condition, never a saved route ID.
+  const [id, set] = useState(initial === "?" ? "" : initial);
   const [view, show] = useState<{ id: string; result: Projection }>();
   const [error, fail] = useState("");
   const routeId = board?.branches?.routes.some((r) => r.id === id) ? id : "";
@@ -232,7 +235,12 @@ export function useRouteView(projectId: string, board: Board | undefined, initia
     routeId && view?.id === routeId && view.result.board.revision === board?.revision
       ? view.result
       : undefined;
-  return { id: routeId, set, result, error, waiting: !!routeId && !result };
+  // A deleted route must not silently opt the author into all routes.
+  const missing = !!board && !!id && !routeId;
+  return {
+    id, set, result, missing, waiting: !!id && !result,
+    error: missing ? "所选剧情路线已失效，请重新选择路线或切换到「全部路线」。" : error,
+  };
 }
 
 // The current chapter needs the full preview for hover and cursor queries.

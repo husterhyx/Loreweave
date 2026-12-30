@@ -4,6 +4,8 @@ import { povProblem } from "../lib/settings";
 import AuditPanel from "./AuditPanel";
 import type { AuditOpen, AuditPreview } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
+import { localCategories, LocalGroup, localQueue, type VisitLocation } from "./LocalChecks";
+import { checkProgress, type CheckVisit } from "../lib/localChecks";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -34,7 +36,7 @@ import "../styles/reviews.css";
 const categories = {
   all: "全部提示",
   memory: "记忆待复核",
-  reference: "失效引用",
+  ...localCategories,
   route: "剧情与跳转",
   flag: "伏笔待核对",
 };
@@ -64,7 +66,7 @@ export function ReviewCounts({
         className="review-check-launch"
         data-warning={model.enabled && model.issues.length > 0}
         onClick={onLocal}
-        title="查看引用、剧情跳转、伏笔和记忆来源的检查结果"
+        title="查看引用、场景视角、剧情跳转、伏笔和记忆来源的检查结果"
       >
         <ListChecks size={15} />
         {model.enabled ? localLabel(model) : "检查已关"}
@@ -74,6 +76,9 @@ export function ReviewCounts({
 }
 
 function LocalResults({
+  category,
+  session,
+  visit,
   routeCheck,
   issues,
   enabled,
@@ -81,6 +86,9 @@ function LocalResults({
   locate,
   reviewMemory,
 }: {
+  category: keyof typeof categories;
+  session?: CheckVisit;
+  visit?: VisitLocation;
   routeCheck: (id?: string) => void;
   issues: Notice[];
   enabled: boolean;
@@ -89,6 +97,9 @@ function LocalResults({
   reviewMemory: Props["reviewMemory"];
 }) {
   const docs = new Map(documents.map((d) => [d.id, d]));
+  const steps = localQueue(issues, category);
+  const selected = session?.filter === category ? checkProgress(steps, session.step).current : undefined;
+  let offset = 0;
   return (
     <>
       <div className="review-section-title">
@@ -104,6 +115,15 @@ function LocalResults({
         </div>
       ) : (
         issues.map((n) => {
+          if ("locations" in n) {
+            const groupSteps = steps.slice(offset, offset + n.locations.length);
+            offset += groupSteps.length;
+            return <LocalGroup key={n.category + ":" + n.targetId} group={n} docs={docs} steps={groupSteps}
+              selected={selected?.group === n ? selected : undefined}
+              visit={(step, settingId) => visit
+                ? visit(step, category === "all" ? category : n.category, settingId)
+                : locate(settingId || step.location.documentId)} />;
+          }
           const doc = n.documentId ? docs.get(n.documentId) : undefined;
           const mem = n.category === "memory";
           return (
@@ -152,6 +172,9 @@ function LocalResults({
 
 const lastAudit = new Map<string, AuditOpen>();
 type Props = {
+  localSession?: CheckVisit;
+  visitError?: string;
+  visitLocal?: VisitLocation;
   storyBoard?: import("../lib/timeline").Board | null;
   inspection?: AuditOpen;
   openEvent?: (id: string) => void;
@@ -217,6 +240,9 @@ function Draft({
 }
 
 export default function ReviewCenter({
+  localSession,
+  visitError,
+  visitLocal,
   storyBoard,
   inspection,
   openEvent,
@@ -246,7 +272,7 @@ export default function ReviewCenter({
     if (audit) lastAudit.set(projectId, { mode: audit.mode });
   }, [projectId, audit]);
   const [tab, setTab] = useState(sceneId ? "ask" : local ? "local" : selection ? "new" : "list");
-  const [category, setCategory] = useState<keyof typeof categories>("all");
+  const [category, setCategory] = useState<keyof typeof categories>(localSession?.filter ?? "all");
   const [route, setRoute] = useState("");
   const [routeIssues, checked] = useState<Notice[]>();
   const [routeError, failed] = useState("");
@@ -627,6 +653,8 @@ export default function ReviewCenter({
           )}
           {tab === "local" && (
             <>
+              {visitError && !model.checking && <p role="alert">{visitError}</p>}
+              {model.checking && !model.error && <small role="status">正在更新本地检查…</small>}
               {model.enabled && category === "flag" && !!routes?.length && (
                 <label className="fp">
                   核对伏笔的阅读路线
@@ -641,10 +669,14 @@ export default function ReviewCenter({
                 </label>
               )}
               {category === "flag" && routeError && <p role="alert">{routeError}</p>}
-              {model.enabled && category === "flag" && route && !routeIssues ? (
+              {model.enabled && (model.checking || model.error) && !model.issues.length ? null :
+               model.enabled && category === "flag" && route && !routeIssues ? (
                 !routeError && <small>正在核对…</small>
               ) : (
                 <LocalResults
+                  session={localSession}
+                  visit={visitLocal}
+                  category={category}
                   routeCheck={(issueId) => inspect({ mode: "issues", issueId })}
                   issues={
                     category === "flag" && route && routeIssues

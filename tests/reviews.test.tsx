@@ -5,6 +5,8 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { reviewPlugin } from "../src/components/reviewMarks";
 import ReviewCenter, { ReviewCounts } from "../src/components/ReviewCenter";
+import { LocalCheckBar, localQueue } from "../src/components/LocalChecks";
+import { checkProgress, stillNeedsCheck, type CheckVisit } from "../src/lib/localChecks";
 import {
   checkLocal,
   compareDraft,
@@ -234,6 +236,170 @@ it("checks references, flag phases and stale memory, then clears repaired items"
   expect(
     checkLocal([...docs, { ...doc, id: "missing", content: content.replace("setup", "payoff") }], [], cache),
   ).toHaveLength(0);
+});
+const chapter = (id: string, content: object[]) => ({
+  ...doc, id, title: "第" + id + "章", content: JSON.stringify({ type: "doc", content }),
+});
+const linked = (targetId: string, text = "旧称") => ({
+  type: "text", text, marks: [{ type: "documentReference", attrs: { targetId } }],
+});
+const broken = (id: string) => chapter(id, [{ type: "paragraph", content: [linked("old")] }]);
+it("keeps all occurrences of a missing ID together and splits same labels, link types and atoms", () => {
+  const docs = Array.from({ length: 10 }, (_, i) => broken(String(i)));
+  const cache = new Map();
+  const groups = checkLocal(docs, [], cache);
+  expect(groups).toHaveLength(1);
+  expect(localQueue(groups, "all")).toHaveLength(10);
+  const [other] = checkLocal([chapter("multi", [
+    { type: "paragraph", content: [
+      linked("old", "旧"), { ...linked("old", "称"), marks: [...linked("old").marks, { type: "bold" }] },
+      { type: "text", text: "，又见" }, linked("old"), linked("another"),
+    ] },
+    { type: "paragraph", content: [
+      linked("old"), { type: "text", text: "旧称", marks: [{ type: "manualLink", attrs: { targetId: "old" } }] },
+      ...["a","b"].map(tokenId => ({ type: "flagToken", attrs: { targetId: "old", title: "旧称", tokenId } })),
+    ] },
+  ])], [], cache);
+  expect(other).toMatchObject({ category: "reference", targetId: "old" });
+  expect(localQueue([other], "reference").map(s => s.location.excerpt)).toHaveLength(6);
+  expect(localQueue([other], "all")[0].location.excerpt).toContain("「旧称」，又见");
+  expect(checkLocal([broken("a"), chapter("b", [{ type: "paragraph", content: [linked("other")] }])], [], cache)).toHaveLength(2);
+  expect(checkLocal([...docs, { ...doc, id: "old" }], [], cache)).toHaveLength(0);
+  expect(localQueue(checkLocal(docs, [], cache), "reference")).toHaveLength(10);
+});
+it("merges only consecutive soft breaks carrying the same reference", () => {
+  const br = (id: string) => ({ type: "hardBreak", marks: linked(id).marks });
+  const docs = [chapter("line", [
+    { type: "paragraph", content: [
+      linked("old", "甲"), br("old"), br("old"), linked("old", "乙"),
+      { type: "hardBreak" }, linked("old", "丙"), br("another"), linked("old", "丁"),
+    ] },
+    { type: "paragraph", content: [br("old"), linked("old", "戊")] },
+  ])];
+  const steps = localQueue(checkLocal(docs, []), "reference");
+  expect(steps.map(({ location }) => "ref" in location && location.ref.label))
+    .toEqual(["甲↵↵乙", "丙", "丁", "↵戊", "↵"]);
+});
+const pov = (id: string, who?: string, view = "limited") => ({
+  type: "paragraph", attrs: { sceneBoundary: { id, view, title: "场景" + id, stage: "draft", pov: who } },
+});
+it("checks only assigned limited POVs, re-evaluating changed profiles even with cached chapters", () => {
+  const legacy = { ...doc, kind: "setting" as const, id: "p" };
+  const scene = chapter("a", [pov("1", "p"), pov("2", "p"), pov("3"), pov("4", "absent", "all")]);
+  const cache = new Map();
+  const check = (people: ProjectDocument[]) => checkLocal([scene, ...people], [], cache);
+  expect(check([])[0].text).toContain("已失效");
+  expect(check([legacy, { ...legacy, id: "unused" }])).toHaveLength(1);
+  expect(check([legacy])[0].text).toContain("尚未填写");
+  expect(localQueue(check([legacy]), "pov").map(s => s.location.excerpt)).toEqual(["场景1", "场景2"]);
+  const setting = (base: "group" | "character" | "place") =>
+    ({ ...legacy, setting: { base, aliases: [], attributes: [] } }) as ProjectDocument;
+  expect(check([setting("group")])[0].text).toContain("群体");
+  expect(check([setting("place")])[0].text).toContain("地点");
+  expect(check([setting("character")])).toEqual([]);
+  expect(check([legacy])).toHaveLength(1);
+  expect(checkLocal([{ ...scene, kind: "note" }, legacy], [])).toEqual([]);
+});
+it("advances after one repair, reopens the selected category and catches undo", () => {
+  const docs = [...Array.from({ length: 10 }, (_, i) => broken(String(i))), chapter("s", [pov("1","gone")])];
+  const issues = checkLocal(docs, []);
+  const first = localQueue(issues, "reference")[0];
+  const session: CheckVisit = { projectId: "p", step: first, filter: "reference" };
+  const visit = vi.fn(), back = vi.fn();
+  const bar = (result: typeof issues) => <LocalCheckBar session={session} issues={result}
+    documents={docs} visit={visit} back={back} close={vi.fn()} checking={false} error="" />;
+  const ui = render(bar(issues));
+  expect(screen.getByText(/1\/10 · 第0章/)).toBeTruthy();
+  const fixed = checkLocal(docs.slice(1), []);
+  ui.rerender(bar(fixed));
+  expect(screen.getByText(/1\/9 · 第1章/)).toBeTruthy();
+  fireEvent.click(screen.getByText("定位下一处"));
+  expect(visit).toHaveBeenCalledWith(expect.objectContaining({ location: expect.objectContaining({ documentId: "1" }) }), "reference");
+  ui.rerender(bar(checkLocal(docs.slice(10), [])));
+  expect(screen.getByText("当前类别已无待核对位置")).toBeTruthy();
+  expect(screen.queryByText("定位下一处")).toBeNull();
+  ui.rerender(bar(issues));
+  expect(screen.getByText(/1\/10 · 第0章/)).toBeTruthy();
+  fireEvent.click(screen.getByText("‹ 返回检查"));
+  expect(back).toHaveBeenCalled();
+  ui.unmount();
+  render(<ReviewCenter documents={docs} activeId="0" projectId="p" local localSession={session} visitLocal={visit}
+    model={{ enabled:true, issues:fixed, board:{ threads:[], checked:0 } } as ReturnType<typeof useReviews>}
+    ready={() => true} onSaved={saved} onClose={vi.fn()} locate={vi.fn()} memory={memory} reviewMemory={reviewMemory}/>);
+  expect(screen.getByRole("button", { name: /失效引用/ }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("9 篇 · 9 处")).toBeTruthy();
+  expect(screen.getAllByText("定位引用")).toHaveLength(9);
+  expect(screen.getByText("第1章").closest("button")?.getAttribute("aria-current")).toBe("true");
+});
+it("moves to the next group after fixing a setting used in several scenes without skipping a group", () => {
+  const root = chapter("a", [pov("1", "p"), pov("2", "p"), pov("3", "q"), pov("4", "r")]);
+  const old = localQueue(checkLocal([root], []), "pov");
+  const fixed = { ...doc, id: "p", kind:"setting", setting:{ base:"character", aliases:[], attributes:[] } } as ProjectDocument;
+  expect(stillNeedsCheck(old[1], [root])).toBe(true);
+  expect(stillNeedsCheck(old[1], [root, fixed])).toBe(false);
+  expect(stillNeedsCheck(old[1], [{...root, content:root.content + " "}])).toBe(false);
+  const next = checkProgress(localQueue(checkLocal([root, fixed], []), "pov"), old[1]);
+  expect(next.current.group.targetId).toBe("q");
+  expect(next.next.group.targetId).toBe("q");
+});
+it("retains or advances individual occurrences, including two places in the same document", () => {
+  const group = (n: number) => localQueue(checkLocal([chapter("a",
+    Array.from({length:n}, () => ({type:"paragraph",content:[linked("old")]}))), broken("b")], []), "reference");
+  const [a, b] = group(2);
+  expect(checkProgress(group(2), a).next.ordinal).toBe(1);
+  expect(checkProgress(group(1), a).next.location.documentId).toBe("a");
+  expect(checkProgress(group(1), b).next.location.documentId).toBe("b");
+  const last = group(1)[1];
+  expect(checkProgress(group(1), last).next.location.documentId).toBe("a");
+});
+it.each([
+  { repaired: [1], next: "结盟" }, { repaired: [1,2], next: "归来" },
+  { repaired: [0,1], next: "结盟" }, { repaired: [0,1,2], next: "归来" },
+  { repaired: [0], next: "结盟" }, { repaired: [1,2,3], next: "再会" },
+])("prefers the surviving successor after repairing $repaired together", ({ repaired, next }) => {
+  const queue = (fixed: number[]) => localQueue(checkLocal([chapter("a",
+    ["初见","同行","结盟","归来"].map((text, i) => ({
+      type:"paragraph", content:[fixed.includes(i) ? { type:"text", text } : linked("old", text)],
+    }))), chapter("b", [{ type:"paragraph", content:[linked("old","再会")] }])], []), "reference");
+  const progress = checkProgress(queue(repaired), queue([])[1]);
+  expect(progress.next.location.excerpt).toContain(next);
+  expect(progress.kept).toBe(!repaired.includes(1));
+});
+it.each([false, true])("keeps the first untouched same-name link after a run of repairs (delete text: %s)", removeText => {
+  const queue = (start: number, end: number) => {
+    const content: object[] = [];
+    let text = "";
+    for (let i = 0; i < 5; i++) {
+      text += "。";
+      if (i >= start && i <= end) {
+        if (!removeText) text += "旧港";
+      } else {
+        content.push({ type:"text", text }, linked("old", "旧港"));
+        text = "";
+      }
+    }
+    return localQueue(checkLocal([chapter("a", [{ type:"paragraph", content }])], []), "reference");
+  };
+  const original = queue(-1,-1);
+  for (let start = 0; start < 4; start++) {
+    for (let end = start; end < 4; end++) {
+      const remaining = queue(start,end);
+      for (const current of original.slice(start, end + 1)) {
+        const progress = checkProgress(remaining, current);
+        expect(progress.kept).toBe(false);
+        expect(progress.next).toBe(remaining[start]);
+      }
+    }
+  }
+});
+it("uses surviving paths to disambiguate identical links and starts the next chapter at its first remaining link", () => {
+  const queue = (fixed: number) => localQueue(checkLocal(["a", "b"].map(id => chapter(id,
+    Array.from({ length: 4 }, (_, i) => ({ type:"paragraph", content:[
+      id === "a" && i < fixed ? { type:"text", text:"旧称" } : linked("old"),
+    ] })))), []), "reference");
+  const second = queue(0)[1];
+  expect(checkProgress(queue(2), second).next.location).toMatchObject({ documentId:"a", ref:{ path:[2,0] } });
+  expect(checkProgress(queue(4), second).next.location).toMatchObject({ documentId:"b", ref:{ path:[0,0] } });
 });
 it("decorates a unique text range without changing serialized content", () => {
   const editor = new Editor({ extensions: [StarterKit], content: "<p>阿棠读信</p>" });

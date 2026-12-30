@@ -19,6 +19,7 @@ import { type ProjectDocument } from "../lib/project-api";
 import {
   type Board,
   type CollaborationSave,
+  type TimelineRequest,
   type StoryEvent,
   blank,
   unscheduled,
@@ -70,8 +71,8 @@ type Props = {
   initial: Board;
   request: Request;
   close: () => void;
-  saved: (preferences?: CollaborationSave) => void;
-  onEvent: (id: string) => void;
+  saved: (update: CollaborationSave, preferencesOnly: boolean) => void;
+  onEvent: (request: TimelineRequest) => void;
 };
 type Panel = "initial" | "event" | "secret" | "types" | "view";
 const tabs = [
@@ -177,8 +178,11 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const stamp = r.stamp,
     origin = initial.events.find((e) => e.id === (stamp?.eventId || r.event));
   const initialLine = r.line || stamp?.timelineId || origin?.timelineId || b.clocks[0].id;
-  const [line, setLine] = useState(initialLine),
+  const [requestedLine, setLine] = useState(initialLine),
     [requestedFocus, center] = useState<string | undefined>(r.focus);
+  const selectedClock = b.clocks.find(c => c.id === requestedLine);
+  const line = selectedClock?.id ?? "";
+  const [onlyPair, setOnlyPair] = useState(!!r.counterpart);
   const [tab, setTab] = useState<Request["tab"]>(
     r.tab || (!initial.events.some((e) => e.changes) && !w.initial.length ? "list" : "graph"),
   );
@@ -190,7 +194,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     id: "@anchor:" + anchor.id, label: "正文 · " + [stampLabel(anchor), anchor.detail].filter(Boolean).join(" · "),
   };
   const [selectedMoment, go] = useState<string | undefined>(
-    origin?.id ?? anchorChoice?.id ?? (stamp || r.initial || r.line ? "" : undefined),
+    origin?.id ?? anchorChoice?.id ?? (stamp || r.initial || (r.line && !r.counterpart) ? "" : undefined),
   );
   const [phase, setPhase] = useState<Phase>(stamp?.phase ?? "after");
   const [compare, setCompare] = useState(false),
@@ -212,7 +216,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     [stale, mark] = useState(false);
   const [discard, ask] = useState(false),
     [removing, remove] = useState(false);
-  const readOnly = !!route.id;
+  const readOnly = !!route.id || !selectedClock;
   const [panel, setPanel] = useState<Panel | undefined>(
     readOnly ? undefined : r.initial ? "initial" : r.edit ? "event" : undefined,
   );
@@ -266,10 +270,10 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const names = labels(b, docs),
     settings = docs.filter((d) => d.kind === "setting");
   const actors = settings.filter((d) => ["character", "group"].includes(d.setting?.base || ""));
-  const clock = b.clocks.find((c) => c.id === line) || b.clocks[0];
-  const local = activeEvents(b, line),
+  const clock = selectedClock ?? b.clocks[0];
+  const local = selectedClock ? activeEvents(b, line) : [],
     scheduled = local.filter((e) => !unscheduled(e));
-  const moment = selectedMoment ?? ((route.id ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id || "");
+  const moment = selectedMoment ?? ((route.id && !r.counterpart ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id || "");
   const atAnchor = anchorChoice && anchorChoice.id === moment && anchor?.timelineId === line ? anchor : undefined;
   const events = scheduled.filter((e) => showAll || !!e.changes?.length || [moment, other].includes(e.id));
   const current = scheduled.find((e) => e.id === moment);
@@ -389,9 +393,12 @@ export default function Relations({ initial, docs, request: r, projectId, close,
       s.settingIds.some((id) => !names.has(id))
     )
       problems.push("秘密关联已失效 · " + s.title);
+  const counterpart = focus && focus === r.focus ? r.counterpart : undefined;
+  const inPair = (fact: Change) => !onlyPair || !counterpart ||
+    (fact.kind === "relation" && applies(fact, focus) && applies(fact, counterpart));
   const waiting = b.events.filter(
     (e) =>
-      e.changes?.length &&
+      e.changes?.some(inPair) &&
       e.progress !== "discarded" &&
       (!e.timelineId || local.some((x) => x.id === e.id && unscheduled(x))),
   );
@@ -454,14 +461,23 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     );
     panelFor("secret");
   }
-  function goto(id: string, stage: Phase = "after") {
+  function viewEvent(eventId: string) {
+    onEvent({
+      eventId, routeId: route.id,
+      timelineId: local.some(e => e.id === eventId) ? line : routeEvents.get(eventId)?.timelineId,
+      returnToPair: !!r.counterpart,
+    });
+  }
+  function goto(id: string | undefined, stage: Phase = "after") {
     go(id);
     setPhase(stage);
     pick("");
   }
   function switchClock(id: string) {
     setLine(id);
-    goto("");
+    // Pair history opens at the last change on each clock. Explicitly
+    // choosing initial state (including from a prose anchor) still uses "".
+    goto(r.counterpart ? undefined : "");
     setOther("");
     setCompare(false);
   }
@@ -484,10 +500,8 @@ export default function Relations({ initial, docs, request: r, projectId, close,
         }
       }
       inform("已保存");
-      if (action.type === "world" && typeof action.direct === "boolean" && Object.keys(action).length === 2) {
-        saved({ previousRevision: b.revision, board });
-      } else saved();
-      mark(false);
+      const preferencesOnly = action.type === "world" && typeof action.direct === "boolean" && Object.keys(action).length === 2;
+      saved({ previousRevision: b.revision, board }, preferencesOnly);
     } catch (e) {
       fail(String(e));
       if (String(e).includes("VERSION_CONFLICT")) mark(true);
@@ -514,7 +528,6 @@ export default function Relations({ initial, docs, request: r, projectId, close,
     try {
       const data = await timelineApi.load(projectId);
       setBoard(data);
-      if (!data.clocks.some((c) => c.id === line)) switchClock(data.clocks[0].id);
       mark(false);
       fail("");
     } catch (e) {
@@ -619,7 +632,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   };
   const hist = [...state.history]
     .reverse()
-    .filter((r) => applies(r.fact, focus) && matches(r) && (!onlyMinor || r.event?.minor));
+    .filter((r) => inPair(r.fact) && applies(r.fact, focus) && matches(r) && (!onlyMinor || r.event?.minor));
   return (
     <dialog
       className="memory-center rw"
@@ -659,8 +672,8 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           <X size={18} />
         </button>
       </header>
-      {readOnly && (
-        <div className="br-info">
+      {!!route.id && (
+        <div className="br-info" role={route.missing ? "alert" : undefined}>
           {route.error || (!route.result ? "正在计算路线…" : (
             <>
               {moment && !current && !atAnchor ? "此路线未经过所选事件，当前显示初始资料。" : "正在查看路线状态 · "}
@@ -676,7 +689,16 @@ export default function Relations({ initial, docs, request: r, projectId, close,
           {stale && panel && " 当前草稿已保留。请先备好修改，再取消并刷新。"}
         </div>
       )}
-      <div className="rw-layout" inert={route.waiting} style={route.waiting ? {visibility:"hidden"} : undefined}>
+      {!route.waiting && !selectedClock && (
+        <div className="rw-alert rw-line" role="alert">
+          所选时间线已失效，请重新选择时间线。
+          <select aria-label="关系时间线" value="" onChange={e => switchClock(e.target.value)}>
+            <option value="" disabled>选择时间线</option>
+            {b.clocks.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </div>
+      )}
+      {!route.waiting && selectedClock && <div className="rw-layout">
         <div className="rw-body">
           <div className="rw-tabs">
             {tabs.map(([id, n, Icon]) => (
@@ -954,12 +976,23 @@ export default function Relations({ initial, docs, request: r, projectId, close,
               {tab === "history" && (
                 <>
                   <div className="rw-line">
-                    <strong>截至当前时点 · {hist.length} 条</strong>
+                    <strong>截至当前时点 · {current?.timeConflict ? "时间待核对" : hist.length + " 条"}</strong>
+                    {counterpart && (
+                      <label className="rw-check">
+                        <input type="checkbox" checked={onlyPair} onChange={e => setOnlyPair(e.target.checked)} />
+                        只看与「{names.get(counterpart) || "已删除"}」的关系
+                      </label>
+                    )}
                     <label className="rw-check">
                       <input type="checkbox" checked={onlyMinor} onChange={(e) => minor(e.target.checked)} />
                       只看轻量事件
                     </label>
                   </div>
+                  {current?.timeConflict && (
+                    <div className="rw-alert" role="status">
+                      当前查看时点存在时间冲突，部分历史记录暂时无法确定。可切换至较早时点查看。
+                    </div>
+                  )}
                   {hist.map(({ fact: f, event: e, prior, warning }, i) => (
                     <div className="rw-block" key={i}>
                       <div className="rw-line">
@@ -970,7 +1003,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                           </small>
                         </div>
                         {e && (
-                          <button disabled={!!panel} onClick={() => onEvent(e.id)}>
+                          <button disabled={!!panel} onClick={() => viewEvent(e.id)}>
                             {e.title} ↗
                           </button>
                         )}
@@ -988,13 +1021,13 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <details>
                       <summary>待安排 · {waiting.length} 个事件，暂不计入此时状态</summary>
                       {waiting.map((e) => (
-                        <button key={e.id} disabled={!!panel} onClick={() => onEvent(e.id)}>
+                        <button key={e.id} disabled={!!panel} onClick={() => viewEvent(e.id)}>
                           {e.title} ↗
                         </button>
                       ))}
                     </details>
                   )}
-                  {!hist.length && <div className="rw-empty">此时还没有符合条件的变化记录。</div>}
+                  {!hist.length && !current?.timeConflict && <div className="rw-empty">此时还没有符合条件的变化记录。</div>}
                 </>
               )}
               {tab === "secrets" && (
@@ -1037,7 +1070,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                         const linked = routeEvents.get(id);
                         if (!linked) return projectEvents.has(id) ? null : <small key={id}>事件已删除</small>;
                         return (
-                          <button disabled={!!panel} key={id} onClick={() => onEvent(id)}>
+                          <button disabled={!!panel} key={id} onClick={() => viewEvent(id)}>
                             {linked.title} ↗
                           </button>
                         );
@@ -1085,7 +1118,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <div key={p.id} className="rw-block">
                       <strong>事件建议 · {p.event.title}</strong>
                       <ChangeList board={b} docs={docs} items={p.event.changes!} />
-                      <button disabled={!!panel} onClick={() => onEvent("pending:" + p.id)}>
+                      <button disabled={!!panel} onClick={() => onEvent({ proposalId: p.id })}>
                         在时间线核对事件和变化 ↗
                       </button>
                     </div>
@@ -1435,7 +1468,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                     <small>
                       {dateLabel(current, clock)} · {phaseText[phase]}
                     </small>
-                    <button onClick={() => onEvent(current.id)}>查看事件 ↗</button>
+                    <button onClick={() => viewEvent(current.id)}>查看事件 ↗</button>
                   </>
                 )}
               </div>
@@ -1501,7 +1534,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
                         </span>
                       ))}
                       {details.event ? (
-                        <button onClick={() => onEvent(details.event!.id)}>
+                        <button onClick={() => viewEvent(details.event!.id)}>
                           依据 · {details.event.title} ↗
                         </button>
                       ) : (
@@ -1529,7 +1562,7 @@ export default function Relations({ initial, docs, request: r, projectId, close,
             </>
           )}
         </aside>
-      </div>
+      </div>}
     </dialog>
   );
 }

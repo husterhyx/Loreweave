@@ -85,6 +85,7 @@ export const cleanFilter = {
   plots: "",
   timelineId: "",
   person: "",
+  coPerson: "",
   query: "",
   progress: "",
   importance: "",
@@ -142,22 +143,28 @@ export type TimelineRequest = {
   selection?: string;
   memory?: Memory;
   eventId?: string;
+  routeId?: string;
+  timelineId?: string;
+  returnToPair?: boolean;
   documentId?: string;
 };
 export type TimelineSession = {
   projectId: string;
   request: TimelineRequest;
+  relationBoard?: Board;
   paused: boolean;
   key: number;
 };
 
-// The sidebar reopens the paused view. An explicit target starts its own editor or view.
+// Only the sidebar and an event opened from the pair's own history resume
+// the paused view. Other explicit targets must still start a fresh session.
 export function openTimelineSession(
   current: TimelineSession | null,
   projectId: string,
   request?: TimelineRequest,
 ): TimelineSession {
-  if (!request && current?.paused && current.projectId === projectId) return { ...current, paused: false };
+  if (current?.paused && current.projectId === projectId && (!request || (request.returnToPair && request.eventId)))
+    return { ...current, request: request ?? current.request, paused: false };
   return { projectId, request: request ?? {}, paused: false, key: (current?.key ?? 0) + 1 };
 }
 export type PreviewTimes = Record<string, Pick<StoryEvent, "relations" | "timeConflict" | "timeConflictLines"> & { schedules: Schedule[] }>;
@@ -418,6 +425,11 @@ export function actors(e: StoryEvent, docs: Map<string, ProjectDocument>) {
     return { key: id ? "id:" + id : name, label: doc?.title ?? name, name, id, group, invalid };
   });
 }
+export function selectedCharacter(key: string, docs: Map<string, ProjectDocument>) {
+  const doc = key?.startsWith("id:") ? docs.get(key.slice(3)) : undefined;
+  return doc?.kind === "setting" && doc.setting?.base === "character" ? doc : undefined;
+}
+
 export function timelineRows(
   events: StoryEvent[],
   f: Filters,
@@ -428,6 +440,17 @@ export function timelineRows(
   board?: Board,
 ): Occurrence[] {
   const byId = new Map(docs.map((d) => [d.id, d]));
+  const first = selectedCharacter(f.person, byId);
+  const second = selectedCharacter(f.coPerson, byId);
+  function participating(e: StoryEvent) {
+    // A stale saved pair must never broaden into a name or single-person search.
+    if (f.coPerson) {
+      if (!first || !second || first.id === second.id) return false;
+      return [first.id, second.id].every(id => e.people.some((_, i) => e.participantIds?.[i] === id));
+    }
+    return !f.person || actors(e, byId).some(a => a.key === f.person) ||
+      (!f.person.startsWith("id:") && e.people.includes(f.person));
+  }
   const doc = byId.get(f.documentId);
   const q = f.query.trim().toLowerCase();
   const wanted = plotIds(f);
@@ -455,9 +478,7 @@ export function timelineRows(
     (e) =>
       (!f.timelineId || f.timelineId === e.timelineId) &&
       (!wanted.length || wanted.some((id) => e.plotIds?.includes(id))) &&
-      (!f.person ||
-        actors(e, byId).some((a) => a.key === f.person) ||
-        (!f.person.startsWith("id:") && e.people.includes(f.person))) &&
+      participating(e) &&
       (!f.tag || e.tags.includes(f.tag)) &&
       (!f.importance || f.importance === e.importance) &&
       (f.progress ? f.progress === e.progress : e.progress !== "discarded") &&

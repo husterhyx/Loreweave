@@ -69,6 +69,102 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
+it("opens pair history on the requested line in both directions without including other relationships", () => {
+  const b = board();
+  b.world!.initial.push({ ...f, id: "else", target: "p2", value: "从属" },
+    { ...f, id: "back", subject: "p1", target: "p0", value: "崇敬" });
+  mount(b, { tab: "history", line: "main", focus: "p0", counterpart: "p1" });
+  expect(screen.getByText("截至当前时点 · 4 条")).toBeTruthy();
+  expect(screen.getByText(/崇敬/, { selector: ".rw-block > strong" })).toBeTruthy();
+  expect(screen.queryByText(/从属/, { selector: ".rw-block > strong" })).toBeNull();
+  fireEvent.click(screen.getByLabelText(/只看与/));
+  expect(screen.getByText("截至当前时点 · 6 条")).toBeTruthy();
+});
+function pairClocks() {
+  const b = board();
+  b.clocks.push({ id: "past", name: "过往", mode: "day" });
+  b.world!.initial = [];
+  b.events = [
+    { ...blank("main"), id: "meet", title: "约定", start: "3", changes: [f],
+      schedules: ["main", "past"].map(timelineId => ({ timelineId, start: "3", end: "", duration: "" })) },
+    { ...blank("past"), id: "end", title: "分道扬镳", start: "9", changes: [{ ...f, value: "决裂" }] },
+  ];
+  return b;
+}
+const pairRequest = { tab: "history" as const, focus: "p0", counterpart: "p1", line: "main" };
+it("distinguishes a conflicting viewing moment from an empty pair history", () => {
+  const b = pairClocks();
+  b.events.push(
+    { ...blank("main"), id:"rain", title:"暴雨", start:"4", timeConflict:true },
+    { ...blank("main"), id:"shelter", title:"避雨", start:"5", timeConflict:true,
+      changes:[{ id:"wet", kind:"attribute", subject:"p2", name:"状态", value:"避雨" }] },
+  );
+  mount(b, pairRequest);
+  const moment = screen.getByLabelText("查看时点") as HTMLSelectElement;
+  expect(moment.value).toBe("shelter");
+  expect(screen.getByText(/当前查看时点存在时间冲突/).textContent).toContain("切换至较早时点");
+  expect(screen.queryByText("截至当前时点 · 0 条")).toBeNull();
+  expect(screen.queryByText(/此时还没有符合条件/)).toBeNull();
+  fireEvent.change(moment, { target: { value:"meet" } });
+  expect(screen.queryByText(/当前查看时点存在时间冲突/)).toBeNull();
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+  fireEvent.change(moment, { target: { value:"" } });
+  expect(screen.getByText(/此时还没有符合条件/)).toBeTruthy();
+});
+it("uses the latest change when switching pair history clocks, respecting a later explicit initial selection", () => {
+  mount(pairClocks(), pairRequest);
+  const line = screen.getByLabelText("关系时间线");
+  const moment = screen.getByLabelText("查看时点") as HTMLSelectElement;
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+  fireEvent.change(line, { target: { value: "past" } });
+  expect(moment.value).toBe("end");
+  expect(screen.getByText("截至当前时点 · 2 条")).toBeTruthy();
+  fireEvent.change(moment, { target: { value: "" } });
+  expect(screen.getByText("截至当前时点 · 0 条")).toBeTruthy();
+  fireEvent.change(line, { target: { value: "main" } });
+  expect(moment.value).toBe("meet");
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+});
+it("keeps ordinary anchor queries at initial state when switching clocks", () => {
+  mount(pairClocks(), { tab:"history", line:"main", event:"meet" });
+  fireEvent.change(screen.getByLabelText("关系时间线"), { target: { value: "past" } });
+  expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe("");
+});
+it("returns the current clock and route from history and the event sidebar, including a single participant event", async () => {
+  const b = pairClocks();
+  b.branches = { ...branches.emptyStory, routes: [{ id:"late", name:"延迟相遇", choices:{} }] };
+  const route = structuredClone(b);
+  route.events[0].schedules![1].start = "8";
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: route, run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  const onEvent = vi.fn();
+  render(<Relations projectId="p" initial={b} docs={docs} request={pairRequest}
+    saved={vi.fn()} close={vi.fn()} onEvent={onEvent} />);
+  fireEvent.change(screen.getByLabelText("关系时间线"), { target: { value: "past" } });
+  fireEvent.change(screen.getByLabelText("按剧情路线查看"), { target: { value: "late" } });
+  await screen.findByText(/正在查看路线状态/);
+  fireEvent.click(screen.getByText("约定 ↗"));
+  expect(onEvent).toHaveBeenLastCalledWith({ eventId:"meet", timelineId:"past", routeId:"late", returnToPair:true });
+  fireEvent.click(screen.getByText("查看事件 ↗"));
+  expect(onEvent).toHaveBeenLastCalledWith({ eventId:"end", timelineId:"past", routeId:"late", returnToPair:true });
+});
+it.each([false, true])("requires a new clock if the requested line was removed (on refresh: %s)", async refresh => {
+  const b = pairClocks();
+  const latest = { ...b, clocks: [b.clocks[0]], events: [b.events[0]], revision: "r2" };
+  vi.spyOn(timelineApi, "load").mockResolvedValue(latest);
+  mount(refresh ? b : latest, { ...pairRequest, line: "past" });
+  if (refresh) fireEvent.click(screen.getByTitle("刷新"));
+  expect((await screen.findByRole("alert")).textContent).toContain("时间线已失效");
+  expect(screen.queryByText(/截至当前时点/)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "记录变化" }).disabled).toBe(true);
+  const line = screen.getByLabelText("关系时间线") as HTMLSelectElement;
+  expect(line.value).toBe("");
+  fireEvent.change(line, { target: { value: "main" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "记录变化" }).disabled).toBe(false);
+});
 it("resolves initial facts, stages and inherited schedules without revealing later or protected facts", () => {
   const b = board();
   const at = (phase: "before" | "during" | "after") =>
@@ -200,6 +296,43 @@ it("opens at the supplied scene phase or the last scheduled event on the project
   expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe("e");
   expect((screen.getByLabelText("查看阶段") as HTMLSelectElement).value).toBe("during");
 });
+it("requires an explicit choice if a pair's requested route has already been deleted", async () => {
+  const b = board();
+  b.branches = { ...branches.emptyStory, routes: [{ id: "other", name: "其他", choices: {} }] };
+  const preview = vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: { ...b, events: [b.events[0]] },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  mount(b, { routeId: "lost", tab: "history", focus: "p0", counterpart: "p1" });
+  expect(screen.getByRole("alert").textContent).toMatch(/路线已失效.*重新选择/);
+  expect(document.querySelector(".rw-block")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "记录变化" }).disabled).toBe(true);
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("按剧情路线查看"), { target: { value: "other" } });
+  await screen.findByText(/正在查看路线状态/);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("截至当前时点 · 2 条")).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "记录变化" }).disabled).toBe(true);
+});
+it("hides pair results after refresh deletes the last route until the author selects all routes", async () => {
+  const b = board();
+  const previous = { ...b, branches: { ...branches.emptyStory, routes: [{ id: "stay", name: "留下", choices: {} }] } };
+  vi.spyOn(timelineApi, "load").mockResolvedValue({ ...b, revision: "r2" });
+  vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: { ...previous, events: [b.events[0]] },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  mount(previous, { routeId: "stay", tab: "history", focus: "p0", counterpart: "p1" });
+  await screen.findByText(/正在查看路线状态/);
+  fireEvent.click(screen.getByTitle("刷新"));
+  expect((await screen.findByRole("alert")).textContent).toContain("路线已失效");
+  expect(screen.queryByText(/截至当前时点/)).toBeNull();
+  const changes = screen.getByRole<HTMLButtonElement>("button", { name: "记录变化" });
+  expect(changes.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("按剧情路线查看"), { target: { value: "" } });
+  expect(screen.getByText("截至当前时点 · 3 条")).toBeTruthy();
+  expect(changes.disabled).toBe(false);
+});
 it("makes route previews read-only even on an empty list and drops the restriction on all routes", async () => {
   const b = board();
   b.events = [];
@@ -253,7 +386,7 @@ it("keeps route history, secrets and event links readable while blocking all sha
   locked("编辑秘密");
   locked(/记录知情变化/);
   fireEvent.click(screen.getByText("背叛 ↗"));
-  expect(onEvent).toHaveBeenCalledWith("e");
+  expect(onEvent).toHaveBeenCalledWith({ eventId:"e", routeId:"send", timelineId:"main", returnToPair:false });
   fireEvent.click(screen.getByText("待确认 1"));
   locked("确认这组资料");
   locked("拒绝");

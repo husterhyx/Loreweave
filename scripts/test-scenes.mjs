@@ -1,7 +1,7 @@
 // Real production UI with deterministic in-memory Tauri responses. Rust tests
 // cover the corresponding block permutation and transaction separately.
 import { chromium } from "playwright-core";
-import { testReviewAndFlags } from "./test-review-flags.mjs";
+import { testReviewAndFlags, testLocalChecks } from "./test-review-flags.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { resolve, sep } from "node:path";
@@ -128,7 +128,7 @@ try {
       }) });
       collaboration.world.secrets.push({id:"letter",title:"信件下落",content:"信件的内容",settingIds:[],eventIds:["find"]});
     }
-    let revision = 1;
+    let revision = 1, pairChanges;
     let letterDay = "1";
     let parcelDay = "5";
     if (location.search === "?order") {
@@ -186,6 +186,28 @@ try {
         paragraph("继承", ["send", "keep"]),
         paragraph("汇合", ["keep", "send"], "00:12"),
       ] });
+    }
+    if (location.search === "?local") {
+      localStorage.clear();
+      const old = { type:"text", text:"旧称", marks:[{ type:"manualLink", attrs:{ targetId:"retired" } }] };
+      const port = { ...old, text:"旧港" };
+      const line = text => ({ type:"paragraph", content:[{ type:"text", text }, old] });
+      const acrossBreak = line("第二处");
+      acrossBreak.content.splice(1, 1, { ...old, text:"旧" }, { type:"hardBreak", marks:old.marks }, { ...old, text:"称" });
+      docs[0].content = JSON.stringify({ type:"doc", content:[line("第一处"), acrossBreak] });
+      docs[1].content = JSON.stringify({ type:"doc", content:[{
+        ...line("第三处"), attrs:{ sceneBoundary:{ id:"s", title:"门口", stage:"draft", view:"limited", pov:"d3" } },
+      }, { type:"paragraph", content:[
+        { type:"text", text:"晚安" }, { ...old, text:"　" }, { type:"text", text:"再见" },
+      ] }, { type:"paragraph", content:[
+        { type:"text", text:"残留" },
+        { type:"hardBreak", marks:[{ type:"documentReference", attrs:{ targetId:"retired" } }] },
+        { type:"text", text:"换行" },
+      ] }, { type:"paragraph", content:[
+        { type:"text", text:"傍晚，" }, port, { type:"text", text:"的钟响了。阿甲在" }, port,
+        { type:"text", text:"遇见了他。两人暂时离开" }, port, { type:"text", text:"。" },
+      ] }, { type:"horizontalRule" }] });
+      docs.push({ ...docs[2], id:"d4", title:"向导", sortOrder:4 });
     }
     window.docs = docs;
     Object.defineProperty(navigator, "clipboard", {
@@ -265,6 +287,11 @@ try {
           }
           case "preview_route":
             window.previews++;
+            if (location.search === "?local" && a.request.routeId === "stay") {
+              const board = await window.__TAURI_INTERNALS__.invoke("project_timeline");
+              board.events[0].schedules[1].start = "8";
+              return { board, run:{ choices:{}, status:{}, events:{}, order:[], unanswered:0, reasons:{} } };
+            }
             if (routeCheck) {
               if (a.request.choices) window.routePreview = {...a.request, revision};
               const {routeId} = a.request;
@@ -299,6 +326,13 @@ try {
             }));
           }
           case "save_timeline":
+            if (location.search === "?local" && a.action.type === "save") {
+              const previous = await window.__TAURI_INTERNALS__.invoke("project_timeline");
+              if (a.expectedRevision !== previous.revision || a.action.event.eventId !== "pair") throw Error("unexpected pair update");
+              pairChanges = a.action.event.changes;
+              revision++;
+              return { ...await window.__TAURI_INTERNALS__.invoke("project_timeline"), selected:"pair" };
+            }
             if (a.expectedRevision !== String(revision)) throw Error("stale preferences");
             if (location.search === "?order" && a.action.type === "save") {
               const { eventId, schedules } = a.action.event;
@@ -314,6 +348,29 @@ try {
             window.preferenceWrites++;
             return window.__TAURI_INTERNALS__.invoke("project_timeline");
           case "project_timeline":
+            if (location.search === "?local") {
+              const base = { timelineId:"main", start:"1", end:"", duration:"", progress:"written",
+                sources:[], tags:[], relations:[], memoryIds:[], documentIds:[] };
+              return { revision:String(revision + (window.leftParty ? 3 : window.routeRemoved ? 2 : window.clockRemoved ? 1 : 0)),
+                branches:window.routeRemoved ? undefined : { groups:[], links:[], nodes:[], overrides:[],
+                  routes:[{ id:"stay", name:"留下", choices:{} }] },
+                clocks:[{ id:"main", name:"故事时间", mode:"day" },
+                  { id:"past", name:"旅途", mode:"day" },
+                  ...(window.clockRemoved ? [] : [{ id:"spare", name:"备用", mode:"day" }])],
+                selected:"", views:[], pending:[], direct:false, events:[
+                  { ...base, id:"pair", title:"共同巡夜", people:["守夜人","向导"], participantIds:["d2",window.leftParty ? "" : "d4"],
+                    schedules:[{ timelineId:"main", start:"1", end:"", duration:"" },
+                      { timelineId:"past", start:"3", end:"", duration:"" }],
+                    changes:pairChanges ?? [{ id:"ally", kind:"relation", subject:"d4", target:"d2", value:"信赖" }] },
+                  { ...base, id:"mention", title:"读向导的档案", people:["守夜人"], participantIds:["d2"], documentIds:["d4"],
+                    timelineId:"past", start:"9", changes:[{ id:"ally", kind:"relation", subject:"d4", target:"d2", value:"决裂" }] },
+                  ...(window.conflictingMoment ? [
+                    { ...base, id:"rain", title:"暴雨", start:"2", people:[], timeConflict:true },
+                    { ...base, id:"shelter", title:"避雨", start:"5", people:[], timeConflict:true,
+                      changes:[{ id:"state", kind:"attribute", subject:"d3", name:"状态", value:"避雨" }] },
+                  ] : []),
+                ] };
+            }
             if (location.search === "?outline" || location.search === "?order") {
               const reverse = location.search === "?order";
               const slot = { timelineId: "main", start: "3", at: "09:30", end: "", duration: "" };
@@ -440,6 +497,17 @@ try {
   const button = (name, parent = page) => parent.getByRole("button", { name, exact: true });
   const title = (t) => page.getByTitle(t, { exact: true });
   const paragraph = page.locator(".ProseMirror p");
+  // Native selectionchange can arrive after the next keyboard command.
+  // Let the editor observe the caret before extending the selection.
+  async function endOfParagraph(target) {
+    await target.click();
+    await page.waitForFunction(() => document.activeElement?.classList.contains("ProseMirror"));
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const selection = document.activeElement?.editor?.state.selection;
+      return selection?.empty && selection.$from.parentOffset === selection.$from.parent.content.size;
+    });
+  }
   async function checkInspectorAlignment() {
     await page.locator(".sc-panel .sc-add").waitFor();
     await page.locator(".story-panel .story-add").waitFor();
@@ -597,10 +665,12 @@ try {
   await title("关闭场景板").click();
   // Move focus straight into the form while the setting name is still
   // pending auto-linking, without a prior blur or debounce wait.
-  await paragraph.first().click();
-  await page.keyboard.press("End");
+  await endOfParagraph(paragraph.first());
   await page.keyboard.insertText("守夜人");
-  for (let i = 0; i < 3; i++) await page.keyboard.press("Shift+ArrowLeft");
+  for (let i = 1; i <= 3; i++) {
+    await page.keyboard.press("Shift+ArrowLeft");
+    await page.waitForFunction(n => window.getSelection()?.toString() === "守夜人".slice(-n), i);
+  }
   await title("将选中段落设为场景").click();
   await checkSceneFocus();
   await page.getByPlaceholder("可留空，按顺序编号").fill("自动关联");
@@ -840,8 +910,7 @@ try {
   await quoteLine.locator(".route-label").waitFor({state:"attached"});
   await page.evaluate(() => document.fonts.ready);
   const quote = quoteLine.locator("[data-story-route]");
-  await quote.click();
-  await page.keyboard.press("End");
+  await endOfParagraph(quote);
   await page.keyboard.press("Shift+Home");
   await page.waitForFunction(() => window.getSelection()?.toString().trim() === "还记得我们一起走进遗迹吗？");
   await title("核对所选原文的剧情路线").click();
@@ -1106,6 +1175,7 @@ try {
     await page.getByText("共 21 条 · 第 1 / 2 页").waitFor();
     assert.equal(await history.evaluate(el => el.scrollTop), 0);
   }
+  await testLocalChecks(page);
   await testReviewAndFlags(page);
   // A remote backfill while reading an old chapter should refresh its marks
   // and let the author undo only that batch from the visible notification.

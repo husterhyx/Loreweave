@@ -49,6 +49,7 @@ import {
   type Board,
   type CollaborationSave,
   actors,
+  selectedCharacter,
   type StoryEvent,
   type TimelineRequest,
   type Filters,
@@ -65,6 +66,7 @@ import "../styles/timeline.css";
 import "../styles/planning.css";
 
 type Props = {
+  pairHistory?: (request: import("../lib/relations").Request) => void;
   audit?: import("../lib/audit").AuditLink;
   projectId: string;
   projectName: string;
@@ -75,6 +77,7 @@ type Props = {
   request: TimelineRequest;
   paused?: boolean;
   preferences?: CollaborationSave;
+  relationBoard?: Board;
   close: () => void;
   ready: () => boolean;
   refreshDocuments?: () => Promise<void>;
@@ -97,12 +100,14 @@ function Tracks({
   clocks,
   select,
   selected,
+  selectedLine,
 }: {
   docs: ProjectDocument[];
   rows: Occurrence[];
   clocks: Clock[];
-  select: (id: string) => void;
+  select: (id: string, line: string) => void;
   selected: string;
+  selectedLine?: string;
 }) {
   const [scope, setScope] = useState("all");
   const byId = new Map(docs.map((d) => [d.id, d]));
@@ -119,6 +124,7 @@ function Tracks({
       {clocks.map((clock) => {
         const events = rows.filter((r) => r.event.timelineId === clock.id).map((r) => r.event);
         if (!events.length) return null;
+        const active = selectedLine === clock.id ? selected : "";
         const cols = trackGroups(events, clock);
         const roster = events.map((e) => actors(e, byId));
         const rowsByKey = new Map(roster.flat().map((a) => [a.key, a]));
@@ -159,8 +165,8 @@ function Tracks({
                       <th key={e.id} scope="col">
                         <button
                           className="tl-col-title"
-                          aria-pressed={selected === e.id}
-                          onClick={() => select(e.id)}
+                          aria-pressed={active === e.id}
+                          onClick={() => select(e.id, clock.id)}
                           title={e.title}
                         >
                           <span>{e.title}</span>
@@ -190,16 +196,16 @@ function Tracks({
                           </small>
                         </th>
                         {events.map((e, i) => (
-                          <td key={e.id} className={selected === e.id ? "is-current" : undefined}>
+                          <td key={e.id} className={active === e.id ? "is-current" : undefined}>
                             {participating[i] ? (
                               <button
                                 className="tl-participation"
-                                aria-pressed={selected === e.id}
+                                aria-pressed={active === e.id}
                                 aria-label={
                                   p === null ? "未标注参与者 · " + e.title : name + "参与《" + e.title + "》"
                                 }
                                 title={name + " · " + e.title}
-                                onClick={() => select(e.id)}
+                                onClick={() => select(e.id, clock.id)}
                               >
                                 {p === null ? (
                                   <Plus aria-hidden size={16} />
@@ -366,6 +372,8 @@ function Details({
   );
 }
 
+const updateNotice = "时间线资料已有更新，请刷新查看。刷新会保留当前表单。";
+
 function Timeline(props: Props) {
   const { projectId, projectName, docs, request, activeId, close } = props;
   const modal = useRef<HTMLDialogElement>(null);
@@ -377,7 +385,7 @@ function Timeline(props: Props) {
     if (update && props.paused)
       setData(current => current?.revision === update.previousRevision ? update.board : current);
   }, [props.preferences, props.paused]);
-  const route = useRouteView(projectId, canonical);
+  const route = useRouteView(projectId, canonical, request.routeId);
   const data = route.result?.board ?? canonical;
   const [fault, setFault] = useState("");
   const [impactConflict, setImpactConflict] = useState(false);
@@ -388,7 +396,9 @@ function Timeline(props: Props) {
   const [pendingAnchors, setPendingAnchors] = useState<boolean>();
   const switching = pendingDirect !== undefined || pendingAnchors !== undefined;
   const [layout, setLayout] = useState("story");
-  const [filters, setFilters] = useState({ ...cleanFilter, documentId: request.documentId ?? "" });
+  const [filters, setFilters] = useState({
+    ...cleanFilter, documentId: request.documentId ?? "", timelineId: request.timelineId ?? "",
+  });
   const [more, setMore] = useState(!!request.documentId);
   const [collapsed, fold] = useState(new Set<string>());
   const [selected, pick] = useState(request.eventId ?? "");
@@ -417,7 +427,7 @@ function Timeline(props: Props) {
   const pane = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const reveal = useRef(!!request.eventId);
-  const focusLine = useRef("");
+  const [focusLine, setFocusLine] = useState(request.timelineId ?? "");
   const returnPoint = useRef<{
     positions: { element: HTMLElement; top: number; left: number }[];
     revisions: Map<string, string>;
@@ -450,11 +460,27 @@ function Timeline(props: Props) {
       ),
     [data, filters, layout, docs, collapsed, timeLinks],
   );
-  const collapsedMinor = layout === "story" && !minor && !filters.query && filters.range !== "minor";
+  const collapsedMinor = layout === "story" && !minor && !filters.query && !filters.coPerson && filters.range !== "minor";
   const rows = useMemo(
     () => (collapsedMinor ? allRows.filter((r) => !r.event.minor || r.event.id === selected) : allRows),
     [allRows, collapsedMinor, selected],
   );
+  // A refresh can remove a pair match without deleting the underlying event.
+  // Only dismiss a previously listed row. Explicit links to related events
+  // outside the filter and an open editing draft remain usable.
+  const previousRows = useRef(rows);
+  useLayoutEffect(() => {
+    if (route.waiting) return;
+    const before = previousRows.current;
+    previousRows.current = rows;
+    if (before === rows || !filters.coPerson || !selected || panel !== "browse") return;
+    if (before.some(r => r.event.id === selected) && !rows.some(r => r.event.id === selected)) {
+      pick("");
+      setFocusLine("");
+      setAnchor(undefined);
+      ask("");
+    }
+  }, [rows, route.waiting, filters.coPerson, selected, panel]);
   const libraryScope = useMemo(() => {
     if (layout !== "library" || !data) return [];
     const events = viewEvents(data, layout, filters);
@@ -469,12 +495,12 @@ function Timeline(props: Props) {
     if (!reveal.current || !selected || panel !== "browse" || draft || layout === "tracks") return;
     const onClock =
       layout === "story" &&
-      focusLine.current &&
-      rows.some((r) => r.event.id === selected && r.event.timelineId === focusLine.current);
+      focusLine &&
+      rows.some((r) => r.event.id === selected && r.event.timelineId === focusLine);
     const index = rows.findIndex(
       (r) =>
         r.event.id === selected &&
-        (!onClock || r.event.timelineId === focusLine.current) &&
+        (!onClock || r.event.timelineId === focusLine) &&
         (!anchor || r.source === anchor),
     );
     if (index >= page) {
@@ -485,17 +511,21 @@ function Timeline(props: Props) {
       const card = scroll.current?.querySelectorAll(".tl-card")[index];
       const node = ["story", "library"].includes(layout)
         ? Array.from(scroll.current?.querySelectorAll<HTMLElement>("[data-event]") ?? []).find(
-            (el) => el.dataset.event === selected && (!onClock || el.dataset.line === focusLine.current),
+            (el) => el.dataset.event === selected && (!onClock || el.dataset.line === focusLine),
           )
         : card;
       node?.scrollIntoView?.({ block: "nearest" });
       reveal.current = false;
     }
-  }, [selected, panel, draft, layout, rows, page, anchor, more]);
+  }, [selected, focusLine, panel, draft, layout, rows, page, anchor, more]);
   const candidate = data?.pending.find((p) => p.id === proposal) ?? data?.pending[0];
   const current = panel === "pending" ? candidate?.event : data?.events.find((e) => e.id === selected);
+  const slots = current ? schedules(current) : [];
+  // Library cards represent the whole event. Use its first listed schedule
+  // when neither a clock filter nor a specific occurrence was selected.
+  const selectedLine = filters.timelineId || slots.find(s => s.timelineId === focusLine)?.timelineId || slots[0]?.timelineId;
   const pickEvent = (id: string, source?: Occurrence["source"], line = "") => {
-    focusLine.current = line;
+    setFocusLine(line);
     reveal.current = !!id && layout !== "tracks";
     show("browse");
     pick(id);
@@ -551,15 +581,17 @@ function Timeline(props: Props) {
         ...blank(filters.timelineId),
         ...(layout === "library" && !filters.timelineId ? useSlots([]) : {}),
         plotIds: plotIds(filters),
-        people: filters.person ? [people.get(filters.person)?.label ?? filters.person] : [],
-        participantIds: people.get(filters.person)?.id ? [people.get(filters.person)!.id] : [],
+        people: pair ? [first.title, second.title] : filters.person && !filters.coPerson
+          ? [people.get(filters.person)?.label ?? filters.person] : [],
+        participantIds: pair ? [first.id, second.id] : !filters.coPerson && people.get(filters.person)?.id
+          ? [people.get(filters.person)!.id] : [],
         tags: filters.tag ? [filters.tag] : [],
       },
     );
     ask("");
     setFault("");
   }
-  const pause = () => {
+  const rememberPosition = () => {
     reveal.current = false;
     // A closed dialog can lose nested scroll offsets, in particular on the review fieldset.
     const containers = modal.current!.querySelectorAll<HTMLElement>(
@@ -574,6 +606,9 @@ function Timeline(props: Props) {
       revisions: new Map(docs.map((d) => [d.id, d.revision ?? d.updatedAt])),
     };
     ask("");
+  };
+  const pause = () => {
+    rememberPosition();
     close();
   };
   const locate: Props["locate"] = (id, excerpt) => {
@@ -588,6 +623,20 @@ function Timeline(props: Props) {
     } else if (draft) discard(true);
     else pause();
   };
+  function refreshView(board: Board) {
+    setData(board);
+    if (anchor) {
+      const sources = board.events.find(e => e.id === selected)?.sources;
+      setAnchor(sources?.find(s => s.documentId === anchor.documentId && s.role === anchor.role && s.excerpt === anchor.excerpt));
+    }
+  }
+  // A successful relation edit returns the full board. Apply it once, without
+  // selecting the edited event or replaying it on later dialog openings.
+  useLayoutEffect(() => {
+    if (!props.relationBoard) return;
+    refreshView(props.relationBoard);
+    setNote(note => note === updateNotice ? "" : note);
+  }, [props.relationBoard]);
   // Close only the native dialog. Both dismissing it and following a link keep the view mounted.
   useLayoutEffect(() => {
     if (props.paused) return;
@@ -609,6 +658,19 @@ function Timeline(props: Props) {
     }
     return () => node.close();
   }, [props.paused]);
+  // The relation center can switch both the clock and the named route while
+  // this dialog is paused. Consume each explicit jump once, before repaint.
+  const pairTarget = request.returnToPair && request.eventId ? request : undefined;
+  useLayoutEffect(() => {
+    if (!pairTarget?.eventId) return;
+    previousRows.current = [];
+    setData(undefined);
+    route.set(pairTarget.routeId ?? "");
+    setFilters(prev => ({ ...prev, timelineId: pairTarget.timelineId ?? "" }));
+    pickEvent(pairTarget.eventId, undefined, pairTarget.timelineId);
+    setFault("");
+    setNote("");
+  }, [pairTarget]);
   useEffect(() => {
     let active = true;
     timelineApi.load(projectId).then(
@@ -621,14 +683,14 @@ function Timeline(props: Props) {
     );
     const change = (e: Event) => {
       if ((e as CustomEvent).detail === projectId)
-        setNote("AI 已提交时间线更新，请刷新查看。刷新会保留当前表单。");
+        setNote(updateNotice);
     };
     window.addEventListener("loreweave-timeline-changed", change);
     return () => {
       active = false;
       window.removeEventListener("loreweave-timeline-changed", change);
     };
-  }, [projectId]);
+  }, [projectId, pairTarget]);
   async function save(action?: Record<string, unknown>) {
     if (busy || switching) return;
     if (route.id && action) {
@@ -647,20 +709,12 @@ function Timeline(props: Props) {
       const b = action
         ? await timelineApi.save(projectId, data!.revision, action)
         : await timelineApi.load(projectId);
-      setData(b);
       if (!action) {
+        refreshView(b);
         setImpactConflict(false);
-        if (anchor) {
-          const sources = b.events.find((e) => e.id === selected)?.sources;
-          setAnchor(
-            sources?.find(
-              (s) =>
-                s.documentId === anchor.documentId && s.role === anchor.role && s.excerpt === anchor.excerpt,
-            ),
-          );
-        }
         return;
       }
+      setData(b);
       if (action.type === "direct" || action.type === "directAnchors") {
         props.onSaved(false, { previousRevision: data!.revision, board: b });
       } else props.onSaved(action.type === "acceptAnchors");
@@ -669,7 +723,7 @@ function Timeline(props: Props) {
       if (action.type === "detachSame") setNote("已解除此事件的同时关系。");
       const editedId = action.type === "save" ? b.selected
         : action.type === "detachSame" || action.type === "delete" ? action.id : undefined;
-      const reviewIndex = checkingTimes && editedId ? rows.findIndex(r => r.event.id === editedId) : -1;
+      const reviewIndex = (checkingTimes || filters.coPerson) && editedId ? rows.findIndex(r => r.event.id === editedId) : -1;
       const updatedRows = action.type === "save" || reviewIndex >= 0
         ? timelineRows(viewEvents(b, layout, filters), filters, layout, docs, collapsed, timeLinks, b)
         : [];
@@ -677,7 +731,8 @@ function Timeline(props: Props) {
         // One repair may clear several rows. Follow surviving IDs in the original reading order.
         const remaining = new Set(updatedRows.map(r => r.event.id));
         const next = rows.find((r, i) => i >= reviewIndex && remaining.has(r.event.id));
-        pickEvent(next?.event.id ?? updatedRows[0]?.event.id ?? "");
+        const id = next?.event.id ?? updatedRows[0]?.event.id ?? "";
+        pickEvent(id, undefined, id === selected ? focusLine : "");
         return;
       }
       if (action.type === "save") {
@@ -691,7 +746,7 @@ function Timeline(props: Props) {
         pickEvent(
           b.selected,
           undefined,
-          changed.schedules?.find((s) => s.position)?.timelineId ?? focusLine.current,
+          changed.schedules?.find((s) => s.position)?.timelineId ?? focusLine,
         );
       }
       if (action.type === "plot" || action.type === "removePlot") {
@@ -766,10 +821,30 @@ function Timeline(props: Props) {
     comic: "如 第一话 · 故乡",
   };
   const docIndex = useMemo(() => new Map(docs.map((d) => [d.id, d])), [docs]);
-  const people = useMemo(
-    () => new Map(board?.events.flatMap((e) => actors(e, docIndex)).map((a) => [a.key, a] as const)),
-    [board, docIndex],
-  );
+  const first = selectedCharacter(filters.person, docIndex);
+  const second = selectedCharacter(filters.coPerson, docIndex);
+  const pair = first && second && first.id !== second.id;
+  const { people, participantOptions, partners } = useMemo(() => {
+    const characters = docs.filter(d => d.kind === "setting" && d.setting?.base === "character");
+    const titles = new Set<string>(), duplicate = new Set<string>();
+    for (const d of characters) {
+      if (titles.has(d.title)) duplicate.add(d.title);
+      titles.add(d.title);
+    }
+    function option(d: ProjectDocument) {
+      const choice = documentChoice(d);
+      if (duplicate.has(d.title)) choice.detail += " · " + d.id;
+      return { ...choice, id: "id:" + d.id };
+    }
+    const people = new Map(board?.events.flatMap(e => actors(e, docIndex)).map(a => [a.key, a] as const));
+    const participantOptions = [...people.values()].map(a => {
+      const d = docIndex.get(a.id);
+      return d ? option(d) : { id: a.key, label: a.label, detail: a.id ? "设定已删除" : "未关联" };
+    });
+    // A named route can remove every event of the selected person.
+    if (first && !people.has("id:" + first.id)) participantOptions.push(option(first));
+    return { people, participantOptions, partners: first ? characters.filter(d => d.id !== first.id).map(option) : [] };
+  }, [board, docIndex, docs, first]);
   const tags = useMemo(() => unique(board?.events.flatMap((e) => e.tags) ?? []), [board]);
   const filterOptions = (key: keyof Filters, label: string, options: React.ReactNode) => (
     <select aria-label={label} value={filters[key]} onChange={(e) => filter({ [key]: e.target.value })}>
@@ -789,7 +864,7 @@ function Timeline(props: Props) {
     return (
       <button
         className="tl-card"
-        aria-pressed={selected === e.id && (!anchor || source === anchor)}
+        aria-pressed={selected === e.id && (!anchor || source === anchor) && (layout !== "story" || selectedLine === e.timelineId || !selectedLine)}
         onClick={() => pickEvent(e.id, source, e.timelineId)}
       >
         <span className="tl-title">
@@ -867,15 +942,14 @@ function Timeline(props: Props) {
           id={route.id}
           set={(id) => {
             route.set(id);
-            pick("");
-            show("browse");
+            pickEvent("");
           }}
           disabled={!!draft || !!clock || busy}
         />
         {board && (
           <>
             <button
-              disabled={!!draft || !!clock || busy}
+              disabled={!!draft || !!clock || busy || route.missing}
               aria-pressed={panel === "pending"}
               onClick={() => {
                 show(panel === "pending" ? "browse" : "pending");
@@ -887,7 +961,7 @@ function Timeline(props: Props) {
               待确认 {board.pending.length + (board.anchorProposals?.length ?? 0)}
             </button>
             <button
-              disabled={!!draft || !!clock || busy}
+              disabled={!!draft || !!clock || busy || route.missing}
               title="管理时间线与 AI 设置"
               aria-pressed={panel === "settings"}
               onClick={() => {
@@ -902,11 +976,11 @@ function Timeline(props: Props) {
             <button disabled={busy} title="刷新" onClick={() => save()}>
               <RefreshCw size={15} />
             </button>
-            <button disabled={!!creating || busy} className="tl-new-clock" onClick={startClock}>
+            <button disabled={!!creating || busy || route.missing} className="tl-new-clock" onClick={startClock}>
               <ClockPlus size={16} />
               新建时间线
             </button>
-            <button disabled={!!draft || !!clock || busy} className="memory-primary" onClick={() => start()}>
+            <button disabled={!!draft || !!clock || busy || route.missing} className="memory-primary" onClick={() => start()}>
               <Plus size={15} />
               新建事件
             </button>
@@ -958,7 +1032,7 @@ function Timeline(props: Props) {
         </div>
       )}
       {route.id && (
-        <div className="br-info">
+        <div className="br-info" role={route.missing ? "alert" : undefined}>
           {route.error || (route.result ? "仅显示本路线的事件 · 编辑时返回共享资料" : "正在计算路线…")}
         </div>
       )}
@@ -968,7 +1042,7 @@ function Timeline(props: Props) {
         </div>
       )}
       {!board && !fault && <p>正在读取事件…</p>}
-      {board && (
+      {board && !route.missing && (
         <div
           className="tl-work"
           inert={switching || route.waiting}
@@ -1025,14 +1099,18 @@ function Timeline(props: Props) {
                       label="全部参与者"
                       empty="全部参与者"
                       value={filters.person}
-                      options={[...people.values()].map((a) => {
-                        const doc = docIndex.get(a.id);
-                        return doc
-                          ? { ...documentChoice(doc), id: a.key }
-                          : { id: a.key, label: a.label, detail: a.id ? "设定已删除" : "未关联" };
-                      })}
-                      change={(person) => filter({ person })}
+                      options={participantOptions}
+                      change={(person) => filter({ person, coPerson: "" })}
                     />
+                    {(first || filters.coPerson) && (
+                      <SearchSelect
+                        label="共同参与者"
+                        empty="不限共同参与者"
+                        value={filters.coPerson}
+                        options={partners}
+                        change={coPerson => filter({ coPerson })}
+                      />
+                    )}
                     <SearchSelect
                       label="全部标签"
                       empty="全部标签"
@@ -1068,7 +1146,24 @@ function Timeline(props: Props) {
                       ? rows.length + " 处原文 · " + (narrativeLabel[board.projectType ?? ""] ?? "按阅读顺序")
                       : new Set(rows.map((r) => r.event.id)).size + " 个事件"}
                   </small>
-                  {layout === "story" && allRows.some((r) => r.event.minor) && (
+                  {!!filters.coPerson && (
+                    <>
+                      <button title="取消共同参与者筛选" onClick={() => filter({ coPerson: "" })}>
+                        {pair ? first.title + "、" + second.title + " 共同参与" : "共同参与者需重选"} ×
+                      </button>
+                      {pair && props.pairHistory && (
+                        <button disabled={!!draft || busy} onClick={() => {
+                          rememberPosition();
+                          props.pairHistory?.({
+                            focus: first.id, counterpart: second.id, tab: "history",
+                            routeId: route.id, line: selectedLine,
+                          });
+                        }}>两人关系变化 ↗</button>
+                      )}
+                      {!route.id && !!board.branches?.routes.length && <small>全稿 · 未限定路线</small>}
+                    </>
+                  )}
+                  {layout === "story" && !filters.coPerson && allRows.some((r) => r.event.minor) && (
                     <button aria-pressed={minor} onClick={() => setMinor(!minor)}>
                       {minor ? "收起" : "显示"}轻量事件 ·{" "}
                       {new Set(allRows.filter((r) => r.event.minor).map((r) => r.event.id)).size}
@@ -1177,7 +1272,9 @@ function Timeline(props: Props) {
                 <div className="tl-empty">
                   <Clock3 size={34} />
                   <h2>
-                    {emptyClock
+                    {filters.coPerson && layout !== "narrative"
+                      ? pair ? "当前范围内未找到两人共同参与的事件" : "请重新选择两位已关联的人物"
+                      : emptyClock
                       ? "「" + emptyClock.name + "」还没有事件"
                       : layout === "narrative"
                         ? "暂时没有匹配的原文"
@@ -1186,7 +1283,9 @@ function Timeline(props: Props) {
                           : "先记下一个故事节点"}
                   </h2>
                   <p>
-                    {emptyClock
+                    {filters.coPerson && layout !== "narrative"
+                      ? "只查明确列出两位人物的事件，不包括同名文字和文档引用。"
+                      : emptyClock
                       ? modes[emptyClock.mode] + " · 新建事件会自动归入这条时间线。"
                       : layout === "narrative"
                         ? "选中正文后点「事」，将事件放进作品的叙述顺序。"
@@ -1242,8 +1341,9 @@ function Timeline(props: Props) {
                   docs={docs}
                   rows={rows.slice(0, page)}
                   clocks={board.clocks}
-                  select={pickEvent}
+                  select={(id, line) => pickEvent(id, undefined, line)}
                   selected={selected}
+                  selectedLine={selectedLine}
                 />
               ) : (
                 rows.slice(0, page).map(({ event: e, depth, source, children }, i) => {
@@ -1573,7 +1673,7 @@ function Timeline(props: Props) {
                                 <button
                                   onClick={() =>
                                     start({
-                                      ...blank(focusLine.current || filters.timelineId || current.timelineId),
+                                      ...blank(selectedLine || current.timelineId),
                                       ...(!schedules(current).length ? useSlots([]) : {}),
                                       parentId: current.id,
                                       plotIds: current.plotIds ?? plotIds(filters),
@@ -1621,5 +1721,5 @@ function Timeline(props: Props) {
 export default memo(
   Timeline,
   (prev, next) => !!prev.paused && !!next.paused && prev.projectId === next.projectId &&
-    prev.preferences === next.preferences,
+    prev.preferences === next.preferences && prev.relationBoard === next.relationBoard,
 );

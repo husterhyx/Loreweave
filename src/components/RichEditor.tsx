@@ -1,7 +1,7 @@
 import type { EditorView } from "@tiptap/pm/view";
 import { imageTransfers, type ImageInsertion } from "../lib/imageTarget";
 import { prepareRichPaste, type ImportClipboardImages } from "../lib/richPaste";
-import type { Slice } from "@tiptap/pm/model";
+import type { Node as RichNode, Slice } from "@tiptap/pm/model";
 import { hasImageFile, imageTransfer, type ImageTransfer } from "../lib/imageClipboard";
 import {serializeEditor} from "../lib/workspace";
 import { FlagHoverCard, flagMarker, useFlagLookup, type FlagBook, type FlagContext } from "./FlagHoverCard";
@@ -13,7 +13,9 @@ import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
 import type {StoryModel} from "./StoryTime";
 import SettingCard, { SettingHistoryDialog } from "./SettingCard";
-import { SceneBoundary, sceneHeaders, dispatchScene, sceneKey, crossesSceneBoundary } from "./SceneBoundary";
+import { SceneBoundary, sceneHeaders, dispatchScene, sceneKey, crossesSceneBoundary, goToScene } from "./SceneBoundary";
+import { referenceRange, type CheckLocation } from "../lib/localChecks";
+import { sceneIndex } from "../lib/scenes";
 import type { SettingHistory } from "../lib/storyTime";
 import { reviewKey, reviewPlugin, selectionSource, textMap } from "./reviewMarks";
 import type { Review } from "../lib/reviews";
@@ -44,7 +46,11 @@ export type ImagePickerTarget = {
   insert: (load: ImageLoader) => void;
 };
 
-type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: FlagBook[]; flagContext?: FlagContext; flagNotebook?: import("../lib/flagPlans").FlagNotebook; attachFlag?: (editor:Editor|null)=>void; projectId: string; imagePickerRef?: RefObject<ImagePickerTarget | null>; onImageCancelled?: () => void; onClipboardImages: ImportClipboardImages; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: { id: number; query: string; exact?: boolean } | null; onSearchFocused: () => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
+export type SearchFocus = { id: number } & (
+  | { query: string; exact?: boolean }
+  | { local: CheckLocation }
+);
+type Props = { story?:StoryModel; onEvent?:(selection:string)=>void; reviewThreads?:Review[]; onReview?:(selection?: string, reviewId?:string)=>void; onRemember?: (selection: string) => void; documentId: string; content: string; preview: boolean; spacing: "compact" | "standard" | "relaxed"; textScale: "small" | "standard" | "large"; font: "default" | "serif" | "sans" | "songti" | "yahei" | "heiti" | "kaiti" | "fangsong"; referenceTargets: ReferenceTarget[]; linkTargets: ManualLinkTarget[]; flagPreviewTargets: FlagBook[]; flagContext?: FlagContext; flagNotebook?: import("../lib/flagPlans").FlagNotebook; attachFlag?: (editor:Editor|null)=>void; projectId: string; imagePickerRef?: RefObject<ImagePickerTarget | null>; onImageCancelled?: () => void; onClipboardImages: ImportClipboardImages; onImageFiles: (files: File[]) => Promise<ImportedImage[]>; onImageUrls: (urls: string[]) => Promise<ImportedImage[]>; flagFocusRequest: { id: number; tokenId: string | null; targetId?: string; occurrenceIndex?: number } | null; onFlagFocused: () => void; searchFocusRequest: SearchFocus | null; onSearchFocused: (message?: string) => void; outlineFocusRequest: { id: number; index: number } | null; onOutlineFocused: () => void; onOutlineActive: (index: number | null) => void; onNavigate: (documentId: string) => void; onChange: (content: string) => void };
 type FloatingMenu = { left: number; top: number; placement: "above" | "below"; visible: boolean };
 type ImageMenu = { left: number; top: number; alignment: "left" | "center" | "right"; visible: boolean };
 type HoverReference = { target: { flag?: ReturnType<typeof flagMarker>; position?: number; card?: ReferenceTarget["card"]; id?: string; title: string; preview: string; previewParts?: { type: "text" | "image"; value: string }[]; kind?: "setting" | "body" | "note" | "flag" | "url" }; x: number; y: number; placement: "above" | "below" };
@@ -59,6 +65,16 @@ export function readingExtensions(projectId?: string) {
 const colors = [{ label: "默认", value: null }, { label: "墨白", value: "#d7d4dc" }, { label: "绯红", value: "#ef9a9a" }, { label: "琥珀", value: "#e5bb77" }, { label: "青绿", value: "#85c9b4" }, { label: "天青", value: "#91c6f2" }, { label: "紫罗兰", value: "#d5b4ff" }];
 const highlights = [{ label: "绯红高亮", value: "#7b4049", swatch: "#ef9a9a" }, { label: "琥珀高亮", value: "#6b562f", swatch: "#e5bb77" }, { label: "青绿高亮", value: "#365f53", swatch: "#85c9b4" }, { label: "天青高亮", value: "#3d5f7d", swatch: "#91c6f2" }, { label: "紫罗兰高亮", value: "#574672", swatch: "#d5b4ff" }];
 function contentValue(content: string) { try { return JSON.parse(content); } catch { return content; } }
+function matchesSavedDoc(doc: RichNode, saved: RichNode) {
+  if (doc.eq(saved)) return true;
+  // StarterKit appends one default paragraph after a non-paragraph block.
+  // Preserve every authored node and attribute, including authored blank lines.
+  const paragraph = doc.type.schema.nodes.paragraph;
+  const tail = doc.lastChild;
+  return !!saved.lastChild && saved.lastChild.type !== paragraph &&
+    doc.childCount === saved.childCount + 1 && !!tail && tail.eq(paragraph.create()) &&
+    doc.cut(0, doc.content.size - tail.nodeSize).eq(saved);
+}
 function normalizeUrl(value: string) {
   try {
     const href = /^https?:\/\//i.test(value.trim()) ? value.trim() : `https://${value.trim()}`;
@@ -132,11 +148,22 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     const selection = window.getSelection();
     const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
     const editorRoot = editorRootRef.current;
-    if (!range || selection?.isCollapsed || !selection?.toString().trim() || !editorRoot || !editorRoot.contains(range.commonAncestorContainer)) {
+    if (!range || selection?.isCollapsed || !editorRoot?.contains(range.commonAncestorContainer)) {
       hideMenu();
       return;
     }
-    const rect = range.getBoundingClientRect();
+    let rect = range.getBoundingClientRect?.();
+    if (!selection?.toString().trim()) {
+      // A link can remain on spaces, indentation or soft breaks after a
+      // partial unlink. Both mouseup and local jumps need the same actions.
+      const instance = editorRef.current;
+      const selected = instance?.state.selection;
+      if (!instance || !selected || selected.empty ||
+          !(instance.isActive("manualLink") || instance.isActive("documentReference"))) return hideMenu();
+      const marker = instance.view.nodeDOM(selected.from);
+      if (marker instanceof Element) rect = marker.getBoundingClientRect();
+    }
+    if (!rect) return;
     const showBelow = rect.top < 72;
     setMenu({ left: Math.max(18, Math.min(window.innerWidth - 18, rect.left + rect.width / 2)), top: showBelow ? rect.bottom + 10 : rect.top - 10, placement: showBelow ? "below" : "above", visible: true });
   }, [hideMenu]);
@@ -372,7 +399,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     // Rust serialization can reorder JSON keys. Compare normalized ProseMirror
     // nodes to avoid resetting undo/selection on every unchanged cloud poll.
     try {
-      if (incoming && typeof incoming === "object" && editor.state.doc.eq(editor.schema.nodeFromJSON(incoming))) return;
+      if (incoming && typeof incoming === "object" && matchesSavedDoc(editor.state.doc, editor.schema.nodeFromJSON(incoming))) return;
     } catch { /* Let TipTap apply its existing content normalization below. */ }
     if (typeof incoming === "string" && editor.getHTML() === incoming) return;
     const { from, to } = editor.state.selection;
@@ -480,6 +507,38 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
   }, [editor, flagFocusRequest, onFlagFocused]);
   useEffect(() => {
     if (!editor || !searchFocusRequest || handledSearchFocusRef.current === searchFocusRequest.id) return;
+    if ("local" in searchFocusRequest) {
+      handledSearchFocusRef.current = searchFocusRequest.id;
+      const source = searchFocusRequest.local;
+      const doc = editor.state.doc;
+      let located = false;
+      if (source.documentId === documentId && source.content === content) {
+        try {
+          if (matchesSavedDoc(doc, editor.schema.nodeFromJSON(JSON.parse(content)))) {
+            if ("sceneId" in source) {
+              if (sceneIndex(doc).ranges.filter(r => r.scene.id === source.sceneId).length === 1) {
+                located = goToScene(editor, source.sceneId);
+                if (located) editor.commands.scrollIntoView();
+              }
+            } else {
+              const range = referenceRange(doc, source.ref);
+              if (range) {
+                hideMenu();
+                located = editor.chain().focus().setTextSelection(range).scrollIntoView().run();
+                if (located) window.requestAnimationFrame(() => {
+                  if (editor.isDestroyed || editor.state.doc !== doc ||
+                    editor.state.selection.from !== range.from || editor.state.selection.to !== range.to) return;
+                  revealMenu();
+                });
+              }
+            }
+          }
+        } catch { /* Never fall back to the first matching text in a changed document. */ }
+      }
+      onSearchFocused(!located ? "原文已变化或无法唯一定位，请返回检查重新核对。" :
+        "sceneId" in source && !sceneTools ? "已定位场景，请在工作台开启场景工具后编辑视角。" : undefined);
+      return;
+    }
     const keyword = searchFocusRequest.query.trim();
     if (!keyword) { handledSearchFocusRef.current = searchFocusRequest.id; onSearchFocused(); return; }
     let text = "";
@@ -515,7 +574,7 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
     }
     handledSearchFocusRef.current = searchFocusRequest.id;
     onSearchFocused();
-  }, [editor, hideMenu, onSearchFocused, searchFocusRequest]);
+  }, [editor, hideMenu, revealMenu, onSearchFocused, searchFocusRequest, documentId, content, sceneTools]);
   useEffect(() => {
     const marks = reviewThreads?.filter(t=>t.documentId===documentId && t.status==="pending" && t.located && !t.stale);
     if (!editor || editor.isDestroyed || !marks?.length) return;

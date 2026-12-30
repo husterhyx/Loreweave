@@ -3,6 +3,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import RichEditor from "../src/components/RichEditor";
+import { checkLocal } from "../src/lib/reviews";
+import { checkProgress } from "../src/lib/localChecks";
+import { localQueue } from "../src/components/LocalChecks";
 import { markDocumentReferences } from "../src/components/DocumentReference";
 import "../src/styles/branches.css";
 import { SettingHistoryDialog } from "../src/components/SettingCard";
@@ -64,6 +67,193 @@ it("applies incoming cloud content to the open document without generating a loc
   expect(view.container.querySelector(".tiptap")?.textContent).toContain("云端新内容");
   expect(onChange).not.toHaveBeenCalled();
 });
+
+it("locates the requested formatted duplicate, Flag token and scene after blocks without mutating prose", async () => {
+  const mark = { type: "documentReference", attrs: { targetId: "gone" } };
+  const link = { type: "text", text: "旧称", marks: [mark] };
+  const data = JSON.stringify({ type: "doc", content: [
+    { type: "paragraph", content: [link] }, { type: "horizontalRule" }, { type: "paragraph" },
+    { type: "image", attrs: { src: "local.png" } },
+    { type: "blockquote", content: [{ type: "paragraph", content: [
+      { type:"text",text:"前文😀" }, { type:"hardBreak" },
+      { ...link, text:"旧", marks:[mark, { type:"bold" }] }, { ...link, text:"称" },
+      { type: "flagToken", attrs: { targetId: "gone", tokenId: "flag1", title: "旧称" } },
+    ] }] },
+    { type: "paragraph", attrs: { sceneBoundary: { id:"s", title:"场景", stage:"draft", view:"limited", pov:"old" } },
+      content: [{ type:"text",text:"最后" }] },
+  ] });
+  const props = { ...editorProps(), content: data };
+  const ui = render(<RichEditor {...props} />);
+  const editor = ui.container.querySelector<HTMLElement & { editor: import("@tiptap/core").Editor }>(".tiptap")!.editor;
+  editor.view.setProps({ handleScrollToSelection: () => true });
+  const steps = localQueue(checkLocal([{ id:props.documentId, content:data, kind:"body" } as ProjectDocument], []), "all");
+  expect(steps).toHaveLength(4);
+  const jump = (index:number, id:number, content = data) =>
+    ui.rerender(<RichEditor {...props} content={content} searchFocusRequest={{ id, local:steps[index].location }} />);
+  jump(1, 1);
+  const selected = () => editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to);
+  expect(selected()).toBe("旧称");
+  expect(editor.state.selection.$from.depth).toBe(2);
+  jump(2, 2);
+  expect(editor.state.selection.$from.nodeAfter?.attrs.tokenId).toBe("flag1");
+  jump(3, 3);
+  expect(editor.state.selection.$from.parent.textContent).toBe("最后");
+  jump(1, 4, data.replace("前文", "其他"));
+  expect(props.onSearchFocused).toHaveBeenLastCalledWith(expect.stringContaining("原文已变化"));
+  expect(selected()).not.toBe("旧称");
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
+const lastParagraph = { type: "paragraph", content: [{ type: "text", text: "末行" }] };
+it.each([
+  lastParagraph,
+  { ...lastParagraph, type: "heading", attrs: { level: 2 } },
+  { type: "blockquote", content: [lastParagraph] },
+  { type: "bulletList", content: [{ type: "listItem", content: [lastParagraph] }] },
+  { type: "image", attrs: { src: "end.png" } },
+  { type: "horizontalRule" },
+].flatMap(end => [false, true].map(trailing => ({ end, type: end.type, trailing }))))(
+  "locates both checks before a final $type (saved empty paragraph: $trailing)", ({ end, trailing }) => {
+    const content = JSON.stringify({ type: "doc", content: [{
+      type: "paragraph", attrs: { sceneBoundary: { id: "s", stage: "draft", view: "limited", pov: "gone" } },
+      content: [{ type: "text", text: "旧称", marks: [{ type: "manualLink", attrs: { targetId: "lost" } }] }],
+    }, end, ...(trailing ? [{ type: "paragraph" }] : [])] });
+    const { editor, props, ui } = delayedImages({ content });
+    const steps = localQueue(checkLocal([{ id: props.documentId, content, kind: "body" } as ProjectDocument], []), "all");
+    expect(steps).toHaveLength(2);
+    for (const { index, location } of steps) {
+      act(() => { editor.commands.selectAll(); });
+      ui.rerender(<RichEditor {...props} searchFocusRequest={{ id: index + 1, local: location }} />);
+      expect(props.onSearchFocused).toHaveBeenLastCalledWith("sceneId" in location ? expect.stringContaining("已定位场景") : undefined);
+      expect(editor.state.selection.$from.parent.textContent).toBe("旧称");
+      expect(editor.state.selection.empty).toBe("sceneId" in location);
+    }
+    expect(props.onChange).not.toHaveBeenCalled();
+  },
+);
+
+it("refuses local jumps after edits to the document or to an automatically inserted paragraph", () => {
+  const content = JSON.stringify({ type: "doc", content: [
+    { type: "paragraph", content: [{ type: "text", text: "旧称", marks: [{ type: "manualLink", attrs: { targetId: "lost" } }] }] },
+    { type: "horizontalRule" },
+  ] });
+  const { editor, props, ui } = delayedImages({ content });
+  const [step] = localQueue(checkLocal([{ id: props.documentId, content, kind: "body" } as ProjectDocument], []), "all");
+  for (const [i, pos] of [editor.state.doc.content.size - 1, 1].entries()) {
+    act(() => { editor.commands.insertContentAt(pos, "新"); });
+    ui.rerender(<RichEditor {...props} searchFocusRequest={{ id: i + 1, local: step.location }} />);
+    expect(props.onSearchFocused).toHaveBeenLastCalledWith(expect.stringContaining("原文已变化"));
+    act(() => { editor.commands.undo(); });
+  }
+});
+
+it.each(["manualLink", "documentReference"].flatMap(type => [false, true].map(removeText => ({ type, removeText }))))(
+  "continues at the next repeated $type after merging text nodes (delete text: $removeText)", async ({ type, removeText }) => {
+    const port = { type:"text", text:"旧港", marks:[{ type, attrs:{ targetId:"lost" } }] };
+    const content = JSON.stringify({ type:"doc", content:[{ type:"paragraph", content:[
+      { type:"text", text:"傍晚，" }, port, { type:"text", text:"的钟响了。阿甲在" }, port,
+      { type:"text", text:"遇见了他。两人决定暂时离开" }, port, { type:"text", text:"。" },
+    ] }] });
+    const { ui, editor, props } = delayedImages({ content });
+    const queue = (data: string) => localQueue(checkLocal([{
+      id:props.documentId, content:data, kind:"body",
+    } as ProjectDocument], []), "reference");
+    const [first] = queue(content);
+    const bounds = Range.prototype.getBoundingClientRect;
+    Range.prototype.getBoundingClientRect = () => new DOMRect(12, 36, 10, 20);
+    try {
+      ui.rerender(<RichEditor {...props} searchFocusRequest={{ id:1, local:first.location }} />);
+      if (removeText) act(() => { editor.commands.deleteSelection(); });
+      else {
+        const setting = type === "documentReference";
+        fireEvent.click(await screen.findByTitle(setting ? "关联设定或修改此次关联" : "添加链接"));
+        fireEvent.click(screen.getByText(setting ? "解除此次关联" : "移除链接"));
+      }
+      const remaining = queue(JSON.stringify(editor.getJSON()));
+      expect(remaining).toHaveLength(2);
+      const { next, kept } = checkProgress(remaining, first);
+      expect(kept).toBe(false);
+      expect(next).toBe(remaining[0]);
+      ui.rerender(<RichEditor {...props} content={next.location.content} searchFocusRequest={{ id:2, local:next.location }} />);
+      const { from, to } = editor.state.selection;
+      expect(editor.state.doc.textBetween(0, from)).toMatch(/阿甲在$/);
+      expect(editor.state.doc.textBetween(from, to)).toBe("旧港");
+    } finally {
+      Range.prototype.getBoundingClientRect = bounds;
+    }
+  },
+);
+
+it.each(["manualLink", "documentReference"])("repairs a %s spanning a soft break and a leftover break using the toolbar", async type => {
+  const mark = { type, attrs: { targetId: "gone" } };
+  const content = JSON.stringify({ type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "甲", marks: [mark, { type: "bold" }] },
+    { type: "hardBreak", marks: [mark] },
+    { type: "text", text: "乙", marks: [mark] },
+    { type: "text", text: "间隔" },
+    { type: "hardBreak", marks: [mark] },
+    { type: "text", text: "丙" },
+  ] }] });
+  const { editor, props, ui } = delayedImages({ content });
+  const queue = (data: string) => localQueue(checkLocal([{ id: props.documentId, content: data, kind: "body" } as ProjectDocument], []), "reference");
+  const checks = queue(content);
+  expect(checks).toHaveLength(2);
+  expect(checks[0].location.excerpt).toContain("甲↵乙");
+  const setting = type === "documentReference";
+  const orig = Range.prototype.getBoundingClientRect;
+  Range.prototype.getBoundingClientRect = () => new DOMRect(10, 20, 1, 10);
+  try {
+    for (const [index, expected] of ["甲\n乙", "\n"].entries()) {
+      const data = index ? JSON.stringify(editor.getJSON()) : content;
+      const [step] = queue(data);
+      ui.rerender(<RichEditor {...props} content={data} searchFocusRequest={{ id: index + 1, local: step.location }} />);
+      const { from, to } = editor.state.selection;
+      expect(editor.state.doc.textBetween(from, to, "", "\n")).toBe(expected);
+      fireEvent.click(await screen.findByTitle(setting ? "关联设定或修改此次关联" : "添加链接"));
+      fireEvent.click(screen.getByText(setting ? "解除此次关联" : "移除链接"));
+      expect(queue(JSON.stringify(editor.getJSON()))).toHaveLength(1 - index);
+    }
+    expect(editor.state.doc.textBetween(0, editor.state.doc.content.size, "", "\n")).toBe("甲\n乙间隔\n丙");
+    expect(editor.getJSON().content![0].content![0].marks).toContainEqual({ type: "bold" });
+  } finally {
+    Range.prototype.getBoundingClientRect = orig;
+  }
+});
+
+it.each(["manualLink", "documentReference"].flatMap(type =>
+  [" ", "　", "\t", " \n", "\n ", "　\n\t "].map(space => ({ type, space }))))(
+  "removes a whitespace-only $type ($space) without changing the original spacing", async ({ type, space }) => {
+    const marks = [{ type, attrs:{ targetId:"lost" } }];
+    const pieces = space.split(/(\n)/).filter(Boolean).map(text =>
+      text === "\n" ? { type:"hardBreak", marks } : { type:"text", text, marks });
+    const content = JSON.stringify({ type:"doc", content:[{ type:"paragraph", content:[
+      { type:"text", text:"晚安" }, ...pieces, { type:"text", text:"再见" },
+    ] }] });
+    const { ui, editor, props } = delayedImages({ content });
+    const [step] = localQueue(checkLocal([{ id:props.documentId, content, kind:"body" } as ProjectDocument], []), "reference");
+    const before = Range.prototype.getBoundingClientRect;
+    Range.prototype.getBoundingClientRect = () => new DOMRect(12, 36, 10, 20);
+    try {
+      ui.rerender(<RichEditor {...props} searchFocusRequest={{ id:1, local:step.location }}/>);
+      const setting = type === "documentReference";
+      const title = setting ? "关联设定或修改此次关联" : "添加链接";
+      await screen.findByTitle(title);
+      fireEvent.mouseUp(editor.view.dom);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)); });
+      expect(editor.isActive(type)).toBe(true);
+      expect(props.onChange).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTitle(title));
+      fireEvent.click(screen.getByText(setting ? "解除此次关联" : "移除链接"));
+      expect(JSON.stringify(editor.getJSON())).not.toContain("lost");
+      const doc = editor.state.doc;
+      expect(doc.textBetween(0, doc.content.size, "", "\n")).toBe("晚安" + space + "再见");
+      act(() => { editor.commands.undo(); });
+      expect(JSON.stringify(editor.getJSON())).toContain("lost");
+    } finally {
+      Range.prototype.getBoundingClientRect = before;
+    }
+  },
+);
 
 function delayedImages(overrides: Partial<ComponentProps<typeof RichEditor>> = {}) {
   const loads: ((images: projectApi.ImportedImage[]) => void)[] = [];

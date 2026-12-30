@@ -1,11 +1,14 @@
 use super::*;
 
 impl Rule {
+    fn uses_choice(&self) -> bool {
+        self.kind == "choice" || self.items.iter().any(Self::uses_choice)
+    }
     fn contains_own(&self, id: &str) -> bool {
         (self.kind == "event" && self.event_id == id)
             || self.items.iter().any(|r| r.contains_own(id))
     }
-    fn test(&self, run: &Run, view: &Point) -> Status {
+    pub(super) fn test(&self, run: &Run, view: &Point) -> Status {
         let yes = |v| if v { Reached } else { Blocked };
         match self.kind.as_str() {
             "fact" => {
@@ -38,9 +41,15 @@ impl Rule {
                 }
             }
             "event" => view.events.get(&self.event_id).copied().unwrap_or(Unknown),
-            "choice" if run.status.contains_key(&self.node_id) => {
-                run.choice(&self.node_id, &self.option_id)
-            }
+            "choice" => match run.status.get(&self.node_id) {
+                Some(Blocked) => Blocked,
+                Some(Reached) => match view.choice_order.get(&self.node_id) {
+                    Some(Reached) => run.choice(&self.node_id, &self.option_id),
+                    Some(Blocked) => Blocked,
+                    _ => Unknown,
+                },
+                _ => Unknown,
+            },
             "manual" => match self.value.as_str() {
                 "yes" => Reached,
                 "no" => Blocked,
@@ -108,6 +117,7 @@ pub(in crate::mcp_service::events) fn private(b: &Board, r: &Rule) -> bool {
 }
 #[derive(Default)]
 pub(super) struct Point {
+    pub(super) choice_order: BTreeMap<String, Status>,
     pub(super) facts: Vec<Value>,
     pub(super) events: BTreeMap<String, Status>,
     pub(super) time: Value,
@@ -171,6 +181,33 @@ pub(super) fn point(
     }
     Ok(p)
 }
+// The issue queue and positive route checks must evaluate the same instant.
+pub(super) fn assess(
+    c: &Connection,
+    base: &Board,
+    b: &Board,
+    run: &Run,
+    e: &Event,
+    r: &Rule,
+    author: bool,
+) -> Result<(Status, Point)> {
+    let mut p = point(c, b, run, &e.timeline_id, Some(e), "before", author)?;
+    if p.resolved && r.uses_choice() {
+        p.choice_order = run.choices_at_event(&base.branches, &e.id);
+    }
+    let uncertain = b
+        .route_uncertain
+        .iter()
+        .filter_map(|id| base.get(id))
+        .any(|event| event.changes.iter().any(|f| r.related(&f.id)));
+    let state = if !p.resolved || uncertain {
+        Unknown
+    } else {
+        r.test(run, &p)
+    };
+    Ok((state, p))
+}
+
 pub(super) fn requirement(
     c: &Connection,
     base: &Board,
@@ -185,17 +222,7 @@ pub(super) fn requirement(
     if !author && private(base, r) {
         return Ok(None);
     }
-    let p = point(c, b, run, &e.timeline_id, Some(e), "before", author)?;
-    let uncertain = b
-        .route_uncertain
-        .iter()
-        .filter_map(|id| base.get(id))
-        .any(|event| event.changes.iter().any(|f| r.related(&f.id)));
-    let state = if !p.resolved || uncertain {
-        Unknown
-    } else {
-        r.test(run, &p)
-    };
+    let (state, p) = assess(c, base, b, run, e, r, author)?;
     if state == Reached {
         return Ok(None);
     }

@@ -60,7 +60,8 @@ const cached = new WeakMap<ProjectDocument, SceneRange[]>();
 export function chapterScenes(doc: ProjectDocument) {
   let ranges = cached.get(doc);
   if (!ranges) {
-    ranges = !/"sceneBoundary"\s*:\s*\{/.test(doc.content)
+    // Imported JSON can escape a field name as well as its value.
+    ranges = !/"sceneBoundary"\s*:\s*\{|\\u[0-9a-fA-F]{4}/.test(doc.content)
       ? []
       : sceneRanges((manuscript(doc.content).content ?? []).map((n) => n.attrs?.sceneBoundary));
     cached.set(doc, ranges);

@@ -43,6 +43,57 @@ pub(super) struct Run {
     pub(super) unanswered: usize,
 }
 impl Run {
+    pub(super) fn event_nodes<'a>(
+        &'a self,
+        story: &'a Story,
+        event: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        story
+            .nodes
+            .iter()
+            .filter(move |n| n.event_id == event && self.status.get(&n.id) == Some(&Reached))
+            .map(|n| n.id.as_str())
+    }
+
+    // Only active story links establish order. The graph's evaluation order
+    // also sorts independent subplots and must not be used as story time.
+    // Reached = already available, Blocked = later, absent = order unknown.
+    pub(super) fn choices_at_event(&self, story: &Story, event: &str) -> BTreeMap<String, Status> {
+        let mut parents = BTreeMap::<&str, Vec<&str>>::new();
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for edge in &story.links {
+            if self.status.get(&edge.to) == Some(&Reached) && self.link(edge) == Reached {
+                parents.entry(&edge.to).or_default().push(&edge.from);
+                children.entry(&edge.from).or_default().push(&edge.to);
+            }
+        }
+        let mut result: Option<BTreeMap<String, Status>> = None;
+        for node in self.event_nodes(story, event) {
+            let mut order = BTreeMap::new();
+            for (links, status) in [(&parents, Reached), (&children, Blocked)] {
+                let mut stack = vec![node];
+                while let Some(id) = stack.pop() {
+                    for &next in links.get(id).into_iter().flatten() {
+                        if order.insert(next.to_owned(), status).is_none() {
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+            // If more than one occurrence is reachable, only keep positions
+            // that are on the same side of every occurrence.
+            if let Some(common) = &mut result {
+                common.retain(|id, status| order.get(id) == Some(status));
+                if common.is_empty() {
+                    break;
+                }
+            } else {
+                result = Some(order);
+            }
+        }
+        result.unwrap_or_default()
+    }
+
     // Blocked endings belong to other paths. An unresolved ending on this
     // path cannot establish that the reader reached the end of the story.
     pub(super) fn unresolved_endings<'a>(

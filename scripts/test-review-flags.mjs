@@ -1,5 +1,91 @@
 import assert from "node:assert/strict";
 
+export async function testCreativeChecks(page, photo) {
+  await page.goto("http://127.0.0.1/?creative");
+  const button = name => page.getByRole("button", {name, exact:true});
+  const impact = page.getByLabel("设定修改影响");
+  const holdTimeline = () => page.evaluate(() => { window.delayImpact = true; });
+  async function checkLoading(button) {
+    await impact.getByText(/正在核对事件/).waitFor();
+    assert.ok(await button.isDisabled());
+    await page.evaluate(() => { window.resumeImpact(); delete window.resumeImpact; });
+    await impact.getByText("事件与候选 · 1").waitFor();
+    assert.ok(await button.isEnabled());
+  }
+  await page.locator(".sidebar .document-item").filter({hasText:"守夜人"}).first().click();
+  await page.locator(".lw-summary button").filter({hasText:"编辑资料"}).click();
+  await holdTimeline();
+  await page.getByLabel(/^主类型/).selectOption("place");
+  await checkLoading(button("保存设定"));
+  await impact.getByText("事件与候选 · 1").click();
+  await impact.getByText("取钥匙").waitFor();
+  await impact.getByText("相关场景 · 1").click();
+  await impact.getByText(/抵达旅店 · 来客/).waitFor();
+  await impact.getByText(/1 处引用将保留关联/).waitFor();
+  await photo("setting-impact");
+  await page.getByLabel(/^主类型/).selectOption("character");
+  assert.equal(await impact.count(), 0);
+  await page.locator(".lw-profile-dialog").getByRole("button",{name:"×",exact:true}).click();
+  await holdTimeline();
+  await page.locator(".document-actions button").click();
+  await checkLoading(page.locator(".delete-dialog-actions .danger-action"));
+  await impact.getByText(/1 处引用将解除关联/).waitFor();
+  await impact.getByText("引用文档 · 1").click();
+  await impact.getByText(/设定关联 · .*守夜人/).waitFor();
+  await photo("setting-delete");
+  await page.evaluate(() => {
+    const doc = window.docs[0];
+    const body = JSON.parse(doc.content);
+    body.content.push({type:"paragraph",content:[
+      {type:"text",text:"再次遇见守夜人",marks:[{type:"manualLink",attrs:{targetId:"d2"}}]},
+    ]});
+    Object.assign(doc,{revision:"2",content:JSON.stringify(body)});
+    window.failImpactDocuments = true;
+    window.mcpChange({payload:{projectId:"p",delta:{documentIds:[doc.id],directories:false,
+      types:false,drafts:false,timeline:false,workbench:false}}});
+  });
+  await impact.getByText(/正文刷新失败/).waitFor();
+  assert.ok(await page.locator(".delete-dialog-actions .danger-action").isDisabled());
+  assert.equal(await impact.getByText(/1 处引用将解除关联/).count(), 0);
+  await page.evaluate(() => {window.failImpactDocuments = false;});
+  await impact.getByRole("button",{name:"重新核对"}).click();
+  await impact.getByText(/2 处引用将解除关联/).waitFor();
+  await impact.getByText("事件与候选 · 1").waitFor();
+  assert.ok(await page.locator(".delete-dialog-actions .danger-action").isEnabled());
+  await button("取消").click();
+  assert.equal(await page.evaluate(() => window.docs[2].setting.base), "character");
+  await page.locator(".review-check-launch").click();
+  await button("路线检查").click();
+  await button("关键剧情").click();
+  await page.getByLabel("关键事件", {exact:true}).selectOption("step0");
+  await page.getByLabel("替代剧情", {exact:true}).selectOption("step1");
+  await page.getByText("核对依据 · 1").click();
+  await page.getByText(/已发生 · 旅程 · 第 8 天/).waitFor();
+  await page.getByText("有缺口 1").waitFor();
+  await photo("key-story");
+  await page.getByLabel("只看缺口和待核对").check();
+  assert.equal(await page.locator(".au-story article").count(),1);
+  await button("结尾与伏笔").click();
+  await button("关键剧情").click();
+  await page.locator(".au-story article").first().waitFor();
+  assert.ok(await page.getByLabel("只看缺口和待核对").isChecked());
+  await page.evaluate(() => {
+    window.failCheckTimeline = true;
+    window.mcpChange({payload:{projectId:"p",timelineOnly:true}});
+  });
+  await page.locator(".au-story").getByText(/时间线刷新失败/).waitFor();
+  assert.equal(await page.locator(".au-story article").count(),0);
+  await page.evaluate(() => {window.failCheckTimeline = false;});
+  await page.getByLabel("重新检查",{exact:true}).click();
+  await page.locator(".au-story article").first().waitFor();
+  assert.ok(await page.getByLabel("只看缺口和待核对").isChecked());
+  assert.equal(await page.locator(".au-story article").count(),1);
+  await page.getByLabel("检查路线").selectOption("stay");
+  await page.getByText("当前筛选下没有缺口或待核对的路线。").waitFor();
+  await page.getByLabel("关闭审阅中心").click();
+  console.log("Delayed setting previews, failed document and timeline refreshes, retries, alternatives, route timing and retained filters passed.");
+}
+
 export async function testLocalChecks(page) {
   await page.goto("http://127.0.0.1/?local");
   const button = name => page.getByRole("button", { name, exact: true });

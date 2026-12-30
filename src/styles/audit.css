@@ -50,6 +50,38 @@
 .audit-root .au-space {
   flex: 1;
 }
+.au-story { padding: 1px 5px 0 1px; }
+.au-story p { margin: 3px 0; color: var(--mc-muted); line-height: 1.65; }
+.au-story .au-story-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 12px;
+  margin: 5px 0;
+}
+.au-story-choices > div { min-width: 0; }
+.au-story-choices > div > span:first-child {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--mc-muted);
+}
+.au-story-choices select { width: 100%; }
+.au-story .au-story-summary {
+  gap: 12px;
+  padding: 4px 0 14px;
+  font-size: 13px;
+}
+.au-story article { gap: 5px; }
+.audit-root .au-story-summary strong { color: var(--mc-ink); }
+.audit-root .au-story article strong:not(.au-warn) { color: var(--mc-accent); }
+.au-story article .au-actions > strong {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.au-story summary { color: var(--mc-accent); cursor: pointer; padding-block: 4px; }
+.au-story .au-node { padding: 7px 0; line-height: 1.7; }
 .audit-root button.au-outline {
   color: var(--mc-accent);
   border: 1px solid var(--mc-line);

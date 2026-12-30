@@ -358,6 +358,9 @@ export function useStoryTime({
       return history;
     };
   }, [board, chapter, used, primary, settings, editor, routes, activeId]);
+  // A confirmation may wait for another write. Guard the snapshot the author
+  // actually saw even when a newer request has started but has yet to render.
+  const displayedRequest = seq.current;
   return {
     attach,
     scenes,
@@ -393,6 +396,7 @@ export function useStoryTime({
     hover,
     openRelations,
     timelineStatus,
+    timelineCurrent: () => timelineStatus !== "loading" && displayedRequest === seq.current,
     refresh,
     applyPreferences,
     preferences: data?.id === projectId ? data?.preferences : undefined,

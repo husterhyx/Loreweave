@@ -99,6 +99,7 @@ it("edits color only for the selected custom type and submits it separately from
   expect(screen.getByLabelText<HTMLInputElement>("紫色（默认）").checked).toBe(true);
   fireEvent.change(screen.getByLabelText(/^新类型名称/), { target: { value: "引航员" } });
   fireEvent.click(screen.getByLabelText("青色"));
+  await waitFor(() => expect(screen.getByText<HTMLButtonElement>("保存设定").disabled).toBe(false));
   fireEvent.click(screen.getByText("保存设定"));
   await waitFor(() => expect(save).toHaveBeenCalledWith({ ...original.setting, base: "item", custom: "引航员" }, "teal"));
 });

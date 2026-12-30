@@ -9,7 +9,8 @@ import {Network as RelationIcon} from "lucide-react";
 import {relationCount, type Request as RelationRequest} from "../lib/relations";
 import {timelineApi,type Board} from "../lib/timeline";
 import SettingCard, { CoverImage } from "../components/SettingCard";
-import SettingForm, { SettingUsage } from "../components/SettingForm";
+import SettingForm from "../components/SettingForm";
+import SettingImpact from "../components/SettingImpact";
 import { settingPreview, type SettingCardData, settingColor, type TypeColor, typeLabel, nameConflict, settingText, type SettingProfile } from "../lib/settings";
 import {useStoryTime,TimeChip,TimePanel} from "../components/StoryTime";
 import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
@@ -35,7 +36,7 @@ import { waitForMcpEditor, type EditorBusyReason } from "../lib/mcp-editor-ready
 import { listen } from "@tauri-apps/api/event";
 import { cloudApi } from "../lib/cloud-api";
 import { type LinkBatch, type RelatedEdit, type SavedDocument, type PlacementChange, settleLocalWrites, localWriteGeneration, hasLocalWrites } from "../lib/project-api";
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type * as React from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { applyPlacementChange, rebaseRecoveryDraft, SaveFailures, SaveQueue, clearDraft, conflictRecords, removeConflictRecord, type ConflictRecord, type ConflictLocation, type ConflictDraft, linkPreview, manualTargetFor, otherDocuments, recoverable, searchIndex, type Draft } from "../lib/workspace";
@@ -333,6 +334,7 @@ export default function App() {
   function setProject(next: Project | null) {
     if (activeProjectId.current !== next?.id) {
       clearExternalRefresh();
+      workspaceLoaded();
       setLinkBatch(null);
       setRecallFocus(undefined);
       profileRequest.current++;
@@ -639,6 +641,14 @@ export default function App() {
   const refreshSequence = useRef(0);
   type RefreshRequest = { projectId?: string; delta?: WorkspaceDelta };
   const pendingRefresh = useRef<RefreshRequest | null>(null);
+  const [workspaceStatus, setWorkspaceStatus] = useState<"ready" | "loading" | "failed">("ready");
+  // Once a notification was missed, an unrelated delta cannot certify the
+  // cached documents. Keep this flag across dialog closes and retry attempts.
+  const workspaceStale = useRef(false);
+  function workspaceLoaded() {
+    workspaceStale.current = false;
+    setWorkspaceStatus("ready");
+  }
   const refreshTimer = useRef<number | undefined>(undefined);
   const loadingDelta = useRef<RefreshRequest | null>(null);
   const externalRefreshRef = useRef<(delta?: WorkspaceDelta) => Promise<void>>(async () => {});
@@ -707,6 +717,8 @@ export default function App() {
   }
   async function refreshExternalChanges(delta?: WorkspaceDelta) {
     if (project?.id !== activeProjectId.current) return;
+    if (workspaceStale.current) delta = undefined;
+    setWorkspaceStatus("loading");
     const prior = pendingRefresh.current;
     pendingRefresh.current = {
       projectId: project?.id,
@@ -749,13 +761,15 @@ export default function App() {
       pendingRefresh.current === atStart &&
       editGeneration === workspaceEditGeneration.current && writeGeneration === localWriteGeneration &&
       !pendingSaveRef.busy && !hasLocalWrites();
+    let readingWorkspace = false;
     try {
       if (source === "cloud") {
         const result = await cloudApi.sync();
         if (result.error) throw new Error(result.error);
         if (!valid()) return;
       }
-      if (job?.delta && project) {
+      readingWorkspace = true;
+      if (job?.delta && project && !workspaceStale.current) {
         const { documentIds } = job.delta;
         const data = await readDelta(project.id, job.delta);
         if (!valid()) return;
@@ -771,6 +785,7 @@ export default function App() {
         if (job.delta.timeline) story.refresh();
         if (job.delta.workbench) void bench.refresh();
         clearExternalRefresh();
+        setWorkspaceStatus("ready");
         setStatus("AI 修改已同步到界面");
         return;
       }
@@ -792,14 +807,17 @@ export default function App() {
       }
       setReferenceRevision(v => v + 1);
       clearExternalRefresh();
-      if (source === "external") {
-        story.refresh();
-        setStatus("AI 修改已同步到界面");
-      }
+      if (source === "external" || workspaceStale.current || atStart) story.refresh();
+      if (source === "external") setStatus(workspaceStale.current ? "工作区资料已重新加载" : "AI 修改已同步到界面");
+      workspaceLoaded();
     } catch (error) {
       if (valid()) {
         if (job) clearExternalRefresh();
-        if (job?.delta) return refreshExternalChanges();
+        if (job?.delta && !workspaceStale.current) return refreshExternalChanges();
+        if (readingWorkspace && project) {
+          workspaceStale.current = true;
+          setWorkspaceStatus("failed");
+        }
         throw error;
       }
     } finally {
@@ -911,6 +929,19 @@ export default function App() {
     navigate:id=>{navigateToDocument(id,{preview:false});pendingScrollRestoreRef.current=null},backup:()=>{if(project)void createAutomaticBackup(project.id)},
     prepare:async()=>{await flushPendingSave();await settleLocalWrites();if(mcpBusyRef.current())throw Error("请先处理草稿或等待同步完成")}
   });
+  const refreshInspection = useCallback(() => {
+    if (workspaceStale.current) {
+      // A successful full read also requests the current timeline.
+      if (!pendingRefresh.current) void externalRefreshRef.current().catch(e => setStatus(String(e)));
+    } else story.refresh();
+  }, [story.refresh]);
+  const impactTimeline = {
+    board:story.board, timelineStatus:story.timelineStatus, timelineCurrent:story.timelineCurrent,
+    workspaceStatus, refresh:refreshInspection,
+  };
+  const checkSettingDeletion = deleteTarget?.kind === "setting" &&
+    (workspaceStatus !== "ready" || deleteTarget.scope === "document" || Object.keys(deleteTarget.revisions).length > 0);
+  const waitingForImpact = checkSettingDeletion && (workspaceStatus !== "ready" || story.timelineStatus === "loading");
   const reviews = useReviews(project?.id, documents, referenceRevision, () => !!mcpBusyRef.current(),readingBodyDocuments,story.board,bench.shown("check")||!!reviewRequest||!!localVisit);
   useEffect(() => { if (!reviews.enabled) setVisit(undefined); }, [reviews.enabled]);
   useEffect(() => { deferVisit(false); }, [reviews.issues]);
@@ -1508,6 +1539,7 @@ export default function App() {
     if (request !== selecting.current) return;
     if (next.id === project?.id && generation !== workspaceEditGeneration.current) return;
     setProject(next);
+    workspaceLoaded();
     openHealth(false);
     setTypeColors(new Map(Object.entries(colors)));
     const items = hydrateProject(rawItems, imageAssets);
@@ -1822,6 +1854,9 @@ export default function App() {
     const edited = () => workspaceEditGeneration.current !== editGeneration || !!pendingSaveRef.latest(projectId, document.id);
     if (!current()) throw Error("项目已切换，请重新打开设定资料");
     if (edited()) throw Error("正文已继续编辑，请保存后重新打开设定资料");
+    if ((document.setting?.base ?? "general") !== setting.base &&
+        (pendingRefresh.current || workspaceStale.current || workspaceDocs !== documentsRef.current))
+      throw Error("资料尚未核对或已变化，请重新核对影响后再次保存。");
     const next = { ...document, title: documentName.trim(), setting };
     const { autoLinks, ...saved } = await projectApi.saveDocument(projectId, next, typeColor);
     if (!current()) return;
@@ -2412,7 +2447,7 @@ export default function App() {
     }
   }
   async function deleteSelection(target: DeleteTarget) {
-    if (!project || deleting || target.projectId !== project.id || !deletionValid) return;
+    if (!project || deleting || waitingForImpact || target.projectId !== project.id || !deletionValid) return;
     const directory = target.scope === "directory";
     const request = selecting.current;
     setDeleting(true);
@@ -2424,6 +2459,11 @@ export default function App() {
       if (pendingSaveRef.busy) throw Error("请等待当前编辑保存完成");
       if (!matchesDeleteTarget(target, documentsRef.current, directories) ||
           (!directory && formContext.current.activeId !== target.id)) return cancelChangedDeletion();
+      if (checkSettingDeletion && (pendingRefresh.current || workspaceStale.current ||
+          workspaceDocs !== documentsRef.current || !story.timelineCurrent())) {
+        setDeleteError("资料正在更新或已变化，请核对最新影响后再次确认。");
+        return;
+      }
       // The database commits reference cleanup, deletion and review pruning
       // together. Never show a partial cleanup, even if the author retries.
       const result = directory
@@ -3625,7 +3665,7 @@ export default function App() {
         <Dialog className="lw-profile-dialog" busy={savingDocumentForm}
           title={dialog==="setting"?"编辑设定":documentKind==="setting"?"新建设定":"新建文档"}
           onClose={()=>{profileRequest.current++;setDialog(null);setNewDocumentDirectoryId(null);setProfileDraft(null)}}>
-          <SettingForm key={project.id} typeColors={typeColors} projectId={project.id} docs={documents}
+          <SettingForm key={project.id} typeColors={typeColors} projectId={project.id} docs={documents} timeline={impactTimeline}
             doc={dialog==="setting" ? profileDraft?.document : undefined}
             onBusyChange={busy => { if (project.id === activeProjectId.current) setSavingDocumentForm(busy); }}
             sources={sources} onImported={asset => {
@@ -3732,6 +3772,8 @@ export default function App() {
       )}
       {reviewRequest?.projectId === project.id && <ReviewCenter key={"review:"+project.id} {...reviewRequest} suspended={memoryRequest?.projectId === project.id} storyBoard={story.board}
         openEvent={eventId=>{setReviewRequest(null);void openTimeline({eventId})}}
+        timelineStatus={workspaceStatus === "failed" ? "workspaceFailed" : workspaceStatus === "loading" ? "loading" : story.timelineStatus}
+        refreshTimeline={refreshInspection}
         previewPath={seed=>{setReviewRequest(null);setBranchView({projectId:project.id,active:true,seed})}}
         routes={story.board?.branches?.routes} model={reviews} documents={documents} activeId={active?.recovery ? null : activeId}
         localSession={reviewRequest.local ? localVisit : undefined} visitLocal={visitLocal} visitError={localMessage}
@@ -3863,12 +3905,12 @@ export default function App() {
               : deleteTarget.kind === "flag" && "这会同时移除所有正文中对应的铺垫与回收标记。"}
             此操作无法撤销。
           </p>
-          {deleteTarget.kind === "setting" && <SettingUsage remove projectId={deleteTarget.projectId}
+          {checkSettingDeletion && <SettingImpact projectId={deleteTarget.projectId} docs={documents} timeline={impactTimeline}
             ids={deleteTarget.scope === "directory" ? Object.keys(deleteTarget.revisions) : [deleteTarget.id]} />}
           {deleteError && <p className="form-error" role="alert">{deleteError}</p>}
           <div className="delete-dialog-actions">
             <button disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button>
-            <button className="danger-action" disabled={deleting} onClick={() => void deleteSelection(deleteTarget)}>
+            <button className="danger-action" disabled={deleting || waitingForImpact} onClick={() => void deleteSelection(deleteTarget)}>
               {deleteTarget.scope === "directory" ? "删除目录及文档" : "删除文档"}
             </button>
           </div>

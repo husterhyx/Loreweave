@@ -12,6 +12,7 @@ export type AuditOpen = {
   focus?: boolean;
 };
 export type AuditLink = (target: AuditOpen) => void;
+export type AuditSourceStatus = "loading" | "ready" | "failed" | "workspaceFailed";
 export type AuditPreview = { choices: Choices; nodeId?: string; routeId?: string };
 export type Issue = {
   issueId: string;

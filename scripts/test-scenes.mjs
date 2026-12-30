@@ -1,7 +1,7 @@
 // Real production UI with deterministic in-memory Tauri responses. Rust tests
 // cover the corresponding block permutation and transaction separately.
 import { chromium } from "playwright-core";
-import { testReviewAndFlags, testLocalChecks } from "./test-review-flags.mjs";
+import { testReviewAndFlags, testLocalChecks, testCreativeChecks } from "./test-review-flags.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { resolve, sep } from "node:path";
@@ -187,6 +187,15 @@ try {
         paragraph("汇合", ["keep", "send"], "00:12"),
       ] });
     }
+    if (location.search === "?creative") {
+      localStorage.clear();
+      docs[2].setting.custom = "";
+      docs[0].content = JSON.stringify({ type:"doc",content:[{
+        type:"paragraph",attrs:{sceneBoundary:{id:"entrance",title:"来客",view:"limited",pov:"d2",stage:"draft"}},
+        content:[{type:"text",text:"守夜人",marks:[{type:"documentReference",attrs:{targetId:"d2"}}]},
+          {type:"text",text:"拿出钥匙。"}],
+      }]});
+    }
     if (location.search === "?local") {
       localStorage.clear();
       const old = { type:"text", text:"旧称", marks:[{ type:"manualLink", attrs:{ targetId:"retired" } }] };
@@ -257,8 +266,10 @@ try {
           case "list_projects":
             return [{ id: "p", name: "雪夜旅店" }];
           case "read_changed_documents":
+            if (window.failImpactDocuments) throw Error("增量暂不可用");
             return structuredClone(docs.filter(d => a.documentIds.includes(d.id)));
           case "list_documents":
+            if (window.failImpactDocuments) throw Error("正文暂不可用");
             return structuredClone(docs);
           case "read_project_document":
             return structuredClone(docs.find(d => d.id === a.documentId));
@@ -347,7 +358,34 @@ try {
             revision++;
             window.preferenceWrites++;
             return window.__TAURI_INTERNALS__.invoke("project_timeline");
+          case "inspect_story": {
+            const q = a.request;
+            const lanes = [
+              { routeId:"stay",status:"alternative",matchedId:"step1",reason:"已经过替代剧情",
+                checks:[{role:"alternative",status:"reached",rule:{kind:"event",eventId:"step1"},
+                  reason:"已发生",time:{timelineId:"main",start:"8"}}] },
+              { routeId:"leave",status:"missing",reason:"未经过关键事件，也没有匹配的替代或放弃记录" },
+            ];
+            return {revision:"1",items:[],incomplete:[],finished:[],lanes:q.inspection === "keyStory" &&
+              q.eventId === "step0" && q.alternativeIds?.[0] === "step1" ? lanes.filter(l => !q.routeId || q.routeId === l.routeId) : []};
+          }
           case "project_timeline":
+            if (location.search === "?creative") {
+              if (window.failCheckTimeline) throw Error("时间线暂不可用");
+              if (window.delayImpact) {
+                window.delayImpact = false;
+                await new Promise(resolve => { window.resumeImpact = resolve; });
+              }
+              const events = ["取钥匙","借备用钥匙","拒绝取钥匙","到店"].map((title,i) => ({
+                title,id:"step"+i,importance:"major",progress:"written",timelineId:"main",start:String(i+1),
+                end:"",duration:"",tags:[],sources:[],relations:[],documentIds:[],memoryIds:[],
+                people:i === 0 ? ["守夜人"] : [],participantIds:i === 0 ? ["d2"] : [],
+              }));
+              return {revision:"1",selected:"",events,views:[],pending:[],clocks:[{id:"main",name:"旅程",mode:"day"}],
+                branches:{groups:[{id:"g",name:"旅店"}],links:[],overrides:[],
+                  nodes:events.map(e=>({id:"node"+e.id,kind:"event",eventId:e.id,groupId:"g",title:e.title})),
+                  routes:[{id:"stay",name:"留宿",choices:{}},{id:"leave",name:"继续赶路",choices:{}}]}};
+            }
             if (location.search === "?local") {
               const base = { timelineId:"main", start:"1", end:"", duration:"", progress:"written",
                 sources:[], tags:[], relations:[], memoryIds:[], documentIds:[] };
@@ -1176,6 +1214,7 @@ try {
     assert.equal(await history.evaluate(el => el.scrollTop), 0);
   }
   await testLocalChecks(page);
+  await testCreativeChecks(page, photo);
   await testReviewAndFlags(page);
   // A remote backfill while reading an old chapter should refresh its marks
   // and let the author undo only that batch from the visible notification.

@@ -369,6 +369,10 @@ html.light-theme [data-type-color] {
 }
 
 .lw-usage {
+  max-height: min(34vh, 300px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  text-align: left;
   font-size: 12px;
   line-height: 1.7;
   padding: 10px;
@@ -377,6 +381,28 @@ html.light-theme [data-type-color] {
   background: var(--lw-tint);
   border-radius: 6px;
 }
+.lw-usage > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lw-usage > header button {
+  color: inherit;
+  background: transparent;
+  border: none;
+  font-size: 12px;
+  padding: 3px 5px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.lw-usage summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.lw-usage ul { padding-left: 18px; margin: 0; }
+.lw-usage li { margin-bottom: 5px; }
+.lw-usage li span, .lw-usage small { display: block; }
+.lw-usage small, .lw-form-scroll .lw-usage small { color: inherit; margin-top: 4px; }
+.lw-usage .lw-impact-warning { color: #f2b985; }
+.light-theme .lw-usage .lw-impact-warning { color: #964615; }
 
 .lw-setting-form .lw-form-scroll input[hidden] {
   display: none;

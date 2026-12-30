@@ -4,6 +4,7 @@ import {
   auditKey,
   type AuditOpen,
   type AuditPreview,
+  type AuditSourceStatus,
   type View,
   initialView,
   inspect,
@@ -26,9 +27,12 @@ import { labels, phaseText, type Phase } from "../lib/relations";
 import { reviewApi, type Board as Reviews } from "../lib/reviews";
 import type { ProjectDocument } from "../lib/project-api";
 import { markers, readPlans, rememberFlagRoute } from "../lib/flagPlans";
+import KeyStoryCheck from "./KeyStoryCheck";
 import "../styles/audit.css";
 
 type Props = {
+  refreshTimeline?: () => void;
+  timelineStatus?: AuditSourceStatus;
   auditRevision?: string;
   remember?: (data: { key: string; result: Inspection }) => void;
   projectId: string;
@@ -66,6 +70,8 @@ const blank = { group: "open", route: "", index: "", scroll: 0 };
 const incompleteLabel = (lane: Lane) =>
   lane.endingUncertain && !lane.readingIncomplete ? "结局条件未定" : "未查完";
 export default function AuditPanel({
+  refreshTimeline,
+  timelineStatus,
   auditRevision,
   remember,
   board: b,
@@ -113,6 +119,7 @@ export default function AuditPanel({
       ? { ...blank, index: target.issueId }
       : !comparing && target.focus
         ? { ...blank, group: "coverage" }
+        : old?.group === "keyStory" ? old
         : { ...blank, ...old, route: s.routes.some((r) => r.id === old?.route) ? old!.route : "" };
   });
   const key = useMemo(
@@ -123,6 +130,8 @@ export default function AuditPanel({
   const [loading, load] = useState(true);
   const [busy, wait] = useState(false);
   const [revision, refresh] = useState(0);
+  const hasStories = queue.group === "keyStory" || !!s.routes.length || b.events.some(e => e.progress !== "discarded" && e.requirement);
+  const keyStory = !comparing && queue.group === "keyStory" && hasStories;
   const [error, fail] = useState("");
   const [message, notify] = useState("");
   const [showRoutes, pick] = useState(false);
@@ -161,6 +170,7 @@ export default function AuditPanel({
     else issueMemory.set(pid, queue);
   }, [pid, view, queue, comparing]);
   useEffect(() => {
+    if (keyStory) return;
     let active = true;
     load(true);
     fail("");
@@ -188,7 +198,7 @@ export default function AuditPanel({
     return () => {
       active = false;
     };
-  }, [key, params, revision, remember]);
+  }, [key, params, revision, remember, keyStory]);
   useEffect(() => {
     if (!loading && scroll.current) {
       scroll.current.scrollLeft = view.left;
@@ -518,9 +528,12 @@ export default function AuditPanel({
       <div className="au-actions">
         {counts.map(([k, t, n]) => (
           <button key={k} aria-pressed={queue.group === k} onClick={() => restrict({ group: k, index: "" })}>
-            {t} {n}
+            {t}{!keyStory && n !== "" && " " + n}
           </button>
         ))}
+        {hasStories && <button aria-pressed={keyStory} onClick={() => restrict({ group:"keyStory", index:"" })}>
+          关键剧情
+        </button>}
         <span className="au-space" />
         {queue.group !== "coverage" && (
           <select
@@ -529,6 +542,7 @@ export default function AuditPanel({
             onChange={(e) => restrict({ route: e.target.value })}
           >
             <option value="">全部路线</option>
+            {queue.route && !s.routes.some(r => r.id === queue.route) && <option value={queue.route} disabled>路线已失效</option>}
             {s.routes.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.name}
@@ -536,21 +550,27 @@ export default function AuditPanel({
             ))}
           </select>
         )}
-        <label>
+        {!keyStory && <label>
           <input type="checkbox" checked={ending} onChange={(e) => checkEnding(e.target.checked)} />
           按当前结尾检查
-        </label>
+        </label>}
         <button
           aria-label="重新检查"
+          disabled={keyStory && timelineStatus === "loading"}
           onClick={() => {
             cache.clear();
+            if (keyStory) refreshTimeline?.();
             refresh((n) => n + 1);
           }}
         >
           <RefreshCw size={15} />
         </button>
       </div>
-      {queue.group === "coverage" ? (
+      {keyStory ? (
+        <KeyStoryCheck projectId={pid} board={b} route={queue.route} scope={key} refresh={revision}
+          timelineStatus={timelineStatus}
+          names={names} preview={preview} compare={eventId => switchTo({ mode:"compare", eventId, focus:true })} />
+      ) : queue.group === "coverage" ? (
         <div className="au-flow" ref={flow}>
           {pathPanel}
         </div>
@@ -1009,18 +1029,18 @@ export default function AuditPanel({
 
   return (
     <div className="audit-root">
-      {error && <div role="alert">{error}</div>}
+      {!keyStory && error && <div role="alert">{error}</div>}
       {message && (
         <button onClick={() => notify("")}>
           {message} <X size={13} />
         </button>
       )}
-      {!!report?.incomplete.length && (
+      {!keyStory && !!report?.incomplete.length && (
         <small className="au-warn">
           部分路线尚未查完，缺少选择或存在未确定条件。未查完的伏笔不会被判为遗漏。
         </small>
       )}
-      {loading && !report ? (
+      {!keyStory && loading && !report ? (
         <p role="status">{comparing ? "正在对照路线…" : "正在检查路线…"}</p>
       ) : comparing ? (
         comparison

@@ -9,6 +9,8 @@ import App from "../src/app/App";
 import { projectApi, type ProjectDocument } from "../src/lib/project-api";
 import { cloudApi } from "../src/lib/cloud-api";
 import { blankSetting } from "../src/lib/settings";
+import { blank, timelineApi, type Board } from "../src/lib/timeline";
+import * as audit from "../src/lib/audit";
 import { recoverable } from "../src/lib/workspace";
 import type { Editor } from "@tiptap/core";
 
@@ -640,6 +642,133 @@ it.each(["reject", "resolve"])("ignores late directory sort %s after switching t
 
 const mcpRefresh = () => act(async () => {
   window.dispatchEvent(new CustomEvent("loreweave-mcp-changed", { detail: { projectId: "p" } }));
+});
+
+it("guards setting deletion until the current workspace timeline is checked, including delta and full reloads", async () => {
+  const doc = manuscript("旅客资料", true);
+  vi.spyOn(projectApi, "listDocuments").mockResolvedValue([doc]);
+  const remove = vi.spyOn(projectApi, "deleteDocument").mockResolvedValue({removedIds:[doc.id],updated:[]});
+  const current: Board = {
+    clocks:[{id:"main",name:"故事时间",mode:"day"}], events:[], pending:[], views:[],
+    direct:false, revision:"1", selected:"",
+  };
+  const changed = (title:string) => ({...current, revision:title,
+    events:[{...blank("main"),id:"train",title,participantIds:[doc.id],people:["旅客"]}]});
+  const load = vi.spyOn(timelineApi,"load").mockResolvedValue(current);
+  await start();
+  const confirm = () => document.querySelector<HTMLButtonElement>(".delete-dialog-actions .danger-action")!;
+  const preview = () => screen.getByLabelText("设定修改影响").textContent;
+  let finish!: (b:Board) => void;
+  load.mockReturnValueOnce(new Promise(resolve => {finish=resolve;}));
+  fireEvent.click(document.querySelector(".document-actions button")!);
+  expect(preview()).toContain("正在核对事件");
+  expect(confirm().disabled).toBe(true);
+  await act(async () => {fireEvent.click(confirm());});
+  expect(remove).not.toHaveBeenCalled();
+  await act(async () => finish(current));
+  expect(preview()).toContain("未找到直接关联");
+  expect(confirm().disabled).toBe(false);
+  const delta = { documentIds:[], directories:false, types:false, drafts:false, timeline:true, workbench:false };
+  load.mockReturnValueOnce(new Promise(resolve => {finish=resolve;}));
+  act(() => {window.dispatchEvent(new CustomEvent("loreweave-mcp-changed",{detail:{projectId:"p",delta}}));});
+  await tickRefresh(120);
+  expect(confirm().disabled).toBe(true);
+  expect(preview()).not.toContain("未找到直接关联");
+  await act(async () => finish(changed("登车")));
+  expect(preview()).toContain("登车");
+  load.mockResolvedValueOnce(changed("离站"));
+  await mcpRefresh();
+  expect(preview()).toContain("离站");
+  expect(preview()).not.toContain("登车");
+  load.mockRejectedValueOnce(Error("busy"));
+  await act(async () => {fireEvent.click(screen.getByText("重新核对"));});
+  expect(preview()).toContain("清单不完整时继续删除");
+  expect(preview()).not.toContain("离站");
+  expect(confirm().disabled).toBe(false);
+  load.mockResolvedValueOnce(changed("回程"));
+  await act(async () => {fireEvent.click(screen.getByText("重新核对"));});
+  expect(preview()).toContain("回程");
+  await act(async () => {fireEvent.click(confirm());});
+  expect(remove).toHaveBeenCalledExactlyOnceWith("p","shared","v1");
+});
+
+it("keeps the setting impact stale after a failed delta and fallback, then reloads both documents and timeline", async () => {
+  const doc = manuscript("旅客资料", true);
+  const body = { ...manuscript("旅客"), id:"chapter", content:JSON.stringify({
+    type:"doc",content:[{type:"paragraph",attrs:{sceneBoundary:{id:"arrival",title:"候车",stage:"draft",view:"limited",pov:"shared"}},
+      content:[{type:"text",text:"旅客",marks:[{type:"documentReference",attrs:{targetId:"shared"}}]}]}],
+  }) };
+  const list = vi.spyOn(projectApi,"listDocuments").mockResolvedValueOnce([doc])
+    .mockRejectedValueOnce(Error("读取工作区失败")).mockRejectedValueOnce(Error("再次失败")).mockResolvedValue([doc,body]);
+  const delta = vi.spyOn(projectApi,"readChangedDocuments").mockRejectedValue(Error("增量失败"));
+  const load = vi.spyOn(timelineApi,"load");
+  const remove = vi.spyOn(projectApi,"deleteDocument").mockResolvedValue({removedIds:["shared"],updated:[]});
+  await start();
+  const confirm = () => document.querySelector<HTMLButtonElement>(".delete-dialog-actions .danger-action")!;
+  const preview = () => screen.getByLabelText("设定修改影响").textContent;
+  const open = () => act(async () => { fireEvent.click(document.querySelector(".document-actions button")!); });
+  await open();
+  expect(preview()).toContain("未找到直接关联");
+  act(() => notifyMcp(["chapter"]));
+  await tickRefresh(160);
+  expect(delta).toHaveBeenCalledWith("p",["chapter"]);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(preview()).toContain("正文刷新失败");
+  expect(preview()).not.toContain("未找到直接关联");
+  expect(confirm().disabled).toBe(true);
+  await act(async () => {fireEvent.click(confirm());});
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(document.querySelector(".delete-dialog-actions button")!);
+  await open();
+  expect(preview()).toContain("正文刷新失败");
+  expect(confirm().disabled).toBe(true);
+  const prior = load.mock.calls.length;
+  await act(async () => {fireEvent.click(screen.getByText("重新核对"));});
+  expect(load.mock.calls.length).toBeGreaterThan(prior);
+  expect(preview()).toContain("1 处引用将解除关联");
+  expect(preview()).toContain("1 个限知场景需核对视角");
+  expect(preview()).not.toContain("正文刷新失败");
+  expect(confirm().disabled).toBe(false);
+  await act(async () => {fireEvent.click(confirm());});
+  expect(remove).toHaveBeenCalledExactlyOnceWith("p","shared","v1");
+});
+
+it("hides stale key story conclusions when the workspace timeline fails and retries with the latest choices", async () => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+  vi.spyOn(projectApi,"listDocuments").mockResolvedValue([manuscript("候车")]);
+  const board = (revision:string):Board => ({
+    clocks:[{id:"main",name:"故事时间",mode:"day"}],pending:[],views:[],direct:false,selected:"",revision,
+    events:[{...blank("main"),title:"登车",id:"ride",start:"1"}],
+    branches:{groups:[{id:"g",name:"车站"}],links:[],overrides:[],nodes:[
+      {id:"way",title:"如何出发",kind:"choice",groupId:"g",options:[{id:"ride",label:"登车"},{id:"walk",label:"步行"}]},
+      {id:"get-on",title:"登车",kind:"event",groupId:"g",eventId:"ride"},
+    ],routes:[{id:"path",name:"出发",choices:{way:revision}}]},
+  });
+  const load = vi.spyOn(timelineApi,"load").mockResolvedValue(board("ride"));
+  let revision = "ride";
+  const inspect = vi.spyOn(audit,"inspect").mockImplementation(async (_,request:any) => ({
+    revision,items:[],finished:[],incomplete:[],lanes:request.inspection !== "keyStory" ? [] :
+      [{routeId:"path",status:revision === "ride" ? "primary" : "missing",reason:revision === "ride" ? "登车已完成" : "步行路线有缺口"}],
+  }));
+  await start();
+  const click = (el:Element) => act(async () => {fireEvent.click(el);});
+  await click(document.querySelector(".review-check-launch")!);
+  await click(screen.getByText("路线检查"));
+  await click(screen.getByText("关键剧情"));
+  await act(async () => {fireEvent.change(screen.getByLabelText("关键事件"),{target:{value:"ride"}});});
+  expect(screen.getByText("登车已完成")).toBeTruthy();
+  revision = "walk";
+  load.mockRejectedValueOnce(Error("offline")).mockResolvedValue(board("walk"));
+  inspect.mockClear();
+  await act(async () => {window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:"p"}));});
+  expect(screen.queryByText("登车已完成")).toBeNull();
+  expect(screen.getByLabelText("关键剧情核对").textContent).toContain("时间线刷新失败");
+  expect(screen.queryByText("预演此路线 ↗")).toBeNull();
+  expect(inspect.mock.calls.filter(([,q]:any)=>q.inspection==="keyStory")).toHaveLength(0);
+  await click(screen.getByLabelText("重新检查"));
+  expect(screen.getByText("步行路线有缺口")).toBeTruthy();
+  expect(screen.getByLabelText("关键剧情核对").textContent).not.toContain("时间线刷新失败");
 });
 
 it.each(["removed", "modified"])("cancels a document deletion when MCP has %s the original", async scenario => {

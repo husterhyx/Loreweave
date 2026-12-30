@@ -1,6 +1,7 @@
 use super::*;
 use engine::Status::{self, Blocked, Pending, Reached, Unknown};
 mod explore;
+mod key_story;
 mod states;
 #[cfg(test)]
 mod tests;
@@ -161,7 +162,8 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
         } else {
             "issues"
         });
-    if !matches!(mode, "compare" | "flags" | "issues" | "coverage") {
+    let key_story = desktop && mode == "keyStory";
+    if !key_story && !matches!(mode, "compare" | "flags" | "issues" | "coverage") {
         return invalid("inspection");
     }
     if a.get("phase").is_some() && a.get("eventId").is_none() && !desktop {
@@ -222,7 +224,7 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
             return invalid("timelineId");
         }
     }
-    let documents = if mode != "coverage" {
+    let documents = if mode != "coverage" && !key_story {
         plans(c, a)?
     } else {
         vec![]
@@ -253,6 +255,15 @@ fn inspect(c: &Connection, b: &Board, a: &Value, desktop: bool) -> Result<Value>
         let incomplete = reading_incomplete || run.incomplete(&b.branches);
         if incomplete {
             partial.insert(rid.clone());
+        }
+        if key_story {
+            let mut projected = b.clone();
+            projected.project(&run, (!rid.is_empty()).then_some(rid.as_str()))?;
+            let mut lane = key_story::check(c, b, &projected, &run, a, incomplete)?;
+            lane["routeId"] = json!(rid);
+            lane["incomplete"] = json!(incomplete);
+            lanes.push(lane);
+            continue;
         }
         let finished = records.contains_key(&format!("finish:{rid}"));
         if finished {

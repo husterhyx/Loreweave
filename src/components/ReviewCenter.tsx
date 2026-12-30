@@ -2,7 +2,7 @@ import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
 import { chapterScenes, routeOf, sceneTitle, singleRoute } from "../lib/scenes";
 import { povProblem } from "../lib/settings";
 import AuditPanel from "./AuditPanel";
-import type { AuditOpen, AuditPreview } from "../lib/audit";
+import type { AuditOpen, AuditPreview, AuditSourceStatus } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
 import { localCategories, LocalGroup, localQueue, type VisitLocation } from "./LocalChecks";
 import { checkProgress, type CheckVisit } from "../lib/localChecks";
@@ -176,6 +176,8 @@ type Props = {
   visitError?: string;
   visitLocal?: VisitLocation;
   storyBoard?: import("../lib/timeline").Board | null;
+  timelineStatus?: AuditSourceStatus;
+  refreshTimeline?: () => void;
   inspection?: AuditOpen;
   openEvent?: (id: string) => void;
   previewPath?: (seed: AuditPreview) => void;
@@ -244,6 +246,8 @@ export default function ReviewCenter({
   visitError,
   visitLocal,
   storyBoard,
+  timelineStatus,
+  refreshTimeline,
   inspection,
   openEvent,
   previewPath,
@@ -1018,6 +1022,8 @@ export default function ReviewCenter({
           remember={model.rememberInspection}
           projectId={projectId}
           board={storyBoard}
+          timelineStatus={timelineStatus}
+          refreshTimeline={refreshTimeline}
           docs={documents}
           ready={ready}
           save={onSaved}

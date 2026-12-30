@@ -15,52 +15,15 @@ import {
   type TypeColor,
   type TypeColors,
 } from "../lib/settings";
-import { timelineApi } from "../lib/timeline";
+import SettingImpact, { type ImpactTimeline } from "./SettingImpact";
 import "../styles/settings.css";
-
-export function SettingUsage({
-  projectId,
-  ids,
-  remove = false,
-}: {
-  projectId: string;
-  ids: string[];
-  remove?: boolean;
-}) {
-  const [count, setCount] = useState<number>();
-  const key = JSON.stringify(ids);
-  useEffect(() => {
-    let active = true;
-    const selected = new Set<string>(JSON.parse(key));
-    void timelineApi
-      .load(projectId)
-      .then((board) => {
-        const related = [...board.events, ...board.pending.map((p) => p.event)].filter(
-          (e) => (e.placeId && selected.has(e.placeId)) || e.participantIds?.some((id) => selected.has(id)),
-        );
-        if (active) setCount(related.length);
-      })
-      .catch(() => {
-        if (active) setCount(-1);
-      });
-    return () => {
-      active = false;
-    };
-  }, [key, projectId]);
-  if (!count) return null;
-  return (
-    <p className="lw-usage" role="status">
-      {count < 0 ? "暂时无法核对时间线关联。" : count + " 条事件或候选使用了该设定。"}
-      {remove ? "删除后" : "变更类型后"}将保留原称谓，需在事件中重新核对关联。
-    </p>
-  );
-}
 
 const noAssets = new Map<string, string>();
 type CoverChoice = BodyImage & { file?: File };
 
 export default function SettingForm({
   projectId,
+  timeline,
   docs,
   typeColors,
   doc,
@@ -76,6 +39,7 @@ export default function SettingForm({
   submitLabel,
 }: {
   projectId: string;
+  timeline?: ImpactTimeline;
   docs: ProjectDocument[];
   typeColors?: TypeColors;
   doc?: ProjectDocument;
@@ -97,6 +61,10 @@ export default function SettingForm({
   const color = pickedColor ?? savedColor;
   const [types, setTypes] = useState<Record<string, BaseType> | null>(null);
   const [busy, setSaving] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const preview = !basic && doc && !doc.recovery && (doc.setting?.base ?? "general") !== p.base;
+  const waiting = preview && (checking || timeline?.timelineStatus === "loading" ||
+    (timeline?.workspaceStatus ?? "ready") !== "ready");
   function setBusy(value: boolean) {
     setSaving(value);
     onBusyChange?.(value);
@@ -170,7 +138,7 @@ export default function SettingForm({
   const attr = (index: number, patch: Partial<SettingProfile["attributes"][number]>) =>
     change({ attributes: p.attributes.map((a, i) => (i === index ? { ...a, ...patch } : a)) });
   async function submit() {
-    if (typeConflict) return;
+    if (typeConflict || waiting) return;
     const clean = {
       ...p,
       summary: p.summary.trim(),
@@ -200,6 +168,7 @@ export default function SettingForm({
         set((current) => ({ ...current, coverAssetId: asset.id }));
         choose(undefined);
       }
+      if (preview && timeline && !timeline.timelineCurrent()) throw Error("资料已更新，请核对最新影响后再次保存。");
       if (clean.custom && color !== savedColor) await save(clean, color);
       else await save(clean);
     } catch (e) {
@@ -328,7 +297,10 @@ export default function SettingForm({
             <small>保存后，当前项目中该类型的所有设定都会使用此颜色。</small>
           </div>
         )}
-        {doc?.setting && !doc.recovery && doc.setting.base !== p.base && <SettingUsage projectId={projectId} ids={[doc.id]} />}
+        {preview && (
+          <SettingImpact projectId={projectId} docs={docs} ids={[doc.id]} next={p.base}
+            timeline={timeline} onChecking={setChecking} />
+        )}
         <label>
           简短介绍 *
           <textarea
@@ -500,7 +472,7 @@ export default function SettingForm({
           {error}
         </p>
       )}
-      <button className="primary-action" type="submit" disabled={busy || typeConflict}>
+      <button className="primary-action" type="submit" disabled={busy || typeConflict || waiting}>
         {busy ? "正在保存…" : submitLabel ?? (doc ? "保存设定" : "创建设定")}
       </button>
     </form>

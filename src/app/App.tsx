@@ -458,11 +458,11 @@ export default function App() {
     if (project) await withSavedProject(() => readProject(project.id));
   }
   useEffect(()=>setBranchView(undefined),[project?.id]);
-  async function openBranches() {
+  async function openBranches(seed?: import("../lib/audit").AuditPreview) {
     if (!project) return;
     await withSavedProject(() => {
       story.refresh();
-      setBranchView({projectId:project.id,active:true});
+      setBranchView({projectId:project.id,active:true,seed});
     });
   }
   const [relationRequest,showRelations]=useState<{projectId:string;request:RelationRequest;board:Board}>()
@@ -3631,7 +3631,9 @@ export default function App() {
       {boardOpen&&<SceneBoard key={"scene-board:"+project.id} docs={documents} chapters={readingBodyDocuments} activeId={activeId} board={story.board}
         plans={bench.plans} error={bench.error} ready={bench.ready} close={()=>openScenes(false)} jump={jumpScene} save={saveScenes}/>}
       {story.dialog}
-      {active?.kind==="body"&&!preview&&<PassageTools editor={story.editor} board={story.board} activeId={active.id} docs={readingBodyDocuments} openBranches={()=>void openBranches()}/>}
+      {active?.kind==="body"&&!preview&&<PassageTools key={project.id + ":" + active.id} editor={story.editor}
+        board={story.board} activeId={active.id} docs={readingBodyDocuments} projectId={project.id} settings={documents}
+        refresh={story.refresh} openBranches={seed=>void openBranches(seed)} openEvent={eventId=>void openTimeline({eventId})}/>}
       {readingProject===project.id&&story.board&&active&&<Suspense fallback={null}>
         <ReadingRoom key={"reader:"+project.id} projectId={project.id} activeId={active.id} board={story.board} docs={documents}
           bodies={readingBodyDocuments} sources={sources} autoPage={previewAutoPaging} resumeTrial={resumeTrial}

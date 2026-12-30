@@ -2,6 +2,7 @@
 //! Never write the projected tree (or its temporary choices) to the document store.
 use super::*;
 use engine::Status::{Blocked, Reached, Unknown};
+pub(super) mod inspect;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,9 +56,32 @@ pub(super) fn scope(attrs: &Value) -> Value {
     }
 }
 
+fn local_scope(n: &Value) -> Option<Value> {
+    n["marks"].as_array()?.iter().find(|m| m["type"] == "storyRoute")
+        .map(|mark| scope(&mark["attrs"]))
+}
+
+fn node_scope(n: &Value, base: &Value) -> Value {
+    local_scope(n).unwrap_or_else(|| {
+        if n["type"] == "doc" || n["attrs"]["storyScope"].is_object() {
+            scope(&n["attrs"])
+        } else {
+            base.clone()
+        }
+    })
+}
+
+fn scene_scope<'a>(child: &'a Value, whole: &'a Value) -> Option<&'a Value> {
+    let boundary = &child["attrs"]["sceneBoundary"];
+    if !boundary.is_object() {
+        return None;
+    }
+    Some(if boundary["storyScope"].is_object() { &boundary["storyScope"] } else { whole })
+}
+
 struct Reader<'a> {
     b: &'a Board,
-    graph: Graph<'a>,
+    graph: &'a Graph<'a>,
     run: Run,
     author: bool,
     trial: bool,
@@ -71,11 +95,47 @@ struct Reader<'a> {
     prior: bool,
     jump: Option<(String, String)>,
     jump_from: String,
+    probe: Option<inspect::Probe<'a>>,
 }
 
 impl Reader<'_> {
     fn stopped(&self) -> bool {
         self.result.prompt.is_some() || self.result.problem.is_some()
+    }
+    // A forward jump can skip whole chapters or only the beginning of one.
+    // Preview, interactive reading and passage checks share these boundaries.
+    fn enter(&mut self, id: &str) -> Option<bool> {
+        if self.stopped() {
+            return None;
+        }
+        let (doc, point) = match &self.jump {
+            Some(dest) => dest,
+            None => return Some(false),
+        };
+        if doc != id {
+            return None;
+        }
+        if point.is_empty() {
+            self.jump = None;
+        }
+        Some(self.jump_from != id)
+    }
+    fn check_destination(&mut self, visible: bool, readable: bool) {
+        if !readable && !self.stopped() {
+            let reason = if visible { "跳转目标没有可读内容" } else { "跳转目标在此路线不可见" };
+            self.result.problem = Some(json!({"documentId":self.jump_from,"message":reason}));
+        }
+    }
+    fn check_forward(&mut self, ids: &BTreeSet<String>) -> bool {
+        if self.jump.as_ref().is_some_and(|(dest, _)| ids.contains(dest)) {
+            self.doc_id = self.jump_from.clone();
+            self.result.problem = Some(
+                json!({"documentId":self.jump_from,"message":"跳转目标位于前文或定位点已失效，暂不支持循环"}),
+            );
+            self.jump = None;
+            return false;
+        }
+        true
     }
     fn warn(&mut self, reason: &str) {
         let text = format!("{} · {}", self.doc_id, reason);
@@ -231,6 +291,9 @@ impl Reader<'_> {
     }
     fn cue(&mut self, attrs: &Value) -> Option<Value> {
         if attrs["kind"] == "point" {
+            if let Some(probe) = &mut self.probe {
+                probe.arrive(&self.doc_id, string_at(attrs, "id"));
+            }
             return None;
         }
         if !self.prior {
@@ -239,6 +302,14 @@ impl Reader<'_> {
         let id = string_at(attrs, "nodeId");
         if !self.resolve(id, "") {
             return None;
+        }
+        let possible_jump = attrs["jumps"].as_object().is_some_and(|j| !j.is_empty());
+        if possible_jump && self.run.status.get(id) != Some(&Blocked)
+            && (self.run.status.get(id) != Some(&Reached) || !self.run.choices.contains_key(id))
+        {
+            if let Some(probe) = &mut self.probe {
+                probe.unresolved_jump(id, &self.doc_id, &attrs["jumps"]);
+            }
         }
         match self.run.status.get(id) {
             Some(Reached) => {}
@@ -264,15 +335,25 @@ impl Reader<'_> {
         };
         let option = n.options.iter().find(|o| &o.id == answer)?;
         // The answer belongs to the question, but each visible cue owns its jump.
-        if let Some(dest) = attrs["jumps"].get(answer.as_str()) {
+        // A later jump cannot change a passage we already visited or skipped.
+        let past = self.probe.as_ref().is_some_and(inspect::Probe::finished);
+        if let Some(dest) = attrs["jumps"].get(answer.as_str()).filter(|_| !past) {
             let doc = string_at(dest, "documentId");
             let point = string_at(dest, "pointId");
             if doc.is_empty() || (doc == self.doc_id && point.is_empty()) {
-                self.problem("不能跳回当前篇开头，请指定后文定位点");
+                let reason = "不能跳回当前篇开头，请指定后文定位点";
+                if self.probe.is_some() {
+                    self.result.problem = Some(json!({"documentId":self.doc_id,"message":reason}));
+                } else {
+                    self.problem(reason);
+                }
                 return None;
             }
             self.jump = Some((doc.to_owned(), point.to_owned()));
             self.jump_from = self.doc_id.clone();
+            if let Some(probe) = self.probe.as_mut() {
+                probe.jumping(id, answer, &self.doc_id, doc, point);
+            }
         }
         Some(
             json!({"type":"text","text":format!("〔{} · {}〕",n.title,option.label),"marks":[{"type":"bold"}]}),
@@ -284,33 +365,18 @@ impl Reader<'_> {
         }
         let kind = string_at(n, "type");
         let attrs = &n["attrs"];
-        let local = n["marks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|m| m["type"] == "storyRoute");
-        let s = if let Some(m) = local {
-            scope(&m["attrs"])
-        } else if kind == "doc" || attrs["storyScope"].is_object() {
-            scope(attrs)
-        } else {
-            base.clone()
-        };
+        let s = node_scope(n, base);
         if let Some(children) = n["content"].as_array() {
             let mut out = vec![];
             let mut inherited = &s;
             for child in children {
-                if self.stopped() {
+                if self.stopped() || (self.jump.is_none()
+                    && self.probe.as_ref().is_some_and(|p| !p.render && p.finished())) {
                     break;
                 }
                 if kind == "doc" {
-                    let boundary = &child["attrs"]["sceneBoundary"];
-                    if boundary.is_object() {
-                        inherited = if boundary["storyScope"].is_object() {
-                            &boundary["storyScope"]
-                        } else {
-                            &s
-                        };
+                    if let Some(scene) = scene_scope(child, &s) {
+                        inherited = scene;
                     }
                 }
                 if let Some(mut v) = self.filter(child, inherited) {
@@ -340,6 +406,9 @@ impl Reader<'_> {
             return None;
         }
         if let Some((doc, point)) = &self.jump {
+            if let Some(probe) = self.probe.as_mut() {
+                probe.skipped(n);
+            }
             if doc != &self.doc_id
                 || kind != "storyCue"
                 || attrs["kind"] != "point"
@@ -348,24 +417,45 @@ impl Reader<'_> {
                 return None;
             }
             self.jump = None;
-            if !self.visible(&s) && !self.stopped() {
+            let visible = self.visible(&s);
+            if let Some(probe) = &mut self.probe {
+                probe.landed(attrs);
+                if visible {
+                    probe.arrive(&self.doc_id, string_at(attrs, "id"));
+                }
+            }
+            if !visible && !self.stopped() {
                 self.result.problem =
                     Some(json!({"documentId":self.jump_from,"message":"跳转定位点在此路线不可见"}));
             }
             return None;
         }
-        if !self.visible(&s) {
+        if kind != "storyCue" && self.probe.as_ref().is_some_and(|p| !p.needs_leaf(&self.doc_id, n)) {
+            return None;
+        }
+        let visible = self.visible(&s);
+        if let Some(probe) = self.probe.as_mut() {
+            probe.visited(&self.doc_id, n, visible);
+        }
+        if !visible {
             if s["kind"] == "pending" && kind == "flagToken" {
                 self.result.uncertain_flags = true;
             }
             return None;
         }
-        if !self.prior {
+        if !self.prior && self.probe.is_none() {
             if kind=="timeAnchor" && attrs["stamp"]["eventId"].is_string(){self.result.anchors.push((attrs["stamp"].clone(),self.result.flags.len(),self.doc_id.clone()));}
             flags::collect(n, &self.doc_id, &mut self.result.flags);
         }
         if kind == "storyCue" {
-            return self.cue(attrs);
+            let cue = self.cue(attrs);
+            if let (Some(probe), Some(text)) = (&mut self.probe, &cue) {
+                probe.readable(&self.doc_id, text);
+            }
+            return cue.filter(|_| self.probe.as_ref().is_none_or(|p| p.render));
+        }
+        if self.probe.as_ref().is_some_and(|p| !p.render) {
+            return None;
         }
         let mut item = n.clone();
         if let Some(ms) = item["marks"].as_array_mut() {
@@ -480,7 +570,7 @@ fn project_collect(
     });
     let mut reader = Reader {
         b,
-        graph,
+        graph: &graph,
         run,
         author,
         trial,
@@ -493,12 +583,12 @@ fn project_collect(
         prior: start.is_some(),
         jump: None,
         jump_from: String::new(),
+        probe: None,
     };
     let mut stmt = c.prepare(CHAPTERS).map_err(err)?;
     let mut rows = stmt.query([]).map_err(err)?;
     let mut found = start.is_none();
     let mut ids = BTreeSet::new();
-    let mut target = None;
     while let Some(row) = rows.next().map_err(err)? {
         let id: String = row.get(0).map_err(err)?;
         ids.insert(id.clone());
@@ -506,18 +596,7 @@ fn project_collect(
             found = true;
             reader.prior = false
         }
-        if reader.stopped() {
-            continue;
-        }
-        if let Some((doc, point)) = &reader.jump {
-            if doc != &id {
-                continue;
-            }
-            if point.is_empty() {
-                reader.jump = None;
-            }
-        }
-        let reached = reader.jump_from != id && target.as_ref() == Some(&id);
+        let Some(reached) = reader.enter(&id) else { continue };
         let saved;
         let doc = if let Some((_, body)) = draft.filter(|(did, _)| *did == id) {
             body
@@ -590,27 +669,14 @@ fn project_collect(
                         text,
                         prior: reader.prior,
                     });
-                } else if text.trim().is_empty() && reached && !reader.stopped() {
-                    reader.result.problem = Some(
-                        json!({"documentId":reader.jump_from,"message":"跳转目标没有可读内容"}),
-                    );
+                } else if reached {
+                    reader.check_destination(true, !text.trim().is_empty());
                 }
-            } else if reached && !reader.stopped() {
-                reader.result.problem =
-                    Some(json!({"documentId":reader.jump_from,"message":"跳转目标在此路线不可见"}));
+            } else if reached {
+                reader.check_destination(false, false);
             }
         }
-        target = reader.jump.as_ref().map(|(id, _)| id.clone());
-        if reader
-            .jump
-            .as_ref()
-            .is_some_and(|(dest, _)| ids.contains(dest))
-        {
-            reader.doc_id = reader.jump_from.clone();
-            reader.result.problem = Some(
-                json!({"documentId":reader.jump_from,"message":"跳转目标位于前文或定位点已失效，暂不支持循环"}),
-            );
-            reader.jump = None;
+        if !reader.check_forward(&ids) {
             break;
         }
     }
@@ -738,6 +804,8 @@ pub(super) fn read(c: &Connection, b: &Board, a: &Value) -> Result<Value> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod passage_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

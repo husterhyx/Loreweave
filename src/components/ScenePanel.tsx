@@ -3,6 +3,7 @@ import { ChevronRight, Eye, EyeOff, Plus, PanelsTopLeft, Pencil } from "lucide-r
 import type { Editor, EditorEvents } from "@tiptap/core";
 import { autoReferenceMeta } from "./DocumentReference";
 import { scopeFromAttrs } from "../lib/branches";
+import { selectedContent } from "../lib/routeCheck";
 import type { Node } from "@tiptap/pm/model";
 import type { ProjectDocument } from "../lib/project-api";
 import {
@@ -347,7 +348,7 @@ export function ScenePanel(props: PanelProps) {
     expand(true);
   }, [recall, waiting, consumed, editor, board, props.preview]);
   if (!editor || !state) return null;
-  const r = sceneAt(state.doc, state.selection.from);
+  const r = sceneAt(state.doc, selectedContent(state.selection).from);
   const count = sceneIndex(state.doc).ranges.length;
   const hidden = sceneKey.getState(state)?.hidden;
   if (!count && preview) return null;

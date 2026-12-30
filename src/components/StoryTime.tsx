@@ -1,4 +1,5 @@
 import { timeKeyAt, useBodyRoutes } from "./RouteScope";
+import { selectedContent } from "../lib/routeCheck";
 import { cardState } from "../lib/relations";
 import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
 import { Clock3, Eye, EyeOff, Plus, ArrowUpRight, X } from "lucide-react";
@@ -219,7 +220,7 @@ export function useStoryTime({
   }, [activeId, projectId]);
   const position = useSyncExternalStore(subscribe, () => {
     if (!chapter || !editor || editor.isDestroyed) return chapter?.points.length ?? 0;
-    const pos = editor.state.selection.from;
+    const pos = selectedContent(editor.state.selection).from;
     // The start of a paragraph can sit immediately before its inline marker.
     const atMarker = editor.state.doc.nodeAt(pos)?.type.name === "timeAnchor";
     return timeIndex(chapter, atMarker ? pos + 1 : pos);

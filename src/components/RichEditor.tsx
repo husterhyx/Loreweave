@@ -7,6 +7,7 @@ import {serializeEditor} from "../lib/workspace";
 import { FlagHoverCard, flagMarker, useFlagLookup, type FlagBook, type FlagContext } from "./FlagHoverCard";
 import {FlagPlan,flagClipboard,markers,planUsageKey,planUsagePlugin} from "../lib/flagPlans";
 import {StoryRoute} from "./RouteScope";
+import { hasRouteStructure } from "../lib/branches";
 import { routeLabelKey, routeLabelPlugin } from "./routeLabels";
 import {StoryCue, openPassage} from "./PassageTools";
 import {TimeAnchor} from "./TimeAnchor";
@@ -656,6 +657,9 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
         hideMenu(); if(selection)onReview(selection);
       }}>评</button>}
       {sceneTools&&<button title="将选中段落设为场景" onMouseDown={keepSelection} onClick={()=>{hideMenu();dispatchScene(editor)}}>场</button>}
+      {story && hasRouteStructure(story.board?.branches) &&
+        <button title="核对所选原文的剧情路线" aria-label="路线核对" onMouseDown={keepSelection}
+          onClick={() => {hideMenu();openPassage(editor,"inspect")}}>路</button>}
       {story&&<button title="为选区设置故事时间" onMouseDown={keepSelection} onClick={()=>{hideMenu();story.open()}}>时</button>}
       {onEvent && <button title="创建或关联时间线事件" onMouseDown={keepSelection} onClick={()=>{
         const {from,to}=editor.state.selection;

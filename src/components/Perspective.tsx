@@ -9,6 +9,7 @@ import { sceneIndex, type SceneRange } from "../lib/scenes";
 import { eventTime, phases, timesAt, validValue, type Times, type Chapter, type Stamp } from "../lib/storyTime";
 import { onLine, schedules, unscheduled, type Board } from "../lib/timeline";
 import { scopeAt } from "./RouteScope";
+import { selectedContent } from "../lib/routeCheck";
 import { recallSpans, routeProblem, selectionProblem, type RecallRequest } from "./recall";
 import SearchSelect, { documentChoice } from "./SearchSelect";
 import type { StoryModel } from "./StoryTime";
@@ -37,7 +38,7 @@ type LaneProps = Props & {
 // A shared chapter carries a merged clock for display. Inspect only an
 // individual projection, including its visible anchors and event changes.
 function Lane({ board, base, person, chapter, moment, recall, editor, range, doc, docs, event, relations }: LaneProps) {
-  const pos = editor.state.selection.from;
+  const pos = selectedContent(editor.state.selection).from;
   const { doc: live } = editor.state;
   const route = board.projectedRoute ?? "";
   const issue = routeProblem(scopeAt(editor), board);
@@ -118,7 +119,8 @@ function Lane({ board, base, person, chapter, moment, recall, editor, range, doc
 export default function Perspective(props: Props) {
   const { story, editor, doc, docs, range, edit, event, source } = props;
   const { board, inspectRoute } = story;
-  const { doc: live, selection: { from, to } } = editor.state;
+  const { doc: live, selection } = editor.state;
+  const { from, to } = selectedContent(selection);
   const scene = range?.scene;
   const [viewer, choose] = useState("");
   const [route, pick] = useState("");

@@ -2,9 +2,11 @@ import { Node, type Editor, type JSONContent } from "@tiptap/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { GitBranch, MapPin, Trash2, X } from "lucide-react";
 import { uid, emptyStory, type Scope } from "../lib/branches";
+import { localRouteAttrs, selectedContent } from "../lib/routeCheck";
 import type { Board } from "../lib/timeline";
 import type { ProjectDocument } from "../lib/project-api";
 import SearchSelect from "./SearchSelect";
+import RouteCheck from "./RouteCheck";
 import "../styles/reading.css";
 
 export type { Scope } from "../lib/branches";
@@ -16,14 +18,18 @@ type Cue = {
   nodeId: string;
   jumps: Record<string, Jump>;
 };
-type Action = "scope" | "change" | Cue["kind"];
-type Request = { action: Action; from: number; to: number; doc: Editor["state"]["doc"]; cue?: Cue };
+type Action = "scope" | "change" | "inspect" | Cue["kind"];
+type Request = { action: Action; from: number; to: number; doc: Editor["state"]["doc"]; cue?: Cue; localFrom?: number };
 type Props = {
   editor?: Editor;
   board?: Board;
   activeId?: string | null;
   docs: ProjectDocument[];
-  openBranches: () => void;
+  projectId?: string;
+  settings?: ProjectDocument[];
+  refresh?: () => void;
+  openEvent?: (id: string) => void;
+  openBranches: (seed?: import("../lib/audit").AuditPreview) => void;
 };
 
 export const StoryCue = Node.create({
@@ -119,9 +125,12 @@ export function openPassage(editor: Editor, action: Action, pos?: number) {
   const from = pos ?? selection.from;
   const cue = action === "change" ? doc.nodeAt(from) : undefined;
   if (action === "change" && cue?.type.name !== "storyCue") return;
+  // Read the first selected content, keeping the original range for the
+  // selection check and the actual edit (including an AllSelection).
+  const localFrom = action === "scope" ? selectedContent(selection).from : undefined;
   editor.view.dom.dispatchEvent(
     new CustomEvent(requestName, {
-      detail: { action, from, to: cue ? from + 1 : selection.to, doc, cue: cue?.attrs },
+      detail: { action, from, to: cue ? from + 1 : selection.to, doc, cue: cue?.attrs, localFrom },
     }),
   );
 }
@@ -136,6 +145,10 @@ export function PassageTools(props: Props) {
     el.addEventListener(requestName, show);
     return () => el.removeEventListener(requestName, show);
   }, [editor, props.activeId]);
+  if (draft?.action === "inspect" && editor && props.board && props.activeId && props.projectId) {
+    return <RouteCheck {...props} editor={editor} draft={draft} board={props.board} projectId={props.projectId}
+      activeId={props.activeId} close={() => set(undefined)} />;
+  }
   return draft && editor && props.board ? (
     <PassageDialog
       {...props}
@@ -167,15 +180,11 @@ function PassageDialog({
   const story = board.branches ?? emptyStory;
   const [local, setLocal] = useState(from !== to);
   const original = (part: boolean): Scope => {
-    const attrs = part
-      ? doc.nodeAt(from)?.attrs.storyScope
-        ? doc.nodeAt(from)!.attrs
-        : editor.getAttributes("storyRoute")
-      : doc.attrs;
+    const attrs = part ? localRouteAttrs(doc.nodeAt(draft.localFrom ?? from)) : doc.attrs;
     return (
-      attrs.storyScope ?? {
+      attrs?.storyScope ?? {
         kind: "routes",
-        ids: attrs.routeId && attrs.routeId !== "?" ? [attrs.routeId] : [],
+        ids: attrs?.routeId && attrs.routeId !== "?" ? [attrs.routeId] : [],
       }
     );
   };

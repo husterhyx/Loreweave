@@ -3,8 +3,10 @@ import type { Node } from "@tiptap/pm/model";
 import { NodeSelection, Selection, TextSelection } from "@tiptap/pm/state";
 import type { Scope } from "../lib/branches";
 import { sceneAt } from "../lib/scenes";
+import { isScopeItem } from "../lib/routeCheck";
 import { type Board } from "../lib/timeline";
 import { scopeAt } from "./RouteScope";
+import { scopeKey } from "./routeLabels";
 import { textMap } from "./reviewMarks";
 
 export type RecallRequest = {
@@ -53,19 +55,19 @@ export function recallSpans(doc: Node, documentId: string, board: Board) {
 export function selectionProblem(editor: Editor, { from, to }: Span = editor.state.selection) {
   const { doc } = editor.state;
   if (from === to) return;
-  const scene = sceneAt(doc, from)?.scene.id;
-  const scope = JSON.stringify(scopeAt(editor, from));
+  let scene: string | undefined;
+  let scope: string | undefined;
   let problem: string | undefined;
   doc.nodesBetween(from, to, (node, pos) => {
     if (problem) return false;
-    if (pos > from && node.type.name === "timeAnchor") problem = "选区跨过时间锚点";
-    // Block leaves (images and rules) carry their own scope and can start
-    // a scene. No inline child will visit their position for us.
-    if (node.isTextblock || node.isInline || node.isLeaf) {
-      const at = Math.max(from, node.isTextblock ? pos + 1 : pos);
-      if (sceneAt(doc, at)?.scene.id !== scene) problem = "选区跨过场景边界";
-      else if (at < to && JSON.stringify(scopeAt(editor, at)) !== scope) problem = "选区含不同路线";
-    }
+    if (!isScopeItem(node)) return;
+    const at = Math.max(from, node.isTextblock ? pos + 1 : pos);
+    if (scope === undefined) {
+      scene = sceneAt(doc, at)?.scene.id;
+      scope = scopeKey(scopeAt(editor, at));
+    } else if (node.type.name === "timeAnchor") problem = "选区跨过时间锚点";
+    else if (sceneAt(doc, at)?.scene.id !== scene) problem = "选区跨过场景边界";
+    else if (at < to && scopeKey(scopeAt(editor, at)) !== scope) problem = "选区含不同路线";
   });
   return problem;
 }

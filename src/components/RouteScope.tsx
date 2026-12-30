@@ -2,6 +2,7 @@ import { Mark, type Editor } from "@tiptap/core";
 import { useEffect, useMemo, useState } from "react";
 import { hasRouteStructure, previewRoute, type Projection, scopeFromAttrs } from "../lib/branches";
 import { sceneAt, singleRoute } from "../lib/scenes";
+import { localRouteAttrs, passageCursor, selectedContent } from "../lib/routeCheck";
 import { bodyTime, sharedChapter, storyTime, timeScopeKey } from "../lib/storyTime";
 import type { ProjectDocument } from "../lib/project-api";
 import type { Board } from "../lib/timeline";
@@ -51,14 +52,21 @@ export const StoryRoute = Mark.create({
     ];
   },
 });
+function routePosition(editor: Editor, pos?: number) {
+  const { doc, selection } = editor.state;
+  if (pos == null && !selection.empty) return selectedContent(selection).from;
+  const at = Math.max(0, Math.min(pos ?? selection.from, doc.content.size));
+  // Explicit positions can refer to a time anchor or another non-text node.
+  if ((pos == null && selection.empty) || !doc.nodeAt(at)) return passageCursor(doc, at) ?? at;
+  return at;
+}
 export function scopeAt(editor?: Editor, pos?: number): Scope {
   if (!editor || editor.isDestroyed) return { kind: "common" };
-  const { doc, selection } = editor.state;
-  const at=Math.max(0, Math.min(pos ?? selection.from, doc.content.size));
-  const node = doc.nodeAt(at);
-  const mark = node?.marks.find((m) => m.type.name === "storyRoute");
-  if (mark) return scopeFromAttrs(mark.attrs);
-  return node?.attrs.storyScope ?? sceneAt(doc,at)?.scene.storyScope ?? scopeFromAttrs(doc.attrs);
+  const { doc } = editor.state;
+  const at = routePosition(editor, pos);
+  const attrs = localRouteAttrs(doc.nodeAt(at));
+  if (attrs) return scopeFromAttrs(attrs);
+  return sceneAt(doc,at)?.scene.storyScope ?? scopeFromAttrs(doc.attrs);
 }
 export function atRoute(editor?: Editor, pos?: number) {
   return singleRoute(scopeAt(editor, pos));
@@ -89,12 +97,11 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
   )
     return null;
   const { doc, selection } = editor.state;
-  const whole = doc.attrs.routeId ?? "",
-    current = atRoute(editor);
-  const local = editor.getAttributes("storyRoute");
-  const mark = local.routeId;
+  const whole = doc.attrs.routeId ?? "";
+  const local = localRouteAttrs(doc.nodeAt(routePosition(editor)));
+  const mark = local?.routeId;
   const wholeScope: Scope | undefined = doc.attrs.storyScope;
-  const selectedScope: Scope | undefined = local.storyScope ?? doc.nodeAt(selection.from)?.attrs.storyScope;
+  const selectedScope: Scope | undefined = local?.storyScope;
   // The inherit option has no persisted route ID, including in imported projects.
   let inherit = "-";
   while (routes.some((r) => r.id === inherit)) inherit += "-";
@@ -105,14 +112,9 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
       {r.name}
     </option>
   ));
-  const label = (id: string) =>
-    id === "?" ? "待确定" : (routes.find((r) => r.id === id)?.name ?? (id ? "路线已移除" : "通用"));
   return (
     <details className="body-route">
-      <summary>
-        剧情路线 ·{" "}
-        {scopeTitle(selectedScope ?? (mark == null ? sceneAt(doc,selection.from)?.scene.storyScope??wholeScope : undefined), board) || label(current)}
-      </summary>
+      <summary>剧情路线 · {scopeTitle(scopeAt(editor), board)}</summary>
       <label>
         整篇正文
         <select
@@ -154,6 +156,12 @@ export function BodyRoute({ editor, board }: { editor?: Editor; board?: Board })
         <SlidersHorizontal size={14} />
         多条路线、事件与条件
       </button>
+      {hasRouteStructure(board?.branches) && (
+        <button className="passage-more" onClick={() => openPassage(editor, "inspect")}>
+          <GitBranch size={14} />
+          路线核对
+        </button>
+      )}
       <small>选中文字或图片可单独设置。标签标明路线，虚线标出文字范围。</small>
       <div className="passage-insert">
         <button onClick={() => openPassage(editor, "choice")}>

@@ -523,6 +523,16 @@ impl Board {
         Ok((b, Some(info)))
     }
 }
+// Desktop author only. Neither the current editor tree nor the explanations
+// are persisted or published through the MCP reading surface.
+#[tauri::command(async)]
+pub(crate) fn inspect_passage(project_id: String, request: Value) -> Result<Value> {
+    let _guard = crate::cloud_sync::DATA_LOCK.lock();
+    let c = store::open_read_only(&project_id)?;
+    let b = Board::load(&c)?;
+    reading::inspect::compare(&c, &b, &request)
+}
+
 #[tauri::command]
 pub(crate) fn preview_route(project_id: String, request: Value) -> Result<Value> {
     let _guard = crate::cloud_sync::DATA_LOCK.lock();

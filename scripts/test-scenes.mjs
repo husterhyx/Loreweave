@@ -74,6 +74,44 @@ try {
     });
     docs[1].content = JSON.stringify(second);
     const shared = location.search === "?shared";
+    const routeCheck = ["?routecheck", "?selection", "?image-scope"].includes(location.search);
+    const routes = [
+      ["friends", "同行", "both", "stay"], ["alone", "独行", "alone", "stay"],
+      ["heard", "转述", "hear", "stay"], ["open", "未决定", "", "stay"], ["quick", "匆匆赶路", "both", "skip"],
+    ].map(([id, name, go, talk]) => ({id, name, choices: go ? {go, talk} : {talk}}));
+    if (routeCheck) {
+      localStorage.clear();
+      docs[0].title = "重逢";
+      docs[2].title = "旅人";
+      docs[3].title = "钥匙去向";
+      docs[0].content = JSON.stringify({type:"doc", content:[
+        {type:"paragraph", content:[
+          {type:"storyCue", attrs:{id:"explore", kind:"choice", nodeId:"go"}},
+          {type:"storyCue", attrs:{id:"next", kind:"choice", nodeId:"talk", jumps:{skip:{documentId:"d0", pointId:"end"}}}},
+        ]},
+        {type:"paragraph", content:[{type:"text", text:"还记得我们一起走进遗迹吗？",
+          marks:[{type:"storyRoute", attrs:{storyScope:{kind:"event", id:"trip"}}}]}]},
+        {type:"paragraph", content:[{type:"storyCue", attrs:{id:"end", kind:"point", label:"渡口"}},
+          {type:"text", text:"前方就是渡口。"}]},
+      ]});
+    }
+    if (location.search === "?selection") {
+      const local = text => ({type:"paragraph",content:[{type:"hardBreak"},{type:"text",text,
+        marks:[{type:"storyRoute",attrs:{routeId:"friends"}}]},{type:"hardBreak"}]});
+      docs[0].content = JSON.stringify({type:"doc", attrs:{routeId:"quick"}, content:[
+        {type:"paragraph"},
+        {type:"blockquote",attrs:{sceneBoundary:{id:"stay",title:"留宿",view:"limited",pov:"d2",stage:"draft"}},
+          content:[local("旅人点头。")]},
+        {type:"paragraph"},{type:"paragraph"},
+        {type:"bulletList",content:[{type:"listItem",content:[local("她留了下来。")]}]},
+      ]});
+    }
+    if (location.search === "?image-scope") {
+      docs[0].content = JSON.stringify({type:"doc",attrs:{routeId:"quick"},content:[
+        {type:"paragraph"},{type:"image",attrs:{storyScope:{kind:"routes",ids:["friends"]},
+          src:"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}},{type:"paragraph"},
+      ]});
+    }
     const structure = location.search === "?structure";
     const recall = location.search === "?recall";
     const collaboration = { direct: true, directAnchors: true, world: { direct: true, initial: [], secrets: [], types: [], views: [], pending: [] } };
@@ -104,6 +142,16 @@ try {
       })) });
     }
     if (recall) window.advanceRecall = () => { revision++; };
+    let routeDay = "8";
+    if (routeCheck) window.changeRoute = (id, go, day) => {
+      const i = routes.findIndex(r => r.id === id);
+      routes[i] = {...routes[i], choices:{...routes[i].choices, go}};
+      if (day) routeDay = day;
+      revision++;
+      window.mcpChange({payload:{projectId:"p",delta:{documentIds:[],directories:false,
+        types:false,drafts:false,timeline:true,workbench:false}}});
+      return revision;
+    };
     window.previews = 0;
     window.preferenceWrites = 0;
     localStorage.setItem("loreweave.theme-mode", "light");
@@ -202,8 +250,35 @@ try {
             return { profile, entries: [], revision: "1" };
           case "project_workbench":
             return structuredClone({ profile, plans });
+          case "inspect_passage": {
+            const q = a.request;
+            if (!routeCheck || q.documentId !== "d0" || q.revision !== String(revision) || q.first !== 0 || q.last !== 0 ||
+              q.draft.content[1].content[0].marks[0].attrs.storyScope.id !== "trip") throw Error("wrong selection");
+            return {revision:String(revision), scope:{kind:"event",id:"trip"}, source:"local", rows: routes.map(({id, choices}) => {
+              const status = !choices.go ? "unknown" : choices.go === "both" ? "reached" : "blocked";
+              const jump = choices.talk === "skip" ? {nodeId:"talk", optionId:"skip", documentId:"d0", targetId:"d0",
+                pointId:"end", pointLabel:q.draft.content[2].content[0].attrs.label} : null;
+              return {routeId:id, status, jump, reading:jump ? "jump" : {unknown:"unknown", reached:"visible", blocked:"hidden"}[status],
+                evidence:[{kind:"event",eventId:"trip",status}, {kind:"node",nodeId:"together",upstream:status!=="reached",status},
+                  {kind:"choice",nodeId:"go",optionId:"both",active:true,actualId:choices.go,status}]};
+            })};
+          }
           case "preview_route":
             window.previews++;
+            if (routeCheck) {
+              if (a.request.choices) window.routePreview = {...a.request, revision};
+              const {routeId} = a.request;
+              const choices = {...routes.find(r => r.id === routeId)?.choices, ...a.request.choices};
+              const board = await window.__TAURI_INTERNALS__.invoke("project_timeline");
+              const trip = board.events.find(e => e.id === "trip");
+              const override = board.branches.overrides.find(o => o.routeId === routeId);
+              if (override) trip.start = override.start;
+              board.events.sort((a,b) => Number(a.start) - Number(b.start));
+              const together = choices.go === "both" ? "reached" : "blocked";
+              if (together === "blocked") board.events = board.events.filter(e => e !== trip);
+              return {board, run:{choices, status:{go:"reached",talk:"reached",together},
+                events:{trip:together}, order:["go","talk","together"], unanswered:0, reasons:{}}};
+            }
             if (revision > 1) await new Promise(resolve => setTimeout(resolve, 90));
             return {
               board: await window.__TAURI_INTERNALS__.invoke("project_timeline"),
@@ -264,7 +339,17 @@ try {
               if (window.delayRecall) await new Promise(resolve => { window.resumeRecall = resolve; });
             }
             return {
-              branches: structure ? {
+              branches: routeCheck ? {
+                groups: [{id:"g", name:"远行"}], routes:structuredClone(routes), links:[{from:"go",optionId:"both",to:"together"}],
+                overrides:[{routeId:"friends",eventId:"trip",timelineId:"inn",start:routeDay}],
+                nodes: [
+                  {groupId:"g",id:"go",kind:"choice",title:"如何探索",options:[
+                    {id:"both",label:"结伴"},{id:"alone",label:"独自前往"},{id:"hear",label:"听人转述"}]},
+                  {groupId:"g",id:"together",kind:"event",eventId:"trip"},
+                  {groupId:"g",id:"talk",kind:"choice",title:"是否叙旧",options:[
+                    {id:"stay",label:"留下"},{id:"skip",label:"赶路"}]},
+                ],
+              } : structure ? {
                 nodes: [{ id: "join", groupId: "inn", kind: "merge", title: "旅店会合" }],
                 groups: [{ id: "inn", name: "旅店" }], links: [], overrides: [],
                 routes: [{ id: "send", name: "寄信", choices: {} }],
@@ -274,20 +359,25 @@ try {
               } : undefined,
               clocks: [
                 { id: "main", name: "故事时间", mode: "free" },
-                { id: "inn", name: "旅店时间", mode: "free" },
+                { id: "inn", name: "旅店时间", mode: routeCheck ? "day" : "free" },
               ],
               events: [
+                ...(routeCheck ? [{
+                  id:"notice", title:"告知去向", timelineId:"inn", start:"5", end:"", duration:"", progress:"written",
+                  people:[], tags:[], relations:[], sources:[], documentIds:[], memoryIds:[],
+                  changes:[{id:"key",kind:"knowledge",subject:"d2",target:"d3",value:"知情",phase:"after"}],
+                }] : []),
                 ...(recall && revision > 1 ? [{
                   id: "find", title: "捡到信件", timelineId: "inn", start: "傍晚", end:"", duration:"",
                   progress: "written", people: [], tags: [], relations: [], documentIds: [], memoryIds: [],
                   sources: [{role:"recall", documentId:"d1", sourceRevision:"1", excerpt:"门外传来脚步声。", state:"current", position:0}],
                 }] : []),
                 {
-                  id: "knock",
+                  id: routeCheck ? "trip" : "knock",
                   ...(recall ? { changes: [{id:"k",kind:"knowledge",subject:"d2",target:"letter",value:"知情",phase:"during"}] } : {}),
                   timelineId: "inn",
-                  title: "旅客敲门",
-                  start: "深夜",
+                  title: routeCheck ? "共同进入遗迹" : "旅客敲门",
+                  start: routeCheck ? "3" : "深夜",
                   end: "",
                   duration: "",
                   progress: "idea",
@@ -740,6 +830,132 @@ try {
   await checkOrderAnchor("她捡起了地上的信。", "第 2 天");
   await checkOrderAnchor("钟声传遍了长街。", "第 3 天");
   console.log("Inherited sorting, saved warnings, consecutive repairs in the filtered library and both body anchors passed.");
+  // Home and End select a visual line. Keep the labelled quote on one line
+  // after the preceding narrow-window checks, then restore the test viewport.
+  const viewport = page.viewportSize();
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto("http://127.0.0.1/?routecheck");
+  // Wait for the board and its inline decoration before selecting the text.
+  const quoteLine = paragraph.filter({ hasText: "还记得我们一起走进遗迹吗？" });
+  await quoteLine.locator(".route-label").waitFor({state:"attached"});
+  await page.evaluate(() => document.fonts.ready);
+  const quote = quoteLine.locator("[data-story-route]");
+  await quote.click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Shift+Home");
+  await page.waitForFunction(() => window.getSelection()?.toString().trim() === "还记得我们一起走进遗迹吗？");
+  await title("核对所选原文的剧情路线").click();
+  const check = page.getByRole("dialog", {name:"路线核对"});
+  await button("全部路线 5", check).waitFor();
+  assert.equal(await check.locator("blockquote").innerText(), "还记得我们一起走进遗迹吗？");
+  assert.deepEqual(await check.locator(".rc-row summary span:nth-child(3)").allTextContents(),
+    ["可读到","未显示","未显示","待确定","跳过"]);
+  await check.getByText("转述", {exact:true}).click();
+  await check.getByText(/需要「结伴」，实际选择「听人转述」/).waitFor();
+  const inspected = check.locator(".rc-row[open]");
+  assert.equal(await inspected.locator(".rc-evidence").count(), 2);
+  assert.ok(await button("查看节点", inspected).isVisible());
+  assert.ok(await button("查看事件", inspected).isVisible());
+  await check.screenshot({path:resolve(tmpdir(), "loreweave-route-check.png"), animations:"disabled"});
+  await page.setViewportSize({width:530, height:690});
+  assert.ok(await check.locator(".rc-main").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await page.setViewportSize(viewport);
+  await button("跳过 1", check).click();
+  await check.getByText("匆匆赶路").click();
+  await check.locator(".rc-jump").filter({hasText:"跳至《重逢》中的「渡口」"}).waitFor();
+  await button("待确定 1", check).click();
+  assert.equal(await check.locator("summary b").innerText(), "未决定");
+  await page.keyboard.press("Escape");
+  await check.waitFor({state:"detached"});
+  await quote.click();
+  const scopeMenu = page.locator(".body-route");
+  await page.keyboard.press("End");
+  await scopeMenu.locator("summary").filter({hasText:"跟随 · 共同进入遗迹"}).waitFor();
+  if (!(await scopeMenu.evaluate(el => el.open))) await scopeMenu.locator("summary").click();
+  await button("路线核对", scopeMenu).click();
+  await check.getByText("同行", {exact:true}).click();
+  await button("查看事件", inspected).click();
+  await page.locator(".tl-detail h2").filter({hasText:"共同进入遗迹"}).waitFor();
+  await button("关闭时间线").click();
+  await quote.click();
+  if (!(await scopeMenu.evaluate(el => el.open))) await scopeMenu.locator("summary").click();
+  await button("路线核对", scopeMenu).click();
+  await check.getByText("同行", {exact:true}).click();
+  await button("查看节点", inspected).click();
+  const routeDialog = page.getByRole("dialog", {name:"剧情结构"});
+  const routeChoice = routeDialog.getByLabel("切换路线", {exact:true});
+  const learned = routeDialog.getByText(/旅人.*知情.*钥匙去向/);
+  await learned.waitFor();
+  assert.equal(await routeChoice.inputValue(), "friends");
+  await routeDialog.getByText("本路线有独立时间", {exact:true}).waitFor();
+  await routeDialog.getByText(/^8\s*· 0 处原文/).waitFor();
+  await routeDialog.getByText("本路线有独立时间", {exact:true}).click();
+  const dayField = routeDialog.getByLabel("开始", {exact:true});
+  await dayField.fill("12");
+  const unrelated = await page.evaluate(() => window.changeRoute("alone", "hear"));
+  await page.waitForFunction(revision => window.routePreview?.revision === revision, unrelated);
+  await learned.waitFor();
+  assert.ok(await dayField.isVisible());
+  assert.equal(await dayField.inputValue(), "12");
+  await page.evaluate(() => window.changeRoute("friends", "both", "10"));
+  await routeDialog.getByRole("alert").filter({hasText:"10"}).waitFor();
+  assert.equal(await dayField.inputValue(), "12");
+  assert.ok(await button("仅应用于此路线", routeDialog).isDisabled());
+  await button("采用最新时间", routeDialog).click();
+  assert.equal(await dayField.inputValue(), "10");
+  await page.evaluate(() => window.changeRoute("friends", "alone"));
+  await routeDialog.getByText(/^本路线无可用时间/).waitFor();
+  assert.equal(await routeChoice.inputValue(), "friends");
+  assert.equal(await page.evaluate(() => window.routePreview.choices.go), "alone");
+  assert.equal(await learned.count(), 0);
+  assert.equal(await routeDialog.getByText("本路线有独立时间", {exact:true}).count(), 0);
+  await routeChoice.selectOption("quick");
+  await routeDialog.getByText(/^3\s*· 0 处原文/).waitFor();
+  assert.equal(await learned.count(), 0);
+  await title("关闭剧情结构").click();
+  await quote.click();
+  if (!(await scopeMenu.evaluate(el => el.open))) await scopeMenu.locator("summary").click();
+  await button("路线核对", scopeMenu).click();
+  await check.getByText("转述", {exact:true}).click();
+  await check.getByTitle("在剧情结构中查看「如何探索」").filter({visible:true}).click();
+  await page.locator('.br-answer [aria-pressed="true"]').filter({hasText:"听人转述"}).waitFor();
+  assert.equal(await page.getByLabel("切换路线", {exact:true}).inputValue(), "heard");
+  await page.waitForFunction(() => window.routePreview?.routeId === "heard");
+  assert.deepEqual(await page.evaluate(() => window.routePreview.choices), {go:"hear", talk:"stay"});
+  await button("结伴", page.locator(".br-answer").filter({hasText:"如何探索"})).click();
+  assert.equal(await page.getByLabel("切换路线", {exact:true}).inputValue(), "");
+  await page.waitForFunction(() => !window.routePreview?.routeId && window.routePreview?.choices?.go === "both");
+  const changed = await page.evaluate(() => window.changeRoute("heard", "alone"));
+  await page.waitForFunction(revision => window.routePreview?.revision === revision, changed);
+  assert.equal(await routeChoice.inputValue(), "");
+  assert.deepEqual(await page.evaluate(() => window.routePreview.choices), {go:"both",talk:"stay"});
+  await title("关闭剧情结构").click();
+  await quote.waitFor();
+  console.log("Passage inspection from the selection and sidebar, route evidence, jumps and branching preview passed.");
+  await page.goto("http://127.0.0.1/?selection");
+  const firstLine = paragraph.filter({hasText:"旅人点头。"});
+  await firstLine.locator(".route-label").waitFor({state:"attached"});
+  await firstLine.locator("[data-story-route]").click();
+  await page.keyboard.press("Control+a");
+  await page.waitForFunction(() => {
+    const text = window.getSelection()?.toString();
+    return text?.includes("旅人点头。") && text.includes("她留了下来。");
+  });
+  await scopeMenu.locator("summary").filter({hasText:"剧情路线 · 同行"}).waitFor();
+  assert.equal(await scopeMenu.getByLabel("局部剧情路线").inputValue(), "friends");
+  await button("本场资料").click();
+  await page.locator(".sc-pov .sc-lane strong").filter({hasText:"同行"}).waitFor();
+  assert.equal(await page.locator(".sc-pov").getByText(/选区含不同路线/).count(), 0);
+  await page.goto("http://127.0.0.1/?image-scope");
+  await page.locator(".ProseMirror .route-label").waitFor({state:"attached"});
+  await paragraph.first().click();
+  await page.keyboard.press("Control+a");
+  await scopeMenu.locator("summary").filter({hasText:"剧情路线 · 同行"}).waitFor();
+  if (!(await scopeMenu.evaluate(el => el.open))) await scopeMenu.locator("summary").click();
+  await button("多条路线、事件与条件", scopeMenu).click();
+  assert.ok(await page.getByRole("checkbox",{name:"同行"}).isChecked());
+  assert.ok(await button("应用范围").isEnabled());
+  console.log("Route time drafts and concurrent changes, temporary choices, Ctrl+A across soft breaks, quotes, blank lines, lists and image scopes passed.");
   await page.goto("http://127.0.0.1/?shared");
   await page.locator(".project-select").click();
   await page.getByPlaceholder("搜索项目").fill("雪");

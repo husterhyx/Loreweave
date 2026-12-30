@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::VecDeque;
+mod explain;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -381,13 +382,7 @@ impl<'a> Graph<'a> {
                 continue;
             }
             let run = self.run(route.choices.clone(), true);
-            let status = if event {
-                run.events.get(id).copied().unwrap_or(Reached)
-            } else if let Some(o) = option {
-                run.choice(id, o)
-            } else {
-                run.status[id]
-            };
+            let status = self.linked_status(&run, id, event, option);
             match status {
                 Reached => matched.push(&route.id),
                 Blocked => (),
@@ -398,7 +393,7 @@ impl<'a> Graph<'a> {
     }
     // Search only upstream paths. Stop at the last write on each path. A
     // common write after a merge therefore supersedes just that fact.
-    fn fact(&self, run: &Run, node: &str, r: &Rule) -> Status {
+    fn fact_sources(&self, run: &Run, node: &str, r: &Rule) -> Option<Vec<(&world::Change, Option<&str>)>> {
         let mut stack = vec![node];
         let mut seen = BTreeSet::new();
         let mut values = vec![];
@@ -417,7 +412,7 @@ impl<'a> Graph<'a> {
                             .max_by_key(|f| world::phase(&f.phase))
                     })
                 {
-                    values.push(f);
+                    values.push((f, Some(self.nodes[id].event_id.as_str())));
                     continue;
                 }
             }
@@ -425,14 +420,18 @@ impl<'a> Graph<'a> {
                 match run.link(edge) {
                     Reached => stack.push(&edge.from),
                     Blocked => (),
-                    _ => return Unknown,
+                    _ => return None,
                 }
             }
         }
         if values.is_empty() {
-            values.extend(self.b.world.initial.iter().filter(|f| f.id == r.fact_id))
+            values.extend(self.b.world.initial.iter().filter(|f| f.id == r.fact_id).map(|f| (f, None)))
         }
-        let Some(f) = values.first() else {
+        Some(values)
+    }
+    fn fact(&self, run: &Run, node: &str, r: &Rule) -> Status {
+        let Some(values) = self.fact_sources(run, node, r) else { return Unknown };
+        let Some((f, _)) = values.first() else {
             if !facts(self.b).any(|f| f.id == r.fact_id) {
                 return Unknown;
             }
@@ -440,7 +439,7 @@ impl<'a> Graph<'a> {
         };
         if values
             .iter()
-            .any(|v| v.value != f.value || v.ended != f.ended || v.level != f.level)
+            .any(|(v, _)| v.value != f.value || v.ended != f.ended || v.level != f.level)
         {
             return Unknown;
         }

@@ -3,6 +3,7 @@ import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Board } from "../lib/timeline";
 import { scopeFromAttrs } from "../lib/branches";
+import { localRouteAttrs } from "../lib/routeCheck";
 import { scopeDetails, type Scope } from "./PassageTools";
 
 export const routeLabelKey = new PluginKey<DecorationSet>("localRouteLabels");
@@ -10,8 +11,8 @@ export const routeLabelKey = new PluginKey<DecorationSet>("localRouteLabels");
 // Only explicit local scopes start a label. A common passage inside a
 // route-specific chapter is different from a passage inheriting that chapter.
 function localScope(node: Node): Scope | undefined {
-  const mark = node.marks.find((m) => m.type.name === "storyRoute");
-  return mark ? scopeFromAttrs(mark.attrs) : node.attrs.storyScope ?? undefined;
+  const attrs = localRouteAttrs(node);
+  return attrs && scopeFromAttrs(attrs);
 }
 
 export { scopeFromAttrs } from "../lib/branches";
@@ -19,7 +20,7 @@ export { scopeFromAttrs } from "../lib/branches";
 export function scopeKey(scope: Scope) {
   switch (scope.kind) {
     case "routes":
-      return JSON.stringify(["routes", ...scope.ids.slice().sort()]);
+      return JSON.stringify(["routes", ...Array.from(new Set(scope.ids)).sort()]);
     case "node":
       return JSON.stringify(["node", scope.id, scope.optionId]);
     case "event":

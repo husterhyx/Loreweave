@@ -43,6 +43,7 @@ pub fn run() {
             mcp_service::events::project_timeline,
             mcp_service::events::preview_event_times,
             mcp_service::events::branches::preview_route,
+            mcp_service::events::branches::inspect_passage,
             mcp_service::events::branches::audit::inspect_story,
             mcp_service::events::branches::flags::flag_report,
             mcp_service::events::save_timeline,

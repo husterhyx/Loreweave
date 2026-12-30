@@ -169,6 +169,28 @@ function panel(d: ProjectDocument, b: Board, actor = person, recall?: typeof req
   return { edit, ask, relations, consumed, refresh, update: (p: ProjectDocument, board = b,
     status?: StoryModel["timelineStatus"]) => view.rerender(show(p, board, status)) };
 }
+it("matches an entire recall across blank lines when Ctrl+A includes the outer blocks", () => {
+  const local = (s: string) => ({ ...text(s), marks: [{ type: "storyRoute", attrs: { routeId: "a" } }] });
+  const d = body([para([local("旅人点头。")], { ...scene, storyScope: { kind: "routes", ids: ["b"] } }),
+    para([]), para([local("她留了下来。")]), para([])]);
+  const routes = [{ id: "a", name: "留宿", choices: {} }, { id: "b", name: "赶路", choices: {} }];
+  const source = { ...find.sources[0], excerpt: "旅人点头。\n\n她留了下来。" };
+  panel(d, { ...board, branches: { ...branches.emptyStory, routes },
+    events: [{ ...find, sources: [source] }, tell, meet] });
+  act(() => { editor.commands.selectAll(); });
+  expect(editor.state.selection.from).toBe(0);
+  expect(screen.getByText("核对本场锚点")).toBeTruthy();
+  expect(document.querySelector(".sc-pov .sc-lane > strong")?.textContent).toBe("留宿");
+  expect(screen.queryByText(/选区跨过回忆范围|选区含不同路线/)).toBeNull();
+});
+it.each([
+  ["场景边界", para([], { ...scene, id: "s2" })],
+  ["时间锚点", para([anchor("meet")])],
+] as const)("checks a %s between blank paragraphs even on Ctrl+A", (problem, marker) => {
+  open(body([para([text("甲")], scene), para([]), marker, para([]), para([text("乙")])]));
+  editor.commands.selectAll();
+  expect(selectionProblem(editor)).toContain(problem);
+});
 it.each(["image", "horizontalRule"])("blocks an A–B–A recall with a route-specific %s", type => {
   const scope = (id: string) => ({ kind: "routes" as const, ids: [id] });
   const block = { type, attrs: { src: "x", storyScope: scope("b") } };

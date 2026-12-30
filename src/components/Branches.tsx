@@ -36,7 +36,7 @@ import { activeEvents, labels, snapshot, describe } from "../lib/relations";
 import { plainText } from "../lib/reviews";
 import type { ProjectDocument } from "../lib/project-api";
 import BranchCanvas, { symbols } from "./BranchCanvas";
-import { NodeForm, OptionPicker, RouteTime } from "./BranchForms";
+import { NodeForm, OptionPicker, RouteTime, useRouteTimeDrafts } from "./BranchForms";
 import SearchSelect from "./SearchSelect";
 import "../styles/branchStructure.css";
 type Props = {
@@ -80,10 +80,14 @@ export default function Branches({
   const [preview, play] = useState(false);
   const [routeId, choose] = useState("");
   const route = s.routes.find((r) => r.id === routeId);
-  const [choices, answer] = useState<Choices>({});
+  // A named route owns its answers. Never replay an old copy over a newer
+  // board. Only temporary paths need independent editing state.
+  const [temporary, answer] = useState<Choices>({});
+  const choices = route?.choices ?? temporary;
+  const missingRoute = !!routeId && !route;
   const [response, display] = useState<{ projection: Projection; routeId: string; choices: Choices }>();
   const simulation =
-    response?.choices === choices &&
+    !missingRoute && response?.choices === choices &&
     response.routeId === routeId &&
     response.projection.board.revision === data.revision
       ? response.projection
@@ -95,6 +99,8 @@ export default function Branches({
   const [name, rename] = useState("");
   const [busy, wait] = useState(false);
   const [error, fail] = useState("");
+  const [previewError, reportPreview] = useState("");
+  const timeDrafts = useRouteTimeDrafts();
   const [discard, ask] = useState(false);
   const aside = useRef<HTMLElement>(null);
   const isNew = !!draft && !s.nodes.some((n) => n.id === draft.id);
@@ -103,6 +109,8 @@ export default function Branches({
   const title = (n: BranchNode) => events.get(n.eventId ?? "")?.title || n.title;
   const groupName = (id: string) => s.groups.find((g) => g.id === id)?.name;
   const selectedEvent = simulation?.board.events.find((e) => e.id === event?.id);
+  // Shared dates can be different from the named route's projected dates.
+  const displayedEvent = preview ? selectedEvent : event;
   const names = useMemo(() => labels(data, docs), [data, docs]);
   const activeFacts = useMemo(() => {
     if (!simulation || !preview) return;
@@ -135,25 +143,32 @@ export default function Branches({
     refresh(board);
   }, [board]);
   useEffect(() => {
-    if (!preview || !active) return;
+    if (!preview || !active || missingRoute) {
+      reportPreview("");
+      return;
+    }
     let valid = true;
     previewRoute(projectId, routeId, choices)
       .then((result) => {
-        if (valid) {
-          if (result.board.revision === data.revision) display({ projection: result, routeId, choices });
-          else fail("资料已有更新，请重新打开剧情结构。");
+        if (!valid) return;
+        if (result.board.revision !== data.revision) {
+          display(undefined);
+          reportPreview("资料已有更新，请重新打开剧情结构。");
+        } else {
+          display({ projection: result, routeId, choices });
+          reportPreview("");
         }
       })
       .catch((e) => {
         if (valid) {
           display(undefined);
-          fail(String(e));
+          reportPreview(String(e));
         }
       });
     return () => {
       valid = false;
     };
-  }, [projectId, active, preview, data.revision, choices, routeId]);
+  }, [projectId, active, preview, data.revision, choices, routeId, missingRoute]);
   useLayoutEffect(() => {
     if (aside.current) aside.current.scrollTop = 0;
   }, [selected, form, groupId, preview]);
@@ -169,8 +184,8 @@ export default function Branches({
   useEffect(() => {
     if (!seed) return;
     play(true);
-    choose("");
-    answer(seed.choices);
+    choose(seed.routeId ?? "");
+    answer(seed.routeId ? {} : seed.choices);
     searchNode("");
     const n = board.branches?.nodes.find((x) => x.id === seed.nodeId);
     if (n) {
@@ -200,7 +215,7 @@ export default function Branches({
   }
   function openRoute(id: string) {
     choose(id);
-    answer(s.routes.find((r) => r.id === id)?.choices ?? {});
+    answer({});
     fail("");
   }
   async function save(next: Story, then?: () => void, newEventNode?: string) {
@@ -258,14 +273,14 @@ export default function Branches({
       const next = withoutNode(s, node);
       return save(next, () => {
         pick("");
-        const a = { ...choices };
+        const a = { ...temporary };
         delete a[node.id];
         answer(a);
       });
     }
     if (form === "route") {
       const item = { id: uid(), name: name.trim(), choices };
-      return save({ ...s, routes: [...s.routes, item] }, () => choose(item.id));
+      return save({ ...s, routes: [...s.routes, item] }, () => openRoute(item.id));
     }
     if (form === "removeRoute")
       return save(
@@ -587,7 +602,7 @@ export default function Branches({
       {event && (
         <>
           <small>
-            {selectedEvent?.start || event.start || "待安排"} {(selectedEvent ?? event).at} ·{" "}
+            {displayedEvent ? (displayedEvent.start || "待安排") : simulation ? "本路线无可用时间" : "路线时间待核对"} {displayedEvent?.at} ·{" "}
             {event.sources.length} 处原文
           </small>
           {event.description && <p>{event.description}</p>}
@@ -610,13 +625,16 @@ export default function Branches({
               </div>
             );
           })}
-          {route && preview && selectedEvent && (
+          {route && preview && (
             <RouteTime
-              key={route.id + event.id + data.revision}
+              key={JSON.stringify([route.id, event.id])}
               event={event}
               board={data}
               routeId={route.id}
-              save={(overrides) => void save({ ...s, overrides })}
+              drafts={timeDrafts}
+              busy={busy}
+              status={selectedEvent ? "ready" : simulation ? "unavailable" : "pending"}
+              save={(overrides, done) => void save({ ...s, overrides }, done)}
             />
           )}
         </>
@@ -715,13 +733,14 @@ export default function Branches({
               onChange={(e) => openRoute(e.target.value)}
             >
               <option value="">临时路线</option>
+              {missingRoute && <option disabled value={routeId}>原路线已移除，请重新选择</option>}
               {s.routes.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
                 </option>
               ))}
             </select>
-            <button disabled={!!form} className="br-outline" onClick={() => start("route")}>
+            <button disabled={!!form || missingRoute} className="br-outline" onClick={() => start("route")}>
               <Save size={14} />
               另存路线
             </button>
@@ -731,10 +750,10 @@ export default function Branches({
           <X size={18} />
         </button>
       </header>
-      {error && (
+      {(error || previewError) && (
         <div role="alert">
-          {error}
-          <button onClick={() => fail("")}>知道了</button>
+          {error || previewError}
+          <button onClick={() => error ? fail("") : reportPreview("")}>知道了</button>
         </div>
       )}
       <div className="br-work">

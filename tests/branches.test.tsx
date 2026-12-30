@@ -307,6 +307,263 @@ it("preserves view and decisions on the round trip to a shared original", async 
     request: { routeId: undefined, choices: { choice: "leave" } },
   });
 });
+it("keeps the named route's date and knowledge when opening a node, until a choice is edited", async () => {
+  const board = fixture();
+  const choices = { choice: "stay" };
+  board.branches!.routes.push({id:"late", name:"延迟留宿", choices});
+  board.branches!.overrides = [{routeId:"late", eventId:"storm", timelineId:"main", start:"8"}];
+  const notice = { ...blank("main"), id:"notice", title:"告知去向", start:"5", changes:[
+    {id:"key", kind:"knowledge" as const, subject:"guest", target:"clue", value:"知情"},
+  ]};
+  board.events.push(notice);
+  const docs = [...props.docs, {id:"guest", title:"旅人"}, {id:"clue", title:"钥匙去向"}] as ProjectDocument[];
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    const { routeId, choices } = args!.request as any;
+    const late = routeId === "late";
+    const storm = {...board.events[0], start: late ? "8" : "3"};
+    return {
+      board: {...board, events: late ? [notice, storm] : [storm, notice]},
+      run: {status: {choice:"reached", snow:"reached"}, order:["choice","snow"], choices,
+        events:{storm:"reached"}, unanswered:0, reasons:{}},
+    };
+  });
+  const view = (routeId?: string) => <Branches {...props} board={board} docs={docs} seed={{nodeId:"snow", routeId, choices}} />;
+  const {rerender} = render(view("late"));
+  expect(await screen.findByText(/旅人.*知情.*钥匙去向/)).toBeTruthy();
+  expect((screen.getByLabelText("切换路线") as HTMLSelectElement).value).toBe("late");
+  expect(invoke).toHaveBeenLastCalledWith("preview_route", {projectId:"p",request:{routeId:"late",choices}});
+  expect(screen.getByText("本路线有独立时间")).toBeTruthy();
+  expect(screen.getByText(/^8\s*· 1 处原文/)).toBeTruthy();
+  rerender(view("a"));
+  expect(await screen.findByText(/^3\s*· 1 处原文/)).toBeTruthy();
+  expect(screen.queryByText(/旅人.*知情/)).toBeNull();
+  expect(screen.getByText("此时暂无动态资料。")).toBeTruthy();
+  rerender(view("late"));
+  await screen.findByText("本路线有独立时间");
+  fireEvent.click(within(document.querySelector("aside")!).getByRole("button", {name:"拒绝"}));
+  expect((screen.getByLabelText("切换路线") as HTMLSelectElement).value).toBe("");
+  expect(invoke).toHaveBeenLastCalledWith("preview_route", {projectId:"p",request:{routeId:undefined,choices:{choice:"leave"}}});
+  rerender(view());
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("preview_route", {projectId:"p",request:{routeId:undefined,choices}}));
+});
+it("uses refreshed named choices for projecting facts and preserves subsequent temporary edits", async () => {
+  const seed = {nodeId:"snow", routeId:"late", choices:{choice:"stay"}};
+  function version(revision:string, choice:string) {
+    const b = fixture();
+    b.revision = revision;
+    b.branches!.routes.push({id:"late",name:"延迟留宿",choices:{choice}});
+    b.branches!.overrides = [{routeId:"late",eventId:"storm",timelineId:"main",start:"8"}];
+    return b;
+  }
+  let board = version("r1", "stay");
+  const docs = [...props.docs, {id:"guest", title:"旅人"}, {id:"key",title:"钥匙去向"}] as ProjectDocument[];
+  const page = () => <Branches {...props} board={board} docs={docs} seed={seed} />;
+  const choiceButton = (label:string) => within(document.querySelector("aside")!).getByRole("button", {name:label});
+  const route = () => (screen.getByLabelText("切换路线") as HTMLSelectElement).value;
+  const requests: {revision:string; routeId?:string; choice:string}[] = [];
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    const {routeId, choices} = args!.request as any;
+    const saved = board.branches!.routes.find(r => r.id === routeId)?.choices;
+    const effective = {...saved, ...choices};
+    requests.push({revision:board.revision, routeId, choice:effective.choice});
+    const reached = effective.choice === "stay";
+    const storm = {...board.events[0], start:routeId ? "8" : "3"};
+    const notice = {...blank("main"), id:"tell", title:"告知去向",start:"5",changes:[
+      {id:"clue",kind:"knowledge",subject:"guest",target:"key",value:"知情"},
+    ]};
+    return {board:{...board, events:!reached ? [notice] : routeId ? [notice,storm] : [storm,notice]},
+      run:{status:{choice:"reached",snow:reached?"reached":"blocked"}, reasons:{}, events:{},
+        order:["choice"],choices:effective,unanswered:0}};
+  });
+  const {rerender} = render(page());
+  await screen.findByText(/旅人.*知情.*钥匙去向/);
+  board = version("r2","leave");
+  rerender(page());
+  await waitFor(() => expect(requests.at(-1)).toEqual({revision:"r2",routeId:"late",choice:"leave"}));
+  expect(requests.filter(r => r.revision === "r2")).toHaveLength(1);
+  expect(route()).toBe("late");
+  expect(choiceButton("拒绝").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByText(/旅人.*知情/)).toBeNull();
+  expect(screen.queryByText("本路线有独立时间")).toBeNull();
+  expect(document.querySelector(".br-event")?.getAttribute("data-status")).toBe("blocked");
+  fireEvent.click(choiceButton("收留"));
+  expect(route()).toBe("");
+  board = version("r3","leave");
+  rerender(page());
+  await waitFor(() => expect(requests.at(-1)).toEqual({revision:"r3",routeId:undefined,choice:"stay"}));
+  expect(route()).toBe("");
+  expect(choiceButton("收留").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByText(/旅人.*知情/)).toBeNull();
+});
+it("drops a removed named route and ignores its late preview until another route is chosen", async () => {
+  const seed = {nodeId:"snow",routeId:"a",choices:{choice:"stay"}};
+  const initial = fixture();
+  const updated = fixture();
+  updated.revision = "updated";
+  updated.branches!.routes = updated.branches!.routes.filter(r => r.id !== "a");
+  let finish!: () => void;
+  vi.mocked(invoke).mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({board:initial, run:{choices:seed.choices, status:{snow:"reached"}, reasons:{}}});
+  }));
+  const page = (board:Board) => <Branches {...props} board={board} seed={seed} />;
+  const {rerender} = render(page(initial));
+  await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  rerender(page(updated));
+  const select = screen.getByLabelText("切换路线") as HTMLSelectElement;
+  expect(select.selectedOptions[0].textContent).toContain("原路线已移除");
+  await act(async () => { finish(); });
+  expect(invoke).toHaveBeenCalledOnce();
+  expect(screen.queryByText(/^3\s*· 1 处原文/)).toBeNull();
+  expect((screen.getByText("另存路线") as HTMLButtonElement).disabled).toBe(true);
+  vi.mocked(invoke).mockResolvedValueOnce({board:{...updated,events:[]},
+    run:{status:{choice:"reached",snow:"blocked"}, reasons:{},order:["choice"],choices:{choice:"leave"}}});
+  fireEvent.change(select, {target:{value:"b"}});
+  await screen.findByText(/本路线无可用时间/);
+  expect(invoke).toHaveBeenLastCalledWith("preview_route", {projectId:"p",request:{routeId:"b",choices:{choice:"leave"}}});
+});
+function timePreview() {
+  const seed = {nodeId:"snow", routeId:"a", choices:{choice:"stay"}};
+  let board = fixture();
+  board.clocks.push({id:"second", name:"第二条", mode:"day"});
+  board.events[0].schedules = ["main", "second"].map((timelineId, i) =>
+    ({timelineId, start:i ? "5" : "3", end:"", duration:""}));
+  board.events.push({...blank("main"), id:"other", title:"无关事件", start:"6"});
+  board.branches!.overrides = [{routeId:"a",eventId:"storm",timelineId:"main",start:"8",at:"09:30"}];
+  const page = () => <Branches {...props} board={board} seed={seed} />;
+  const run = {status:{choice:"reached",snow:"reached"}, reasons:{}, order:["choice","snow"],
+    choices:seed.choices, events:{storm:"reached"}, unanswered:0};
+  vi.mocked(invoke).mockImplementation(async () => ({board, run}));
+  const save = vi.spyOn(timelineApi, "save").mockImplementation(async (_project, _revision, action) => {
+    board = {...board, revision:board.revision+"s", branches:action.story as Story};
+    return board;
+  });
+  const {rerender} = render(page());
+  function update(revision:string, change?:(b:Board) => void) {
+    board = {...structuredClone(board), revision};
+    change?.(board);
+    rerender(page());
+  }
+  const start = () => screen.getByLabelText("开始") as HTMLInputElement;
+  const apply = () => screen.getByText("仅应用于此路线") as HTMLButtonElement;
+  async function typeDay(day:string) {
+    const details = (await screen.findByText("本路线有独立时间")).closest("details")!;
+    details.open = true;
+    fireEvent.change(start(), {target:{value:day}});
+    return details;
+  }
+  return {update, start, apply, typeDay, save, projection:() => ({board, run})};
+}
+it("keeps the open time draft through equivalent and unrelated refreshes and saves on the latest board", async () => {
+  const {update, start, apply, typeDay, save} = timePreview();
+  const details = await typeDay("12");
+  const field = start();
+  fireEvent.change(screen.getByLabelText("时刻"), {target:{value:"11:20"}});
+  fireEvent.change(screen.getByLabelText("结束（可选）"), {target:{value:"14"}});
+  update("rev");
+  await screen.findByText("本路线有独立时间");
+  expect(start().value).toBe("12");
+  update("r2", b => {
+    b.events[1].title = "另一事件更名";
+    b.branches!.overrides.push({routeId:"b",eventId:"storm",timelineId:"main",start:"16"});
+  });
+  await waitFor(() => expect(apply().disabled).toBe(false));
+  expect(start()).toBe(field);
+  expect(details.open).toBe(true);
+  expect(start().value).toBe("12");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(apply());
+  await waitFor(() => expect(props.saved).toHaveBeenCalledOnce());
+  const [, revision, action] = save.mock.calls[0];
+  expect(revision).toBe("r2");
+  expect((action.story as Story).overrides).toEqual([
+    {routeId:"b",eventId:"storm",timelineId:"main",start:"16"},
+    {routeId:"a",eventId:"storm",timelineId:"main",start:"12",at:"11:20",end:"14"},
+  ]);
+  update("r3", b => { b.branches!.overrides[1].start = "13"; });
+  await waitFor(() => expect(start().value).toBe("13"));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+it("preserves time fields during a pending preview and requires review before replacing a concurrent change", async () => {
+  const {update, start, apply, typeDay, save, projection} = timePreview();
+  const details = await typeDay("12");
+  let finish!: () => void;
+  vi.mocked(invoke).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(projection()); }));
+  update("r2", b => { b.branches!.overrides[0].start = "10"; });
+  expect(start().value).toBe("12");
+  expect(details.open).toBe(true);
+  expect(apply().disabled).toBe(true);
+  await act(async () => { finish(); });
+  expect(screen.getByRole("alert").textContent).toContain("10");
+  expect((screen.getByText("恢复共享") as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(apply());
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("保留我的修改"));
+  expect(apply().disabled).toBe(false);
+  expect(start().value).toBe("12");
+  expect(save).not.toHaveBeenCalled();
+  update("r3", b => { b.branches!.overrides = []; });
+  fireEvent.click(await screen.findByText("采用最新时间"));
+  expect(start().value).toBe("3");
+  expect(save).not.toHaveBeenCalled();
+});
+it("keeps each timeline's draft separate when the shared schedule changes", async () => {
+  const {update, start, typeDay, apply, save} = timePreview();
+  const details = await typeDay("12");
+  const line = details.querySelector("select")!;
+  fireEvent.change(line, {target:{value:"second"}});
+  expect(start().value).toBe("5");
+  fireEvent.change(start(), {target:{value:"7"}});
+  update("r2", b => { b.events[0].schedules![1].start = "6"; });
+  expect((await screen.findByRole("alert")).textContent).toContain("6");
+  expect(start().value).toBe("7");
+  fireEvent.change(line, {target:{value:"main"}});
+  expect(start().value).toBe("12");
+  expect(apply().disabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(line, {target:{value:"second"}});
+  fireEvent.click(screen.getByText("保留我的修改"));
+  save.mockRejectedValueOnce(new Error("保存冲突"));
+  fireEvent.click(apply());
+  await screen.findByText(/保存冲突/);
+  expect(start().value).toBe("7");
+  update("r3");
+  await waitFor(() => expect(apply().disabled).toBe(false));
+  expect(screen.getByText(/保存冲突/)).toBeTruthy();
+});
+it("keeps a draft with its route when switching, and never applies it to a replacement schedule", async () => {
+  const {update, start, typeDay, apply, save} = timePreview();
+  await typeDay("12");
+  const route = screen.getByLabelText("切换路线");
+  fireEvent.change(route, {target:{value:"b"}});
+  await screen.findByText("调整本路线时间");
+  expect(start().value).toBe("3");
+  fireEvent.change(route, {target:{value:"a"}});
+  await waitFor(() => expect(apply().disabled).toBe(false));
+  expect(start().value).toBe("12");
+  update("r2", b => {
+    b.branches!.overrides = [];
+    b.events[0].schedules!.shift();
+  });
+  expect((await screen.findByRole("alert")).textContent).toContain("移除");
+  expect(start().value).toBe("12");
+  expect(apply().disabled).toBe(true);
+  fireEvent.click(apply());
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("路线时间线"), {target:{value:"second"}});
+  expect(start().value).toBe("5");
+});
+it("clears a version warning only after the matching preview succeeds", async () => {
+  const seed = {nodeId:"snow", routeId:"a", choices:{choice:"stay"}};
+  const latest = {...fixture(), revision:"r2"};
+  latest.branches!.routes[0].choices = {choice:"leave"};
+  vi.mocked(invoke).mockResolvedValue({board:{...latest,events:[]},run:{
+    status:{choice:"reached",snow:"blocked"},reasons:{},order:["choice"],events:{},choices:{choice:"leave"}}});
+  const {rerender} = render(<Branches {...props} seed={seed} />);
+  await screen.findByText(/资料已有更新/);
+  rerender(<Branches {...props} board={latest} seed={seed} />);
+  await screen.findByText(/本路线无可用时间/);
+  expect(screen.queryByText(/资料已有更新/)).toBeNull();
+});
 it("uses the projected timeline order at an ending and clears the old facts while switching", async () => {
   const board = fixture();
   const fact = { id: "key", subject: "host", kind: "attribute" as const, name: "钥匙" };

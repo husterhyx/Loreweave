@@ -335,67 +335,111 @@ export function NodeForm({
   );
 }
 
+// Drafts live only for this open structure view. Projection refreshes and
+// node changes can unmount the form while a time is still being edited.
+type TimeDraft = { value: Override; base: string };
+export function useRouteTimeDrafts() {
+  return useState(() => new Map<string, TimeDraft>());
+}
+function timeLabel(value: Override) {
+  return [value.start || "待安排", value.at, value.end && "至 " + value.end].filter(Boolean).join(" ");
+}
+
 export function RouteTime({
   board,
   routeId,
   event,
+  drafts: [drafts, setDrafts],
+  status,
+  busy,
   save,
 }: {
   board: Board;
   routeId: string;
   event: StoryEvent;
-  save: (overrides: Override[]) => void;
+  drafts: ReturnType<typeof useRouteTimeDrafts>;
+  status: "pending" | "ready" | "unavailable";
+  busy: boolean;
+  save: (overrides: Override[], done: () => void) => void;
 }) {
   const slots = schedules(event),
     items = board.branches!.overrides;
-  const [line, set] = useState(slots[0]?.timelineId);
+  const [selected, set] = useState(slots[0]?.timelineId);
+  const keyFor = (id: string) => JSON.stringify([routeId, event.id, id]);
+  const line = drafts.has(keyFor(selected)) || slots.some(s => s.timelineId === selected)
+    ? selected : slots[0]?.timelineId;
+  const key = keyFor(line);
+  const draft = drafts.get(key);
   const slot = slots.find((s) => s.timelineId === line);
   const clock = board.clocks.find((c) => c.id === line);
   const old = items.find((o) => o.eventId === event.id && o.timelineId === line && o.routeId === routeId);
-  const [draft, edit] = useState<Override>();
-  if (!slot || !clock) return <small>请先在事件详情中添加时间安排。</small>;
-  const v = draft ??
-    old ?? { eventId: event.id, timelineId: line, routeId, start: slot.start, at: slot.at, end: slot.end };
+  if (!draft && status !== "ready") return null;
+  if (!draft && (!slot || !clock)) return <small>请先在事件详情中添加时间安排。</small>;
+  const current = old ?? { eventId: event.id, timelineId: line, routeId,
+    start: slot?.start ?? "", at: slot?.at, end: slot?.end };
+  // Compare just the source and editable fields, never the board revision.
+  const base = JSON.stringify([clock?.mode, !!old, current.start, current.at || "", current.end || ""]);
+  const v = draft?.value ?? current;
+  const missing = !slot || !clock;
+  const conflict = !missing && !!draft && draft.base !== base;
+  const disabled = busy || status !== "ready" || missing || conflict;
+  function remember(next?: TimeDraft) {
+    setDrafts(prev => {
+      const copy = new Map(prev);
+      if (next) copy.set(key, next);
+      else copy.delete(key);
+      return copy;
+    });
+  }
+  function edit(value: Override) {
+    const unchanged = value.start === current.start && (value.at || "") === (current.at || "") &&
+      (value.end || "") === (current.end || "");
+    remember(unchanged ? undefined : {value, base: draft?.base ?? base});
+  }
   const rest = items.filter((o) => o !== old);
   return (
     <details>
-      <summary>{old ? "本路线有独立时间" : "调整本路线时间"}</summary>
+      <summary>{old ? "本路线有独立时间" : "调整本路线时间"}{draft && <small> · 未应用</small>}</summary>
       <div className="br-stack">
-        <select
-          value={line}
-          onChange={(e) => {
-            set(e.target.value);
-            edit(undefined);
-          }}
-        >
+        <select aria-label="路线时间线" value={line} disabled={busy} onChange={e => set(e.target.value)}>
+          {!slot && <option value={line}>原时间安排已移除</option>}
           {slots.map((s) => (
             <option key={s.timelineId} value={s.timelineId}>
               {board.clocks.find((c) => c.id === s.timelineId)?.name}
             </option>
           ))}
         </select>
-        <small>
-          共享时间　{slot.start || "待安排"} {slot.at}
-        </small>
+        {slot && <small>共享时间　{slot.start || "待安排"} {slot.at}</small>}
+        {missing ? <small role="alert">原时间安排已移除，已保留输入，请核对事件详情。</small>
+          : status === "unavailable" ? <small role="alert">此路线下事件时间不可用，已保留输入。</small>
+          : status === "pending" ? <small role="status">正在核对路线时间，已保留输入。</small>
+          : conflict && <>
+            <small role="alert">此时间安排已更新，已保留输入。最新{old ? "路线" : "共享"}时间为 {timeLabel(current)}。</small>
+            <div className="br-row">
+              <button onClick={() => remember()}>采用最新时间</button>
+              <button onClick={() => remember({value:v, base})}>保留我的修改</button>
+            </div>
+          </>}
         <label>
           开始
           <input
-            type={clock.mode === "date" ? "date" : clock.mode === "day" ? "number" : "text"}
+            disabled={busy || missing}
+            type={clock?.mode === "date" ? "date" : clock?.mode === "day" ? "number" : "text"}
             value={v.start}
             onChange={(e) => edit({ ...v, start: e.target.value })}
           />
         </label>
         <label>
           时刻
-          <input type="time" value={v.at || ""} onChange={(e) => edit({ ...v, at: e.target.value })} />
+          <input disabled={busy || missing} type="time" value={v.at || ""} onChange={(e) => edit({ ...v, at: e.target.value })} />
         </label>
         <label>
           结束（可选）
-          <input value={v.end || ""} onChange={(e) => edit({ ...v, end: e.target.value })} />
+          <input disabled={busy || missing} value={v.end || ""} onChange={(e) => edit({ ...v, end: e.target.value })} />
         </label>
         <div className="br-row">
-          {old && <button onClick={() => save(rest)}>恢复共享</button>}
-          <button className="memory-primary" disabled={!v.start} onClick={() => save([...rest, v])}>
+          {old && <button disabled={disabled} onClick={() => save(rest, () => remember())}>恢复共享</button>}
+          <button className="memory-primary" disabled={disabled || !v.start} onClick={() => save([...rest, v], () => remember())}>
             仅应用于此路线
           </button>
         </div>

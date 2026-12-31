@@ -527,22 +527,52 @@ struct State<'a> {
     history: Vec<(&'a Change, &'a str)>,
     warnings: BTreeSet<&'a str>,
 }
-fn chronological(s: &Slot, mode: &str, point: &Value) -> bool {
-    let start = point["value"].as_str().unwrap_or("");
-    let end = if s.end.is_empty() { &s.start } else { &s.end };
-    let day = match mode {
-        "date" => end.as_str().cmp(start),
-        "day" => end.parse::<i32>().ok().cmp(&start.parse::<i32>().ok()),
-        "order" => return s.rank.zip(start.parse().ok()).is_some_and(|(a, b)| a < b),
-        _ => return false,
-    };
-    day.is_lt()
-        || (day.is_eq()
-            && s.end.is_empty()
-            && !s.at.is_empty()
-            && point["detail"]
-                .as_str()
-                .is_some_and(|at| at.len() == 5 && s.at.as_str() < at))
+// A date and a relative day both sort chronologically on their own clock.
+// Never compare a free-text date by its spelling.
+fn calendar_day(mode: &str, value: &str) -> Option<i32> {
+    match mode {
+        "day" => value.parse().ok(),
+        "date" if valid_date(value) => value.replace('-', "").parse().ok(),
+        _ => None,
+    }
+}
+
+// On symbolic clocks, only a chain of explicit ordering constraints proves
+// an interval has finished. Collapse simultaneous nodes before following it.
+fn relative_order(events: &[&Event], groups: &[usize], anchor: usize) -> BTreeMap<usize, bool> {
+    let index: BTreeMap<_, _> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.as_str(), groups[i]))
+        .collect();
+    let mut prior = vec![vec![]; events.len()];
+    let mut later = vec![vec![]; events.len()];
+    for (i, e) in events.iter().enumerate() {
+        for link in &e.relations {
+            let Some(&other) = index.get(link.target.as_str()) else {
+                continue;
+            };
+            let (a, b) = match link.kind.as_str() {
+                "before" => (groups[i], other),
+                "after" => (other, groups[i]),
+                _ => continue,
+            };
+            prior[b].push(a);
+            later[a].push(b);
+        }
+    }
+    let mut order = BTreeMap::new();
+    for (edges, earlier) in [(prior, true), (later, false)] {
+        let mut todo = vec![groups[anchor]];
+        while let Some(i) = todo.pop() {
+            for &j in &edges[i] {
+                if order.insert(j, earlier).is_none() {
+                    todo.push(j);
+                }
+            }
+        }
+    }
+    order
 }
 fn match_value(f: &Change, g: &Change) -> bool {
     f.ended == g.ended
@@ -589,22 +619,46 @@ fn resolve<'a>(b: &'a Board, points: &[Value]) -> Result<State<'a>> {
             })
             .transpose()?;
         let cutoff = phase(point["phase"].as_str().unwrap_or("during"));
+        let anchor_slot = anchor.and_then(|j| times.slot(events[j], line));
         let mut local = BTreeMap::<&str, Option<(&Change, &str)>>::new();
         let mut affected = BTreeSet::new();
+        let mode = clock.mode.as_str();
+        let dated = matches!(mode, "day" | "date");
+        let at_end =
+            cutoff == phase("after") && anchor_slot.as_ref().is_some_and(|s| !s.end.is_empty());
+        let boundary = anchor_slot
+            .as_ref()
+            .map(|s| if at_end { &s.end } else { &s.start })
+            .map(String::as_str)
+            .or_else(|| point["value"].as_str())
+            .unwrap_or("");
+        let day = calendar_day(mode, boundary);
+        // An end on the start date does not erase a known time or ordering
+        // at the start. Only a different date can widen that boundary.
+        let crosses_day = at_end
+            && anchor_slot.as_ref().and_then(|s| calendar_day(mode, &s.start)) != day;
+        let mut precedence = None;
+        // Sort the changes themselves. Start order remains the tie breaker,
+        // and only changes at the same effective date, group and phase compete.
         let mut batch = BTreeMap::new();
-        let mut order = vec![];
         for (i, e) in events.iter().enumerate() {
             if e.changes.is_empty() {
                 continue;
             }
-            let resolved = times.view(e);
-            let s = resolved.slot(line).unwrap();
-            let same = anchor.is_some_and(|j| groups[i] == groups[j]);
-            let included =
-                anchor.map_or_else(|| chronological(&s, &clock.mode, point), |j| same || i < j);
+            let s = times.slot(e, line).unwrap();
             if s.waiting() {
                 continue;
             }
+            let same = anchor.is_some_and(|j| groups[i] == groups[j]);
+            // Simultaneous events share one start, but may have different ends.
+            let start = if groups[i] == i {
+                calendar_day(mode, &s.start)
+            } else {
+                times
+                    .slot(events[groups[i]], line)
+                    .and_then(|slot| calendar_day(mode, &slot.start))
+            };
+            let end = calendar_day(mode, &s.end);
             for f in &e.changes {
                 let key = f.id.as_str();
                 affected.insert(key);
@@ -616,59 +670,86 @@ fn resolve<'a>(b: &'a Board, points: &[Value]) -> Result<State<'a>> {
                     invalid.insert(key);
                     continue;
                 }
-                if !included || same && ph > cutoff {
-                    continue;
+                let ends = ph == phase("after") && !s.end.is_empty();
+                let effective = if ends { end } else { start };
+                let included = if let Some(j) = anchor {
+                    if i == j || same && (!ends || cutoff < phase("after")) {
+                        ph <= cutoff
+                    } else if dated && (ends || crosses_day) {
+                        // An end date gives no precise time within that day.
+                        let Some((a, b)) = effective.zip(day) else {
+                            invalid.insert(key);
+                            continue;
+                        };
+                        a < b || same && a == b && at_end && ends
+                    } else if ends && matches!(mode, "free" | "custom") {
+                        let order =
+                            precedence.get_or_insert_with(|| relative_order(&events, &groups, j));
+                        let Some(&earlier) = order.get(&groups[i]) else {
+                            invalid.insert(key);
+                            continue;
+                        };
+                        earlier
+                    } else {
+                        i < j
+                    }
+                } else if mode == "order" {
+                    s.rank
+                        .zip(boundary.parse().ok())
+                        .is_some_and(|(a, b)| a < b)
+                } else {
+                    effective.zip(day).is_some_and(|(a, b)| {
+                        a < b
+                            || (a == b
+                                && !ends
+                                && !s.at.is_empty()
+                                && point["detail"]
+                                    .as_str()
+                                    .is_some_and(|at| at.len() == 5 && s.at.as_str() < at))
+                    })
+                };
+                if included {
+                    batch
+                        .entry((effective.unwrap_or(i32::MAX), groups[i], ph))
+                        .or_insert_with(Vec::new)
+                        .push((f, e.id.as_str()));
                 }
-                let k = (groups[i], ph);
-                if !batch.contains_key(&k) {
-                    order.push(k.0)
-                }
-                batch
-                    .entry(k)
-                    .or_insert_with(Vec::new)
-                    .push((f, e.id.as_str()));
             }
         }
-        let mut done = BTreeSet::new();
-        for g in order {
-            if !done.insert(g) {
-                continue;
-            }
-            for ph in 0..=2 {
-                let mut group = BTreeMap::<&str, Option<(&Change, &str)>>::new();
-                for &(f, eid) in batch.get(&(g, ph)).into_iter().flatten() {
-                    if recorded.insert((eid, &f.id, ph)) {
-                        result.history.push((f, eid))
-                    }
-                    let key = f.id.as_str();
-                    let old = local
-                        .get(key)
-                        .copied()
-                        .flatten()
-                        .map_or("", |(v, _)| v.label());
-                    if f.previous.as_deref().is_some_and(|v| v != old)
-                        || f.label() == old
-                            && (f.ended
-                                || local
-                                    .get(key)
-                                    .copied()
-                                    .flatten()
-                                    .is_some_and(|(v, _)| match_value(f, v)))
-                    {
-                        result.warnings.insert(key);
-                    }
-                    group
-                        .entry(key)
-                        .and_modify(|v| {
-                            if v.is_some_and(|(o, _)| !match_value(o, f)) {
-                                invalid.insert(key);
-                                *v = None
-                            }
-                        })
-                        .or_insert(Some((f, eid)));
+        for ((_, _, ph), rows) in batch {
+            let mut group = BTreeMap::<&str, Option<(&Change, &str)>>::new();
+            for (f, eid) in rows {
+                if recorded.insert((eid, &f.id, ph)) {
+                    result.history.push((f, eid))
                 }
-                local.extend(group);
+                let key = f.id.as_str();
+                let old = local
+                    .get(key)
+                    .copied()
+                    .flatten()
+                    .map_or("", |(v, _)| v.label());
+                if f.previous.as_deref().is_some_and(|v| v != old)
+                    || f.label() == old
+                        && (f.ended
+                            || local
+                                .get(key)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|(v, _)| match_value(f, v)))
+                {
+                    result.warnings.insert(key);
+                }
+                group
+                    .entry(key)
+                    .and_modify(|v| {
+                        if v.is_some_and(|(o, _)| !match_value(o, f)) {
+                            invalid.insert(key);
+                            *v = None
+                        }
+                    })
+                    .or_insert(Some((f, eid)));
             }
+            local.extend(group);
         }
         // An absent initial fact is different from a conflict. Evidence of a
         // creation on only one of two shared clocks is still inconsistent.
@@ -1080,6 +1161,260 @@ pub(super) fn change_count(e: &Event) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn story_event(id: &str, start: &str, end: &str) -> Event {
+        Event {
+            id: id.into(),
+            timeline_id: "main".into(),
+            start: start.into(),
+            end: end.into(),
+            ..Default::default()
+        }
+    }
+    fn knowledge(stage: &str, ended: bool) -> Change {
+        Change {
+            id: "k".into(),
+            kind: "knowledge".into(),
+            subject: "sailor".into(),
+            target: "bell".into(),
+            value: if ended {
+                String::new()
+            } else {
+                "知情".into()
+            },
+            ended,
+            phase: stage.into(),
+            ..Default::default()
+        }
+    }
+    fn at<'a>(b: &'a Board, id: &str, stage: &str) -> State<'a> {
+        let p = event_point(b, id, Some("main"), stage).unwrap();
+        resolve(b, &[p]).unwrap()
+    }
+
+    #[test]
+    fn phase_order_symbolic_intervals_use_either_direction_of_explicit_order() {
+        for mode in ["free", "custom"] {
+            let mut b = Board::default();
+            b.clocks[0].mode = mode.into();
+            b.world.initial.push(knowledge("before", false));
+            let mut voyage = story_event("voyage", "启航日", "归港日");
+            voyage.changes.push(knowledge("after", true));
+            let mut home = story_event("home", "次年返乡", "");
+            home.relations.push(Relation {
+                kind: "after".into(),
+                target: voyage.id.clone(),
+            });
+            b.events = vec![voyage, home];
+            let ended = |b: &Board| {
+                let state = at(b, "home", "after");
+                assert!(state.now["k"].unwrap().0.ended);
+                assert_eq!(state.history.len(), 2);
+            };
+            ended(&b);
+            b.events[1].relations.clear();
+            assert!(at(&b, "home", "after").now["k"].is_none());
+            b.events[0].relations.push(Relation {
+                kind: "before".into(),
+                target: "home".into(),
+            });
+            ended(&b);
+            // The order may be expressed through another pair of simultaneous nodes.
+            b.events[0].relations[0].target = "arrival".into();
+            let mut arrival = story_event("arrival", "归港日", "");
+            arrival.relations.push(Relation {
+                kind: "same".into(),
+                target: "bell".into(),
+            });
+            let mut bell = story_event("bell", "归港日", "");
+            bell.relations.push(Relation {
+                kind: "before".into(),
+                target: "home".into(),
+            });
+            b.events.extend([arrival, bell]);
+            ended(&b);
+        }
+    }
+
+    #[test]
+    fn same_day_end_keeps_earlier_changes_without_including_the_rest_of_the_day() {
+        for (mode, day) in [("day", "3"), ("date", "2026-12-03")] {
+            for by_clock in [true, false] {
+                for forget in [true, false] {
+                    let mut board = Board::default();
+                    board.clocks[0].mode = mode.into();
+                    if forget {
+                        board.world.initial.push(knowledge("before", false));
+                    }
+                    let mut morning = story_event("morning", day, "");
+                    let mut dinner = story_event("dinner", day, day);
+                    let mut late = story_event("late", day, "");
+                    morning.changes.push(knowledge("after", forget));
+                    late.changes.push(knowledge("after", !forget));
+                    if by_clock {
+                        morning.at = "09:00".into();
+                        dinner.at = "18:00".into();
+                        late.at = "21:00".into();
+                    } else {
+                        dinner.relations.push(Relation {
+                            kind: "after".into(),
+                            target: "morning".into(),
+                        });
+                        dinner.relations.push(Relation {
+                            kind: "before".into(),
+                            target: "late".into(),
+                        });
+                    }
+                    board.events = vec![morning, dinner, late];
+                    for stage in ["before", "during", "after"] {
+                        let state = at(&board, "dinner", stage);
+                        assert_eq!(knows(&state, "sailor", "bell"), !forget, "{mode} {stage}");
+                        assert_eq!(state.now["k"].unwrap().1, "morning");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_order_simultaneous_starts_do_not_merge_different_ends() {
+        let mut b = Board::default();
+        b.clocks[0].mode = "day".into();
+        let mut voyage = story_event("voyage", "1", "10");
+        voyage.relations.push(Relation {
+            kind: "same".into(),
+            target: "survey".into(),
+        });
+        voyage.changes.push(knowledge("after", true));
+        let mut survey = story_event("survey", "1", "5");
+        survey.changes.push(knowledge("after", false));
+        b.events = vec![voyage, survey];
+        assert!(knows(&at(&b, "survey", "after"), "sailor", "bell"));
+        assert!(at(&b, "voyage", "after").now["k"].unwrap().0.ended);
+        b.events[1].end = "10".into();
+        assert!(at(&b, "voyage", "after").now["k"].is_none());
+    }
+
+    #[test]
+    fn phase_order_nested_events_and_end_transitions_follow_effective_day() {
+        for (mode, a, b, c, d, e) in [
+            ("day", "1", "3", "5", "10", "11"),
+            (
+                "date",
+                "2026-01-25",
+                "2026-01-27",
+                "2026-01-29",
+                "2026-02-03",
+                "2026-02-04",
+            ),
+        ] {
+            let mut board = Board::default();
+            board.clocks[0].mode = mode.into();
+            let mut voyage = story_event("voyage", a, d);
+            let mut port = story_event("port", b, "");
+            let mut forget = knowledge("after", true);
+            forget.previous = Some("知情".into());
+            voyage.changes.push(forget.clone());
+            port.changes.push(knowledge("after", false));
+            board.events = vec![voyage, port, story_event("home", e, "")];
+            assert!(knows(&at(&board, "port", "after"), "sailor", "bell"));
+            for state in [
+                at(&board, "voyage", "after"),
+                at(&board, "home", "before"),
+                resolve(&board, &[json!({"timelineId":"main","value":e})]).unwrap(),
+            ] {
+                assert!(state.now["k"].unwrap().0.ended);
+                assert!(state.warnings.is_empty());
+                assert_eq!(
+                    state.history.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+                    ["port", "voyage"]
+                );
+            }
+            board.world.initial.push(knowledge("before", false));
+            board.events[0].changes.clear();
+            board.events[1].end = c.into();
+            board.events[1].changes = vec![forget];
+            assert!(at(&board, "voyage", "after").now["k"].unwrap().0.ended);
+            assert!(knows(&at(&board, "voyage", "during"), "sailor", "bell"));
+        }
+    }
+
+    #[test]
+    fn phase_order_manual_and_anchored_dates_agree_inside_an_interval() {
+        for (mode, start, mid, end) in [
+            ("day", "1", "3", "10"),
+            ("date", "2026-01-30", "2026-02-01", "2026-02-08"),
+        ] {
+            for stage in ["before", "during", "after"] {
+                let mut b = Board::default();
+                b.clocks[0].mode = mode.into();
+                b.world.initial.push(knowledge("before", false));
+                let mut voyage = story_event("voyage", start, end);
+                voyage.changes.push(knowledge(stage, true));
+                b.events = vec![voyage, story_event("port", mid, "")];
+                let manual = resolve(&b, &[json!({"timelineId":"main","value":mid})]).unwrap();
+                assert_eq!(knows(&manual, "sailor", "bell"), stage == "after");
+                assert_eq!(
+                    knows(&at(&b, "port", "after"), "sailor", "bell"),
+                    stage == "after"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interval_knowledge_waits_for_the_end_at_other_anchors() {
+        for (mode, start, end, middle, later) in [
+            ("day", "1", "10", "3", "11"),
+            (
+                "date",
+                "2026-01-28",
+                "2026-02-02",
+                "2026-01-30",
+                "2026-02-03",
+            ),
+        ] {
+            let mut b = Board::default();
+            b.clocks[0].mode = mode.into();
+            let event = |id: &str, day: &str| Event {
+                id: id.into(),
+                timeline_id: "main".into(),
+                start: day.into(),
+                ..Default::default()
+            };
+            let mut research = event("survey", start);
+            research.end = end.into();
+            for stage in ["during", "after"] {
+                research.changes.push(Change {
+                    id: stage.into(),
+                    kind: "knowledge".into(),
+                    subject: "sailor".into(),
+                    target: stage.into(),
+                    value: "知情".into(),
+                    phase: stage.into(),
+                    ..Default::default()
+                });
+            }
+            b.events = vec![
+                research,
+                event("port", middle),
+                event("last-day", end),
+                event("home", later),
+            ];
+            let known = |at: &str, phase: &str, secret: &str| {
+                let point = event_point(&b, at, Some("main"), phase).unwrap();
+                knows(&resolve(&b, &[point]).unwrap(), "sailor", secret)
+            };
+            for phase in ["before", "during", "after"] {
+                assert!(!known("port", phase, "after"), "{mode} {phase}");
+                assert!(!known("last-day", phase, "after"));
+            }
+            assert!(known("port", "after", "during"));
+            assert!(!known("survey", "during", "after"));
+            assert!(known("survey", "after", "after"));
+            assert!(known("home", "before", "after"));
+        }
+    }
+
     #[test]
     fn shared_records_do_not_leak_into_earlier_or_disputed_views() {
         let mut b = Board::default();

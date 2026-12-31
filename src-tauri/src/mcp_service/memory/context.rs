@@ -272,7 +272,10 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
             if key == "events" && next_event.is_none() {
                 next_event = Some(skipped["eventId"].clone());
             }
-            if key == "relations" {
+            if key == "guidance" {
+                out["guidanceOmitted"] = json!(true);
+                out["guidanceHint"] = json!("Increase maxTokens and retry get_context before drafting or editing.");
+            } else if key == "relations" {
                 omitted_relations += 1;
             } else if matches!(key, "openQuestions" | "rejected" | "story" | "rules")
                 && first_skipped.is_none()
@@ -282,6 +285,11 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
             }
         }
     };
+    // The project brief may contain author reservations. Never truncate it
+    // or let optional material (including the focus event) crowd it out.
+    if !lib.profile.brief.is_empty() {
+        append("guidance", json!(&lib.profile.brief));
+    }
     let mut events = events.into_iter().peekable();
     if events
         .peek()
@@ -297,9 +305,6 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     }
     for item in docs {
         append("focus", item);
-    }
-    if !lib.profile.brief.is_empty() {
-        append("guidance", json!(&lib.profile.brief))
     }
     for (_, s) in settings.iter().take(5) {
         append("settings", s.clone());
@@ -331,7 +336,12 @@ pub(super) fn build(c: &Connection, lib: &Library, args: &Value) -> Result<Value
     }
     let digest = doc::hash(&out);
     if args["knownDigest"] == digest {
-        return Ok(json!({"unchanged":true,"digest":digest}));
+        let mut same = json!({"unchanged":true,"digest":digest});
+        if out["guidanceOmitted"] == true {
+            same["guidanceOmitted"] = json!(true);
+            same["guidanceHint"] = out["guidanceHint"].clone();
+        }
+        return Ok(same);
     }
     out["digest"] = json!(digest);
     out["estimatedTokens"] = json!(tokens(&out.to_string()));

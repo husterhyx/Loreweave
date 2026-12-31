@@ -4,10 +4,11 @@ import type { ProjectDocument } from "../lib/project-api";
 import { hasRouteStructure } from "../lib/branches";
 import { cardState, snapshot, timeMoments, type Phase } from "../lib/relations";
 import { povProblem } from "../lib/settings";
-import { povCheck } from "../lib/sceneContext";
+import { perspectiveProblem, perspectiveTimes, povCheck, type PerspectiveMoment as Moment } from "../lib/sceneContext";
+import type { WritingSeed } from "../lib/writingContext";
 import { sceneIndex, type SceneRange } from "../lib/scenes";
-import { eventTime, phases, timesAt, validValue, type Times, type Chapter, type Stamp } from "../lib/storyTime";
-import { onLine, schedules, unscheduled, type Board } from "../lib/timeline";
+import { phases, timesAt, type Times, type Chapter, type Stamp } from "../lib/storyTime";
+import { schedules, unscheduled, type Board } from "../lib/timeline";
 import { scopeAt } from "./RouteScope";
 import { selectedContent } from "../lib/routeCheck";
 import { recallSpans, routeProblem, selectionProblem, type RecallRequest } from "./recall";
@@ -21,11 +22,11 @@ type Props = {
   docs: ProjectDocument[];
   range?: SceneRange;
   source?: RecallRequest;
+  prepareWriting?: (seed: WritingSeed) => void;
   edit?: (doc: ProjectDocument) => void;
   event: (id: string) => void;
   relations: (id: string, routeId: string, stamp: Stamp) => void;
 };
-type Moment = { eventId: string; line: string; phase: Phase };
 type LaneProps = Props & {
   base: Board;
   board: Board;
@@ -47,18 +48,8 @@ function Lane({ board, base, person, chapter, moment, recall, editor, range, doc
   const times = useMemo<Times | string>(() => {
     if (issue) return issue;
     if (!moment) return inherited!;
-    const { eventId, line, phase } = moment;
-    const clock = base.clocks.find(c => c.id === line);
-    const e = board.events.find(e => e.id === eventId && e.progress !== "discarded");
-    const slot = e && onLine(e, line);
-    if (board.uncertainEvents?.includes(eventId)) return "所选时点的事件条件未定";
-    if (!e || !clock || !slot || unscheduled(slot) || slot.timeConflict)
-      return board.excludedEvents?.includes(eventId) ? "本路线不经过所选时点" : "所选时点待核对";
-    return new Map([[line, { point: {
-      stamp: { id: "", timelineId: line, mode: clock.mode, name: clock.name, value: "", eventId, phase },
-      label: eventTime(slot, clock, phase), title: doc.title, docId: doc.id, name: clock.name, pos: 0,
-    } }]]);
-  }, [base, board, doc.id, doc.title, inherited, issue, moment]);
+    return perspectiveTimes(board, doc, moment);
+  }, [board, doc, inherited, issue, moment]);
   // timesAt returns the same clock map until a boundary is crossed. Share
   // one projection between public facts and knowledge at that exact point.
   const state = useMemo(() => typeof times === "string" || !times.size ? undefined :
@@ -79,15 +70,7 @@ function Lane({ board, base, person, chapter, moment, recall, editor, range, doc
   }
   const title = (id: string) => base.events.find(e => e.id === id)?.title ?? "事件已失效";
   const points = [...times.values()].map(t => t.point);
-  const problem = !points.length ? "讲述时点未指定，可临时选择一个事件核对。"
-    : board.orderWarning || points.find(p => p.warning)?.warning
-      || (points.some(p => {
-        const { eventId, timelineId, mode } = p.stamp;
-        if (!eventId) return mode === "free" || mode === "custom" || !validValue(mode, p.stamp.value);
-        const e = board.events.find(e => e.id === eventId);
-        const slot = e && onLine(e, timelineId);
-        return !slot || unscheduled(slot) || slot.timeConflict;
-      }) ? "当前时间缺少可比较的依据，请选择已安排的事件。" : "");
+  const problem = perspectiveProblem(board, times);
   const rows = problem ? [] : povCheck({ view: "limited", pov: person.id },
     board, times, sources, base, state);
   const facts = problem || board.uncertainEvents?.length ? [] :
@@ -214,6 +197,9 @@ export default function Perspective(props: Props) {
           </div>;
         }))}
       {person && !problem && <small>无知情记录不代表明确不知情。请保留推测或有意透露的可能。</small>}
+      {props.prepareWriting && <button onClick={() => props.prepareWriting?.({
+        viewer: viewer || original || "", route: requested, moment,
+      })}>准备创作资料 ↗</button>}
     </section>
   );
 }

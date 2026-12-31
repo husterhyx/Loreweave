@@ -183,7 +183,7 @@ fn build_tools() -> Vec<rmcp::model::Tool> {
         ("list_reviews","Filter by routeId/issueId. Compact threads or one reviewId with replies from replyOffset.",vec!["projectId"]),
         ("submit_review","Items: finding (documentId,sourceRevision,text; exact excerpt for replacement), reply (reviewId,expectedRevision,text), or completed check (documentId,sourceRevision,completed=true,check; excerpt limits coverage).",vec!["projectId","operationId","items"]),
         ("propose_memory","Submit 1-10 proposals. For document sources (required for summary/event) include sourceRevision. To replace, supply replaces ID and replacesRevision.",vec!["projectId","operationId","items"]),
-        ("get_context","Writing context with confirmed memories and sources. Use time or eventId, never both. Default ~2000 tokens. Reuse knownDigest.",vec!["projectId"]),
+        ("get_context","Writing context with confirmed memories and sources. Check guidance before editing. If guidanceOmitted, retry with larger maxTokens first. For author-reserved passages offer suggestions only. Use time or eventId, never both. Default ~2000 tokens. Reuse knownDigest.",vec!["projectId"]),
         ("list_projects","Prefer view=compact to discover projects without computing revisions.",vec![]),
         ("get_project","Project type, revision and counts. includeSettingTypes adds settingTypes (custom name to base).",vec!["projectId"]),
         ("list_icons","Browse shared document icons by query or group. Includes palette values and defaults. Use id for icon, color id or palette hex for iconColor.",vec![]),

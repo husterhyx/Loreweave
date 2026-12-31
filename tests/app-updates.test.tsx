@@ -9,6 +9,7 @@ import App from "../src/app/App";
 import { projectApi, type ProjectDocument } from "../src/lib/project-api";
 import { cloudApi } from "../src/lib/cloud-api";
 import { blankSetting } from "../src/lib/settings";
+import { initialProfile, libraryApi } from "../src/lib/memory";
 import { blank, timelineApi, type Board } from "../src/lib/timeline";
 import * as audit from "../src/lib/audit";
 import { recoverable } from "../src/lib/workspace";
@@ -17,6 +18,7 @@ import type { Editor } from "@tiptap/core";
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 const updates = vi.hoisted(() => ({ download: vi.fn(), cancel: vi.fn(), install: vi.fn(), enabled: vi.fn() }));
+const readBench = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
@@ -39,6 +41,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "mcp_history") return { items: [] };
     if (command === "flag_report") return { reports: {} };
     if (command === "project_reviews") return { threads: [], checked: 0 };
+    if (command === "project_workbench") return readBench() ?? { profile: initialProfile, plans: [] };
     if (command === "project_timeline")
       return {
         clocks: [{ id: "main", name: "故事时间", mode: "free" }],
@@ -64,6 +67,8 @@ function release(tag: string, signed = false) {
 }
 beforeEach(() => {
   localStorage.clear();
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
   vi.useFakeTimers();
   vi.stubEnv("DEV", false);
   vi.stubGlobal("fetch", releases);
@@ -238,8 +243,6 @@ it("keeps a verified update available while a separate scene form is open", asyn
 
 it("allows an upgrade after a timeline has closed and retains its view", async () => {
   release("v2.0.2", true);
-  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-  HTMLDialogElement.prototype.close = function () { this.open = false; };
   await start();
   fireEvent.click(screen.getByText("稍后再说"));
   vi.useRealTimers();
@@ -301,12 +304,6 @@ it.each(["disabled", "recent"])("respects %s update checks", async (mode) => {
 });
 
 it("keeps the sidebar caption and the same timeline after closing and reopening", async () => {
-  HTMLDialogElement.prototype.showModal = function () {
-    this.open = true;
-  };
-  HTMLDialogElement.prototype.close = function () {
-    this.open = false;
-  };
   await start();
   const launch = screen.getByRole("button", { name: "时间线" });
   vi.useRealTimers();
@@ -734,8 +731,6 @@ it("keeps the setting impact stale after a failed delta and fallback, then reloa
 });
 
 it("hides stale key story conclusions when the workspace timeline fails and retries with the latest choices", async () => {
-  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-  HTMLDialogElement.prototype.close = function () { this.open = false; };
   vi.spyOn(projectApi,"listDocuments").mockResolvedValue([manuscript("候车")]);
   const board = (revision:string):Board => ({
     clocks:[{id:"main",name:"故事时间",mode:"day"}],pending:[],views:[],direct:false,selected:"",revision,
@@ -2011,6 +2006,74 @@ function notifyMcp(ids: string[], projectId = "p") {
 }
 
 const tickRefresh = (ms = 650) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+const workbench = (brief:string) => ({profile:{...initialProfile,brief},plans:[]});
+async function openWriting() {
+  await act(async()=>{fireEvent.click(screen.getByTitle("待处理包含所有需复核的批注"));});
+  fireEvent.click(screen.getByText("创作资料",{exact:true}));
+}
+const writingPreview = () => (screen.queryByLabelText("创作资料复制预览") as HTMLTextAreaElement|null)?.value ?? "";
+const includeBrief = () => fireEvent.click(screen.getByLabelText("附上项目创作说明"));
+const refreshBrief = async () => {
+  const delta={documentIds:[],directories:false,types:false,drafts:false,timeline:false,workbench:true};
+  act(()=>{window.dispatchEvent(new CustomEvent("loreweave-mcp-changed",{detail:{projectId:"p",delta}}));});
+  await tickRefresh();
+};
+
+it.each(["可补写结尾",""])("writing brief immediately uses the saved profile instead of the old %s",async old=>{
+  const copied=vi.fn();
+  vi.stubGlobal("navigator",{...navigator,clipboard:{writeText:copied}});
+  const saved=workbench("结尾由作者写，禁止代写");
+  readBench.mockResolvedValue(workbench(old));
+  vi.spyOn(libraryApi,"load").mockResolvedValue({...workbench(old),revision:"1",entries:[]});
+  vi.spyOn(libraryApi,"save").mockResolvedValue({...saved,revision:"2",entries:[]});
+  await start();
+  fireEvent.click(screen.getByTitle("项目管理"));
+  await act(async()=>{fireEvent.click(screen.getByText(/项目设置/));});
+  fireEvent.change(screen.getByLabelText(/创作说明（可选）/),{target:{value:saved.profile.brief}});
+  let finish!:(r:ReturnType<typeof workbench>)=>void;
+  readBench.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+  await act(async()=>{fireEvent.click(screen.getByText("保存项目设置"));});
+  expect(screen.getByText("已保存到本机")).toBeTruthy();
+  fireEvent.click(document.querySelector('.memory-center [title="关闭"]')!);
+  await openWriting();
+  expect(screen.queryByText("可补写结尾")).toBeNull();
+  includeBrief();
+  expect(writingPreview()).toContain(saved.profile.brief);
+  await act(async()=>{fireEvent.click(screen.getByText("复制创作资料"));});
+  expect(copied).toHaveBeenCalledWith(writingPreview());
+  await act(async()=>finish(saved));
+  expect(writingPreview()).toContain(saved.profile.brief);
+});
+it("writing brief pauses stale copies during external reload, retries errors and ignores late responses",async()=>{
+  const copied=vi.fn();
+  vi.stubGlobal("navigator",{...navigator,clipboard:{writeText:copied}});
+  readBench.mockResolvedValue(workbench("可补写结尾"));
+  await start();
+  await openWriting();
+  includeBrief();
+  expect(writingPreview()).toContain("可补写结尾");
+  let old!:(r:ReturnType<typeof workbench>)=>void;
+  readBench.mockReturnValueOnce(new Promise(resolve=>{old=resolve;}));
+  await refreshBrief();
+  expect(screen.queryByText("可补写结尾")).toBeNull();
+  expect(writingPreview()).toBe("");
+  const copy=screen.getByText("复制创作资料") as HTMLButtonElement;
+  expect(copy.disabled).toBe(true);
+  fireEvent.click(copy);
+  expect(copied).not.toHaveBeenCalled();
+  readBench.mockRejectedValueOnce(Error("offline"));
+  await refreshBrief();
+  expect(screen.getByRole("alert").textContent).toContain("创作说明");
+  expect(copy.disabled).toBe(true);
+  readBench.mockResolvedValue(workbench("结尾由我来写"));
+  await act(async()=>{fireEvent.click(screen.getByText(/重新读取/));});
+  await act(async()=>old(workbench("已过期的说明")));
+  fireEvent.click(screen.getByText("清除旧选择"));
+  includeBrief();
+  expect(writingPreview()).toContain("结尾由我来写");
+  expect(writingPreview()).not.toMatch(/可补写结尾|已过期/);
+});
 
 it("coalesces MCP notifications without rereading unaffected chapters or parallel requests", async () => {
   const list = vi.spyOn(projectApi, "listDocuments").mockResolvedValue([manuscript("保留"), second]);

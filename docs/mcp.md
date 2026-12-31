@@ -154,7 +154,8 @@ tool_timeout_sec = 120
 - `focusDocumentIds` 最多 10 个。同一项目内按来源、直接引用与 Flag、标签、关键词和项目类型选择已确认资料。返回项目类型、创作说明、焦点文档定位与版本，以及 `rules`、`story`、`rejected`、`openQuestions`。没有资料的分组会省略。可用 `read_document` 的 `outline` 或 `semantic` 补读，准备修改时仍须读完整目标块。
 - `stale` 是跳过的相关过期资料数量。相同内容既被决定又被否决，或相关条目使用同一“互斥:主题名”标签时，以 `conflicts` 列出记忆 ID。发现冲突先查来源，请作者裁定。不会自动判断任意自然语言之间的矛盾。
 - 预算为 500～6,000，默认 2,000。按序列化 JSON 字符估算，另有 32 KiB 上限。不同模型实际分词会有偏差。超限时按整条省略，查看 `omitted` 及首个可补读的 `nextMemoryId`。需要更多资料时可加大预算或缩小范围。
-- 同一任务在客户端已保留上次完整结果时，附带上次 `digest` 作为 `knownDigest`。若入选结果相同，只返回 `unchanged: true` 和摘要值，否则返回新结果。此优化减少回传量，仍在本机重新检索。`get_changes` 继续只比较项目、目录和文档。
+- 项目创作说明 `guidance` 优先于事件、关系和焦点文档。若预算放不下完整说明，结果会带有 `guidanceOmitted: true` 和 `guidanceHint`。此时请先增大 `maxTokens` 重新调用 `get_context`，确认作者的预留范围后再动笔。不要把缺少说明理解为作者允许代写。
+- 同一任务在客户端已保留上次完整结果时，附带上次 `digest` 作为 `knownDigest`。若入选结果相同，返回 `unchanged: true` 和摘要值，创作说明被省略时仍会保留上述提示。此优化减少回传量，仍在本机重新检索。`get_changes` 继续只比较项目、目录和文档。
 
 ### list_memories
 
@@ -178,6 +179,14 @@ tool_timeout_sec = 120
 - `kind` 可用 `principle`、`decision`、`preference`、`rejected`、`question`、`summary`、`event`。每条正文 1～1,200 字，最多 12 个标签，每个最多 32 字。
 - 关联来源时同时传 `documentId` 和文档读取返回的 `sourceRevision`，可传不超过 240 字的原文 `excerpt`。摘要和事件必须关联来源。每篇同时仅一条现行摘要。
 - 更新时提交同类型新条目，并传旧记忆 ID 为 `replaces` 及旧记忆的 `revision` 为 `replacesRevision`。不接受客户端传入确认状态。替代版本确认前保留现行内容。来源或旧版本变化时请重新检查。
+
+## 手动选择给 AI 的创作资料
+
+「审阅中心 → 创作资料」在本机生成一段可以复制的文字。无需启用 MCP 或连接模型。原文、人物知情信息及来源、参考设定、事件与项目创作说明默认都不附上。可先在[写作指南](writing-guide.md#准备创作资料与作者预留)查看示例。
+
+「作者预留」会在文字里要求 AI 不代写或改动指定内容。勾选「这段留给我写，不附原文」还会去掉本次摘录。预留说明本身会包含在预览中，建议只写范围。若希望长期提醒 AI，可把简短的预留约定写在「项目设置」的创作说明中，授权客户端通过 `get_context` 读取时也能看到。
+
+这些要求靠 AI 遵守。复制不会发起审阅、写回项目或调整 MCP 读写权限。若只希望 AI 看到这段文字，请在没有该项目访问权限的对话中粘贴，并检查对话已有的上下文。
 
 ## 批注与按需审阅
 
@@ -376,7 +385,8 @@ tool_timeout_sec = 120
 `get_context` 和 `get_relations` 均可省略时间参数。指定时点时，正文位置 `time` 与顶层 `eventId` 二选一。即使两者指向同一事件，或未请求关系资料，同时传入也会返回 `INVALID_ARGUMENT`。
 
 - 按正文位置查询时，只传 `time`，可在其中指定 `time.timelineId`，让事件摘要优先使用该线安排。
-- 按事件查询时，传顶层 `eventId` 并省略 `time`。`get_context` 优先返回该事件，开启 `includeRelations` 后附带事件发生后的关系资料。
+- 按事件查询时，传顶层 `eventId` 并省略 `time`。`get_context` 在事件中优先返回该事件，开启 `includeRelations` 后附带事件发生后的关系资料。
+- 跨天事件的 `before` 和 `during` 变化按开始时间生效，`after` 变化按结束时间生效。查询事件结束后的状态会计入期间已生效的其他变化。若其他事件恰在结束日，无法确定结束时刻时不会提前套用这条变化。自由描述和自定义纪年可用先后关系确定顺序。无法确认某条变化是否已生效时，相关记录返回 `needsReview`，请先核对。
 - 要对照正文位置和另一事件发生后的关系，可在 `get_relations` 中同时传 `time` 与 `compareEventId`。
 
 `get_review_context` 也会跟踪只通过锚点关联的正式事件，标记 `timeAnchor: true`，不会增加普通来源数。修改事件时间会使旧审阅摘要失效。

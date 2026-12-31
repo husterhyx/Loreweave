@@ -55,7 +55,7 @@ export const StoryRoute = Mark.create({
 function routePosition(editor: Editor, pos?: number) {
   const { doc, selection } = editor.state;
   if (pos == null && !selection.empty) return selectedContent(selection).from;
-  const at = Math.max(0, Math.min(pos ?? selection.from, doc.content.size));
+  const at = Math.max(0, Math.min(pos ?? selectedContent(selection).from, doc.content.size));
   // Explicit positions can refer to a time anchor or another non-text node.
   if ((pos == null && selection.empty) || !doc.nodeAt(at)) return passageCursor(doc, at) ?? at;
   return at;

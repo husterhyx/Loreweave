@@ -6,6 +6,7 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { TimeAnchor } from "../src/components/TimeAnchor";
 import { StoryRoute } from "../src/components/RouteScope";
+import { StoryCue } from "../src/components/PassageTools";
 import { SceneBoundary } from "../src/components/SceneBoundary";
 import { ScenePanel } from "../src/components/ScenePanel";
 import { TimeChip, TimePanel, useStoryTime } from "../src/components/StoryTime";
@@ -86,6 +87,100 @@ async function start() {
 }
 const value = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } });
 const parsed = () => parseTime(JSON.stringify(editor.getJSON()));
+it("keeps the paragraph's own time at both sides of leading Shift+Enter breaks", async () => {
+  const paragraph = (value: string, text: string) => ({ type: "paragraph", content: [
+    {type: "timeAnchor", attrs: {stamp: {id: value, name:"旅店", timelineId:"a", mode:"day", value}}},
+    {type: "text", text},
+  ] });
+  editor.commands.setContent({type:"doc", content:[paragraph("7","记者在港口。"), paragraph("3","旅人走向码头。")]});
+  const start = editor.state.doc.firstChild!.nodeSize + 1;
+  editor.commands.setTextSelection(start);
+  editor.commands.setHardBreak();
+  editor.commands.setHardBreak();
+  expect(editor.state.doc.nodeAt(start)?.type.name).toBe("hardBreak");
+  editor.commands.setTextSelection(2);
+  const { container } = render(<Fixture />);
+  const time = () => container.querySelector(".story-chip")?.textContent;
+  await waitFor(() => expect(time()).toContain("第 7 天"));
+  for (const pos of [start, start+1, start+2, start+3]) {
+    act(() => { editor.commands.setTextSelection(pos); });
+    await waitFor(() => expect(time()).toContain("第 3 天"));
+  }
+});
+
+it.each(["point", "choice", "text"])("only looks past a paragraph's opening landing point (%s)", async (kind) => {
+  const anchor = (value: string) => ({ type: "timeAnchor", attrs: { stamp: {
+    id: value, timelineId: "a", name: "旅店", mode: "day", value,
+  } } });
+  const point = { type: "storyCue", attrs: { id: "door", kind: "point", label: "门口" } };
+  const prefix = kind === "text" ? [{ type: "text", text: "此前" }, point]
+    : kind === "choice" ? [{ type: "storyCue", attrs: { id: "ask", kind, nodeId: "go" } }] : [point];
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute, SceneBoundary, StoryCue],
+    content: { type: "doc", content: [
+      { type: "paragraph", content: [anchor("1")] },
+      { type: "paragraph", attrs: { sceneBoundary: { id: "s", title: "抵达", stage: "draft" } },
+        content: [...prefix, anchor("2"), { type: "text", text: "进门" }] },
+    ] },
+  });
+  const { container } = render(<Fixture scene />);
+  const time = () => container.querySelector(".story-chip strong")?.textContent;
+  const expected = kind === "point" ? "第 2 天" : "第 1 天";
+  const start = editor.state.doc.firstChild!.nodeSize + 1;
+  act(() => { editor.commands.setTextSelection(start + (kind === "text" ? 2 : 0)); });
+  fireEvent.click(await screen.findByText("本场资料"));
+  await waitFor(() => expect(time()).toBe(expected));
+  expect(screen.getByText("开场 · " + expected)).toBeTruthy();
+  expect(screen.getByText(kind === "point" ? "编辑开场时间" : "指定开场时间")).toBeTruthy();
+  act(() => { editor.commands.setTextSelection(parsed().marks[1].pos + 1); });
+  await waitFor(() => expect(time()).toBe("第 2 天"));
+});
+
+it.each([false, true])("uses a followed event's own anchors without choosing a route (different dates %s)", async (varies) => {
+  const routes = ["north", "south"].map(id => ({ id, name: id, choices: {} }));
+  const base = { ...board, branches: { ...branches.emptyStory, routes } };
+  vi.mocked(timelineApi.load).mockResolvedValue(base);
+  const preview = vi.spyOn(branches, "previewRoute").mockResolvedValue({
+    board: {
+      ...base, events: [], excludedEvents: ["event"], uncertainEvents: ["event"],
+      anchorTimes: { event: { a: { title: "归家", varies, conflict: false,
+        slot: { timelineId: "a", start: "2", at: "00:10", end: "", duration: "" } } } },
+    },
+    run: { choices: {}, status: {}, events: {}, order: [], unanswered: 0, reasons: {} },
+  });
+  const paragraph = (text: string, phase?: string) => ({ type: "paragraph", content: [
+    { type: "timeAnchor", attrs: { stamp: { id: phase ?? "previous", timelineId: "a", mode: "day",
+      name: "旅店", inline: true, ...(phase ? { eventId: "event", phase, value: "旧时间" } : { value: "1", detail: "23:55" }) } } },
+    { type: "text", text },
+  ] });
+  const previous = { id: "p1", kind: "body", title: "前章", content: JSON.stringify({
+    type: "doc", content: [paragraph("敲门")],
+  }) } as ProjectDocument;
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute],
+    content: { type: "doc", attrs: { storyScope: { kind: "event", id: "event" } }, content: [
+      paragraph("推门", "during"), { type: "paragraph", content: [{ type: "text", text: "进屋" }] },
+      paragraph("坐下", "after"),
+    ] },
+  });
+  const { container } = render(<Fixture previous={previous} />);
+  const check = async (phase: string) => {
+    const expected = varies ? "时间因路线而异" : "第 2 天 · 00:10 · 归家 · " + phase;
+    await waitFor(() => expect(container.querySelector(".story-chip strong")?.textContent).toBe(expected));
+    expect(container.querySelector(".story-line b")?.textContent).toBe(expected);
+    expect(container.querySelector(".story-line .story-source")?.textContent).toContain("定位开始节点");
+  };
+  await check("进行中");
+  const end = parsed().marks[1].pos;
+  for (const pos of [end - 2, end, end + 2, 2]) {
+    act(() => { editor.commands.setTextSelection(pos); });
+    await check(pos >= end ? "发生后" : "进行中");
+  }
+  expect(preview.mock.calls.map(([, id]) => id)).toEqual([""]);
+});
+
 function postalRoutes() {
   const routes = ["send", "keep"].map((id) => ({ id, name: id, choices: {} }));
   const branched: Board = {
@@ -104,6 +199,50 @@ function postalRoutes() {
       eventId: value === "23:59" ? "post" : undefined } },
   });
 }
+it("separates choice scenes, common exceptions and the next common chapter", async () => {
+  const anchor = postalRoutes();
+  const option = (optionId: string) => ({ kind: "node", id: "decision", optionId });
+  const scene = (id: string, time: string) => ({
+    type: "paragraph",
+    attrs: { sceneBoundary: { id, title: id, stage: "draft", storyScope: option(id) } },
+    content: [anchor(time), { type: "text", text: "选择" + id },
+      { type: "text", text: "窗外", marks: [{ type: "storyRoute", attrs: { routeId: "" } }] },
+      { type: "text", text: "继续" }],
+  });
+  editor.destroy();
+  editor = new Editor({
+    extensions: [StarterKit, TimeAnchor, StoryRoute, SceneBoundary],
+    content: { type: "doc", content: [
+      { type: "paragraph", content: [anchor("23:55")] }, scene("send", "00:10"), scene("keep", "00:30"),
+      { type: "paragraph", attrs: { sceneBoundary: { end: true } }, content: [
+        { type: "text", text: "同一选择", marks: [{ type: "storyRoute", attrs: { storyScope: option("send") } }] },
+      ] },
+    ] },
+  });
+  const docs = [editor.getJSON(), { type: "doc", content: [{ type: "paragraph" }] }]
+    .map((body, i) => ({ id: String(i), title: "章节" + i, content: JSON.stringify(body), kind: "body" }) as ProjectDocument);
+  function Panel({ activeId }: { activeId: string }) {
+    const m = useStoryTime({ projectId: "p", activeId, docs, status, navigate: vi.fn(), backup: vi.fn(), prepare: async () => {} });
+    useLayoutEffect(() => { if (activeId === "0") m.attach(editor); }, [m.attach, activeId]);
+    return <><TimeChip model={m} /><TimePanel model={m} /></>;
+  }
+  const { container, rerender } = render(<Panel activeId="0" />);
+  const check = async (time: string) => {
+    await waitFor(() => expect(container.querySelector(".story-chip strong")?.textContent).toBe(time));
+    expect(container.querySelector(".story-line b")?.textContent).toBe(time);
+  };
+  const positions = new Map<string, number>();
+  editor.state.doc.descendants((node, pos) => { if (node.isText) positions.set(node.text!, pos + 1); });
+  for (const [text, time] of [["选择send", "00:10"], ["选择keep", "00:30"], ["窗外", "23:55"],
+    ["继续", "00:30"], ["同一选择", "00:10"]]) {
+    act(() => { editor.commands.setTextSelection(positions.get(text)!); });
+    await check(time);
+  }
+  rerender(<Panel activeId="1" />);
+  await check("23:55");
+  expect(container.querySelector(".story-line .story-source")?.textContent).toContain("继承自「章节0」");
+});
+
 it.each([false, true])("resumes the scene route in a different chapter route (hidden clock %s)", async (hidden) => {
   const anchor = postalRoutes();
   const previous = { id: "p1", kind: "body", title: "寄出回信", content: JSON.stringify({

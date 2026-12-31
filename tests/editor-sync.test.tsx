@@ -9,7 +9,7 @@ import { localQueue } from "../src/components/LocalChecks";
 import { markDocumentReferences } from "../src/components/DocumentReference";
 import "../src/styles/branches.css";
 import { SettingHistoryDialog } from "../src/components/SettingCard";
-import { useStoryTime } from "../src/components/StoryTime";
+import { TimeChip, useStoryTime } from "../src/components/StoryTime";
 import { blank, timelineApi, type Board } from "../src/lib/timeline";
 import * as branches from "../src/lib/branches";
 import * as projectApi from "../src/lib/project-api";
@@ -782,7 +782,7 @@ it("switches story order within each timeline while preserving the search and or
   expect(titles().map((group) => group[0])).toEqual(["旅店出海6", "故乡出海6"]);
 });
 
-it.each(["chapter", "selection"])("shows the shared %s's anchor time on a stationary hover", async (scope) => {
+it.each(["chapter", "selection", "event"])("opens at the first %s anchor and follows each hovered occurrence", async (scope) => {
   mockDialogs();
   const local = scope === "selection";
   const slot = { timelineId: "a", start: "1", end: "", duration: "", at: "16:20" };
@@ -818,7 +818,7 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
   }];
   props.content = JSON.stringify({
     type: "doc",
-    attrs: { routeId: local ? "east" : null },
+    attrs: { routeId: local ? "east" : null, storyScope: scope === "event" ? { kind: "event", id: "pine" } : null },
     // In the local case the shared scope includes the clock as well as
     // the words. The last (east-only) clock must not leak into shared text.
     content: ["during", "after", "during", "after"].map((phase, i) => ({
@@ -843,10 +843,10 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
       projectId: "p", activeId: props.documentId, docs, status,
       backup: vi.fn(), navigate: vi.fn(), prepare: async () => {},
     });
-    return <RichEditor {...props} story={story} />;
+    return <><TimeChip model={story} /><RichEditor {...props} story={story} /></>;
   }
   try {
-    render(<Fixture />);
+    const { container } = render(<Fixture />);
     const [first, second, third, fourth] = await screen.findAllByText("石桥旅店");
     await waitFor(() => expect(preview).toHaveBeenCalledWith("p", ""));
     const tooltip = () => screen.getByRole("tooltip").textContent;
@@ -861,6 +861,7 @@ it.each(["chapter", "selection"])("shows the shared %s's anchor time on a statio
       run,
     }));
     const time = "故事时间 · 第 1 天 · 16:20 · 西岔路保留松林 · ";
+    expect(container.querySelector(".story-chip")?.textContent).toBe(time + "进行中");
     expect(tooltip()).toContain(time + "进行中");
     expect(tooltip()).not.toContain("请指定剧情路线");
     expect(tooltip()).not.toContain("已上锁");

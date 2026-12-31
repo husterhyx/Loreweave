@@ -16,6 +16,7 @@ import {useStoryTime,TimeChip,TimePanel} from "../components/StoryTime";
 import { openTimelineSession, type TimelineRequest, type TimelineSession } from "../lib/timeline";
 import { GitCommitVertical } from "lucide-react";
 import ReviewCenter, { ReviewCounts } from "../components/ReviewCenter";
+import type { WritingSeed } from "../lib/writingContext";
 import { useReviews } from "../lib/reviews";
 import { LocalCheckBar, type VisitLocation } from "../components/LocalChecks";
 import { stillNeedsCheck, type CheckVisit } from "../lib/localChecks";
@@ -475,7 +476,15 @@ export default function App() {
   useEffect(() => {
     setTimelineSession(current => current?.projectId === project?.id ? current : null);
   }, [project?.id]);
-  const [reviewRequest, setReviewRequest] = useState<{projectId:string; selection?:string; reviewId?:string; local?:boolean; inspection?:import("../lib/audit").AuditOpen; sceneId?:string} | null>(null);
+  type ReviewRequest = {
+    selection?: string;
+    reviewId?: string;
+    local?: boolean;
+    inspection?: import("../lib/audit").AuditOpen;
+    sceneId?: string;
+    writingSeed?: WritingSeed;
+  };
+  const [reviewRequest, setReviewRequest] = useState<(ReviewRequest & { projectId: string }) | null>(null);
   const [visit, setVisit] = useState<CheckVisit>();
   const [visitError, setVisitError] = useState("");
   const [visitDeferred, deferVisit] = useState(false);
@@ -1617,12 +1626,12 @@ export default function App() {
       setTimelineSession(current => openTimelineSession(current, project.id, request));
     });
   }
-  async function openReviews(selection?: string, reviewId?: string, local = false, inspection?: import("../lib/audit").AuditOpen, sceneId?:string) {
+  async function openReviews(request: ReviewRequest = {}) {
     if (!project) return;
     await withSavedProject(() => {
       reviews.reload();
       setVisitError("");
-      setReviewRequest({ projectId: project.id, selection, reviewId, local, inspection, sceneId });
+      setReviewRequest({ projectId: project.id, ...request });
     });
   }
   async function openMemory(request: LibraryRequest) {
@@ -3063,7 +3072,7 @@ export default function App() {
               case "relations":return <button key={key} onClick={()=>void openRelations()}><RelationIcon size={15}/>关系中心{relationPending ? " " + relationPending : ""}</button>
               case "scenes":return <button key={key} onClick={showScenes}><PanelsTopLeft size={15}/>场景板</button>
               case "flags":return null
-              default:return <ReviewCounts key={key} only={key} model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews(undefined,undefined,true)}/>
+              default:return <ReviewCounts key={key} only={key} model={reviews} onOpen={()=>void openReviews()} onLocal={()=>void openReviews({local:true})}/>
             }
           })}
         </div>
@@ -3279,7 +3288,7 @@ export default function App() {
         </header>
         {localVisit && !reviewRequest && <LocalCheckBar session={localVisit} issues={reviews.issues}
           documents={documents} visit={visitLocal} error={reviews.error || localMessage}
-          checking={reviews.checking} back={() => void openReviews(undefined, undefined, true)}
+          checking={reviews.checking} back={() => void openReviews({local:true})}
           close={() => setVisit(undefined)} />}
         {active ? (
           <div
@@ -3357,7 +3366,7 @@ export default function App() {
               {!preview&&active.kind==="setting"&&story.board&&<SettingRelations key={"relation-"+active.id} id={active.id} board={story.board} docs={documents} open={r=>void openRelations(r)}/>}
               <RichEditor key={project.id + ":" + active.id+":"+sceneEpoch} story={active.kind==="body"?story:undefined}
                 onEvent={active.recovery ? undefined : selection=>void openTimeline({selection})}
-                onReview={active.recovery ? undefined : openReviews} reviewThreads={reviews.marks && !preview && !active.recovery ? reviews.board.threads : undefined}
+                onReview={active.recovery ? undefined : (selection, reviewId) => void openReviews({selection, reviewId})} reviewThreads={reviews.marks && !preview && !active.recovery ? reviews.board.threads : undefined}
                 onRemember={active.recovery ? undefined : selection => void openMemory({ tab: "current", selection })}
                 documentId={active.id}
                 content={active.content}
@@ -3413,8 +3422,9 @@ export default function App() {
                 relations={(focus,routeId,stamp)=>void openRelations({focus,routeId,stamp,tab:"history"})}
                 recall={recallFocus?.projectId===project.id && recallFocus.documentId===active.id ? recallFocus : undefined}
                 consumed={()=>setRecallFocus(undefined)}
-                ask={id=>void openReviews(undefined,undefined,false,undefined,id)}
-                event={eventId=>void openTimeline({eventId})} review={id=>void openReviews(undefined,id)} link={id=>navigateToDocument(id,{preview:false})} threads={reviews.board.threads}/>}
+                ask={sceneId=>void openReviews({sceneId})}
+                prepareWriting={writingSeed=>void openReviews({writingSeed})}
+                event={eventId=>void openTimeline({eventId})} review={reviewId=>void openReviews({reviewId})} link={id=>navigateToDocument(id,{preview:false})} threads={reviews.board.threads}/>}
               {preview && active.kind === "body" && story.board && (
                 <PreviewRoutes key={active.id} projectId={project.id} board={story.board} content={active.content} />
               )}
@@ -3722,7 +3732,7 @@ export default function App() {
         />
       </Suspense>}
       {branchView?.projectId===project.id&&story.board&&<Suspense fallback={null}><Branches key={project.id} projectId={project.id} board={story.board} docs={documents} active={branchView.active} seed={branchView.seed}
-        audit={t=>{setBranchView({...branchView,active:false});void openReviews(undefined,undefined,false,t)}}
+        audit={inspection=>{setBranchView({...branchView,active:false});void openReviews({inspection})}}
         ready={()=>!mcpBusyRef.current()} close={()=>setBranchView({...branchView,active:false})}
         saved={()=>{window.dispatchEvent(new CustomEvent("loreweave-timeline-changed",{detail:project.id}));void createAutomaticBackup(project.id)}}
         openEvent={eventId=>{setBranchView({...branchView,active:false});void openTimeline({eventId})}}
@@ -3748,7 +3758,7 @@ export default function App() {
           relationBoard={timelineSession.relationBoard}
           pairHistory={request=>void openRelations(request)}
           refreshDocuments={()=>refreshExternalChanges()}
-          audit={t=>{setTimelineSession({...timelineSession,paused:true});void openReviews(undefined,undefined,false,t)}}
+          audit={inspection=>{setTimelineSession({...timelineSession,paused:true});void openReviews({inspection})}}
           timeChapters={story.chapters} locateTime={point=>{setPreview(false);story.locate(point)}}
           inspectRecall={sceneTools ? (documentId,eventId,excerpt,revision)=>{
             navigateToDocument(documentId, { preview: false });
@@ -3771,6 +3781,8 @@ export default function App() {
         /></Suspense>
       )}
       {reviewRequest?.projectId === project.id && <ReviewCenter key={"review:"+project.id} {...reviewRequest} suspended={memoryRequest?.projectId === project.id} storyBoard={story.board}
+        writingSource={{story, bodies:readingBodyDocuments, brief:bench.profile.brief ?? "",
+          briefStatus:bench.briefStatus, briefCurrent:bench.briefCurrent, refreshBrief:()=>void bench.refresh()}}
         openEvent={eventId=>{setReviewRequest(null);void openTimeline({eventId})}}
         timelineStatus={workspaceStatus === "failed" ? "workspaceFailed" : workspaceStatus === "loading" ? "loading" : story.timelineStatus}
         refreshTimeline={refreshInspection}
@@ -3807,11 +3819,11 @@ export default function App() {
           reviews.syncMemories(entries);
           setMemoryRequest(null);
         }}
-        onSaved={entries => {
+        onSaved={(entries, savedProfile) => {
           if (activeProjectId.current !== project.id) return;
           reviews.syncMemories(entries);
           if (memoryRequest.reviewMemoryId) setMemoryRequest(null);
-          void bench.refresh();
+          void bench.refresh(savedProfile);
           void createAutomaticBackup(project.id);
         }}
         onSource={(id, excerpt) => {

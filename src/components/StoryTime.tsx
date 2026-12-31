@@ -1,4 +1,5 @@
 import { timeKeyAt, useBodyRoutes } from "./RouteScope";
+import { hasRouteStructure } from "../lib/branches";
 import { selectedContent } from "../lib/routeCheck";
 import { cardState } from "../lib/relations";
 import { useState, useEffect, useRef, useMemo, useLayoutEffect, useCallback, useSyncExternalStore } from "react";
@@ -29,6 +30,7 @@ import {
   validValue,
   storyTime,
   sharedChapter,
+  timeProjectionKey,
   isSharedTimeKey,
   timeScopeKey,
   timeInputs,
@@ -36,6 +38,7 @@ import {
   timeIndex,
   type Stamp,
   type Point,
+  type Chapter,
   type Times,
   type RouteStatus,
 } from "../lib/storyTime";
@@ -159,10 +162,11 @@ export function useStoryTime({
     editor.on("transaction", notify);
     return () => { editor.off("transaction", notify); };
   }, [editor]);
-  const routeKey = useSyncExternalStore(subscribe, () => {
+  const scopeKey = useSyncExternalStore(subscribe, () => {
     if (editor && !editor.isDestroyed) return timeKeyAt(editor);
     return active ? timeScopeKey(bodyTime(active).scope) : "";
   });
+  const routeKey = timeProjectionKey(scopeKey);
   const shared = isSharedTimeKey(routeKey);
   const routeId = shared ? "" : routeKey;
   const projected = routes.get(routeKey);
@@ -177,17 +181,30 @@ export function useStoryTime({
     if (routeStatus === "ready" || !board) return baseChapters;
     return storyTime(timelineDocs, { ...board, projectedRoute: routeId }, routeStatus);
   }, [projected, routeStatus, routeId, timelineDocs, board, baseChapters, shared, activeId]);
-  const chapter = activeId ? chapters.get(activeId) : undefined;
-  // Opening/closing a scene uses its own route even on an inline exception.
-  function chapterForRoute(id: string) {
-    if (!activeId) return undefined;
-    if (id === routeKey) return chapter;
-    const view = routes.get(id);
-    if (view) return view.chapters.get(activeId);
-    if (board && (id || board.branches?.nodes.length || board.branches?.overrides.length))
-      return undefined;
-    return baseChapters.get(activeId);
-  }
+  // The caret, scene bounds and hovered word can each be in a different
+  // scope. Use the shared schedule for conditions, never guess a named route.
+  const chapterForRoute = useMemo(() => {
+    const doc = timelineDocs.find(d => d.id === activeId);
+    const local = new Map<string, Chapter>();
+    return (key: string) => {
+      if (!doc) return undefined;
+      const id = timeProjectionKey(key);
+      const view = routes.get(id);
+      const base = id === routeKey ? chapters : view?.chapters;
+      if (!base && board && (id || board.branches?.nodes.length || board.branches?.overrides.length))
+        return undefined;
+      const chapter = (base ?? baseChapters).get(doc.id);
+      if (!chapter || key === id || !hasRouteStructure(board?.branches)) return chapter;
+      let result = local.get(key);
+      if (!result) {
+        result = storyTime([doc], view?.board ?? board, view ? "ready" : routeStatus,
+          { key, initial: chapter.initial }).get(doc.id)!;
+        local.set(key, result);
+      }
+      return result;
+    };
+  }, [activeId, timelineDocs, board, routes, chapters, baseChapters, routeKey, routeStatus]);
+  const chapter = chapterForRoute(scopeKey);
   const used = useMemo(() => [...chapters.values()].some((c) => c.points.length), [chapters]);
   const impact = useRef(new Map<string, string>());
   useEffect(() => {
@@ -340,11 +357,12 @@ export function useStoryTime({
     let last: { times: Times; id: string; history: ReturnType<typeof settingHistory> } | undefined;
     return (pos: number, id: string) => {
       if (!board || !chapter || (!used && !board.world?.initial.length)) return undefined;
-      const routeKey = timeKeyAt(editor, pos);
+      const key = timeKeyAt(editor, pos);
+      const routeKey = timeProjectionKey(key);
       const route = routes.get(routeKey);
       if (!route && (routeKey || board.branches?.nodes.length || board.branches?.overrides.length)) return undefined;
       const visible = route?.board ?? board;
-      const times = timesAt(route?.chapters.get(activeId ?? "") ?? chapter, pos);
+      const times = timesAt(chapterForRoute(key), pos);
       if (last?.times === times && last.id === id) return last.history;
 
       // A shared scene can have a definite time even when its facts depend
@@ -357,7 +375,7 @@ export function useStoryTime({
       last = { times, id, history };
       return history;
     };
-  }, [board, chapter, used, primary, settings, editor, routes, activeId]);
+  }, [board, chapter, used, primary, settings, editor, routes, chapterForRoute]);
   // A confirmation may wait for another write. Guard the snapshot the author
   // actually saw even when a newer request has started but has yet to render.
   const displayedRequest = seq.current;

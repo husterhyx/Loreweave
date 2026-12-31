@@ -1,4 +1,4 @@
-import { lineEvents, simultaneous, unscheduled, type Board, type StoryEvent } from "./timeline";
+import { changeTiming, lineEvents, unscheduled, type Board, type StoryEvent } from "./timeline";
 import type { ProjectDocument } from "./project-api";
 import type { Stamp, Times } from "./storyTime";
 export type Phase = "before" | "during" | "after";
@@ -126,16 +126,6 @@ export function sameFact(a?: Change, b?: Change) {
     JSON.stringify(a?.properties ?? {}) === JSON.stringify(b?.properties ?? {})
   );
 }
-function before(e: StoryEvent, mode: string, p: Moment) {
-  if (!p.value) return false;
-  if (mode === "order") return e.rank != null && e.rank < Number(p.value);
-  if (!e.start || !["date", "day"].includes(mode)) return false;
-  const num = (v: string) => (mode === "day" ? Number(v) : Date.parse(v));
-  const d = num(e.end || e.start) - num(p.value);
-  return (
-    d < 0 || (d === 0 && !e.end && !!e.at && !!p.detail && /^\d\d:\d\d$/.test(p.detail) && e.at < p.detail)
-  );
-}
 type Snapshot = ReturnType<typeof projectState>;
 type Checkpoint = Pick<Snapshot, "now" | "conflicts"> & {
   warnings: Set<string>;
@@ -158,6 +148,9 @@ function indexLine(board: Board, line: string): LineIndex | null {
   // The full resolver collapses duplicate history entries but still records
   // conflicts. Those cannot be reconstructed from a history prefix alone.
   for (const event of events) {
+    // Even an interval without changes can end after several later rows.
+    // Its "after" state cannot be read from a prefix ordered by start time.
+    if (event.end) return null;
     if (!event.changes || event.changes.length < 2) continue;
     const keys = new Set(event.changes.map((f) => (f.phase || "after") + ":" + f.id));
     if (keys.size < event.changes.length) return null;
@@ -237,57 +230,53 @@ export function projectState(board: Board, points: Moment[]) {
     const line = p.timelineId,
       mode = board.clocks.find((c) => c.id === line)?.mode || "",
       events = activeEvents(board, line);
-    const groups = simultaneous(events);
     const ref = events.findIndex((e) => e.id === p.eventId);
-    const group = groups.get(p.eventId || "");
     const invalid =
       !!p.uncertain ||
       !!board.orderWarning ||
       (!!p.eventId && (ref < 0 || events[ref]?.timeConflict || unscheduled(events[ref])));
     const state = new Map(initial),
       affected = new Set<string>();
-    const batches = new Map<string, RecordAt[]>();
+    const timing = changeTiming(events, mode, p);
+    const batches = new Map<string, { day: number; group: number; phase: number; rows: RecordAt[] }>();
     events.forEach((e, i) => {
       if (!e.changes?.length || unscheduled(e)) return;
-      const same = !!group && group === groups.get(e.id);
       for (const fact of e.changes) {
         affected.add(fact.id);
-        if (invalid || e.timeConflict) {
+        const { included, day, group, phase } = timing(i, fact.phase);
+        if (invalid || e.timeConflict || included == null) {
           conflicts.add(fact.id);
           continue;
         }
-        if (ref < 0 ? !before(e, mode, p) : !same && i > ref) continue;
-        const stages = Object.keys(phaseText);
-        if (same && stages.indexOf(fact.phase || "after") > stages.indexOf(p.phase || "during")) continue;
-        const g = groups.get(e.id)?.[0] || e.id;
-        if (!batches.has(g)) batches.set(g, []);
-        batches.get(g)!.push({ fact, event: e });
+        if (!included) continue;
+        const key = [day, group, phase].join(":");
+        if (!batches.has(key)) batches.set(key, { day, group, phase, rows: [] });
+        batches.get(key)!.rows.push({ fact, event: e });
       }
     });
-    for (const rows of batches.values()) {
-      for (const phase of Object.keys(phaseText)) {
-        const batch = new Map<string, RecordAt>();
-        for (const r of rows.filter((r) => (r.fact.phase || "after") === phase)) {
-          const f = r.fact,
-            id = f.id;
-          const prior = state.get(id)?.fact;
-          r.prior = prior?.ended ? undefined : prior;
-          if (f.previous != null && f.previous !== (r.prior?.value || "")) r.warning = "原状态已改变";
-          else if ((f.ended && !r.prior) || sameFact(f, r.prior)) r.warning = "重复变化";
-          if (batch.has(id) && !sameFact(batch.get(id)!.fact, f)) {
-            conflicts.add(id);
-            r.warning = "同时变化冲突";
-          }
-          if (r.warning) issues.add(r.event!.title + " · " + r.warning);
-          batch.set(id, r);
-          const marker = JSON.stringify([id, r.event!.id, phase]);
-          if (!seen.has(marker)) {
-            history.push(r);
-            seen.add(marker);
-          }
+    const ordered = [...batches.values()].sort((a, b) => a.day - b.day || a.group - b.group || a.phase - b.phase);
+    for (const { phase, rows } of ordered) {
+      const batch = new Map<string, RecordAt>();
+      for (const r of rows) {
+        const f = r.fact,
+          id = f.id;
+        const prior = state.get(id)?.fact;
+        r.prior = prior?.ended ? undefined : prior;
+        if (f.previous != null && f.previous !== (r.prior?.value || "")) r.warning = "原状态已改变";
+        else if ((f.ended && !r.prior) || sameFact(f, r.prior)) r.warning = "重复变化";
+        if (batch.has(id) && !sameFact(batch.get(id)!.fact, f)) {
+          conflicts.add(id);
+          r.warning = "同时变化冲突";
         }
-        for (const [id, r] of batch) state.set(id, r);
+        if (r.warning) issues.add(r.event!.title + " · " + r.warning);
+        batch.set(id, r);
+        const marker = JSON.stringify([id, r.event!.id, phase]);
+        if (!seen.has(marker)) {
+          history.push(r);
+          seen.add(marker);
+        }
       }
+      for (const [id, r] of batch) state.set(id, r);
     }
     for (const id of affected) {
       const r = state.get(id);
@@ -333,10 +322,13 @@ export function cardState(b: Board, times: Times, id: string, docs: ProjectDocum
         ? (b.fact.level ?? 0) - (a.fact.level ?? 0)
         : 0),
   );
+  // An unresolved first change has no history entry to look up yet.
+  const unresolved = (f: Change) => state.conflicts.has(f.id) && applies(f, id);
   return {
     facts: facts.map((r) => describe(r.fact, names, id)),
     attributes: facts.filter((r) => r.fact.kind === "attribute").map((r) => r.fact.name),
-    uncertain: state.history.some((r) => state.conflicts.has(r.fact.id) && applies(r.fact, id)),
+    uncertain: state.conflicts.size > 0 && (worldOf(b).initial.some(unresolved) ||
+      b.events.some(e => e.changes?.some(unresolved))),
   };
 }
 export type Request = {

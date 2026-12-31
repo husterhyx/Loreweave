@@ -1,4 +1,6 @@
 import {
+  changeTiming,
+  spansDays,
   lineEvents,
   onLine,
   simultaneous,
@@ -91,14 +93,20 @@ export function stampLabel(s: Stamp) {
           ? "顺序 " + s.value
           : s.value;
 }
-// Internal cache keys only. Never pass a set of routes as an actual route ID.
+// These editor-only keys must never be sent as named route IDs.
+const conditionalPrefix = "\0scope:";
+const sharedPrefix = "\0routes:";
 export function timeScopeKey(scope: Scope) {
+  if (scope.kind === "event" || scope.kind === "node")
+    return conditionalPrefix + JSON.stringify([scope.kind, scope.id, scope.kind === "node" ? scope.optionId : null]);
   if (scope.kind !== "routes" || scope.ids.length < 2) return singleRoute(scope);
-  return "\0" + JSON.stringify([...new Set(scope.ids)].sort());
+  return sharedPrefix + JSON.stringify([...new Set(scope.ids)].sort());
 }
-// This is an editor-only lookup key. Never send it as a named route ID.
+export function timeProjectionKey(key: string) {
+  return key.startsWith(conditionalPrefix) ? "" : key;
+}
 export function isSharedTimeKey(key: string) {
-  return key.startsWith("\0");
+  return key.startsWith(sharedPrefix);
 }
 export function parseTime(content: string) {
   const marks: { stamp: Stamp; pos: number; scope?: Scope }[] = [];
@@ -229,18 +237,27 @@ function advance(state: Times, point: Point) {
   return next;
 }
 
-export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus = "ready") {
+// A conditional view replays only the open chapter from its common starting
+// time. Its anchors must not change the stream inherited by other chapters.
+export function storyTime(
+  docs: Body[], board?: Board, routeStatus: RouteStatus = "ready",
+  passage?: { key: string; initial: Times },
+) {
   const clocks = new Map(board?.clocks.map((c) => [c.id, c]));
   const events = new Map(board?.events.map((e) => [e.id, e]));
+  const pathsFor = (scope: Scope) => {
+    if (!passage) return timeRoutes(scope, events, board);
+    return scope.kind === "common" || timeScopeKey(scope) === passage.key ? undefined : [];
+  };
   const chapters = new Map<string, Chapter>();
   const paired: Point[] = [];
-  const view = board?.projectedRoute;
-  const streams = new Map<string, Times>([[view ?? "", new Map()]]);
+  const view = passage ? "" : board?.projectedRoute;
+  const streams = new Map<string, Times>([[view ?? "", passage?.initial ?? new Map()]]);
   const inherited = (id: string) => streams.get(id) ?? streams.get("")!;
   const targets = (ids?: string[]) => !ids ? streams.keys() : view === undefined ? ids : ids.filter(id => id === view);
   for (const doc of docs) {
     const { mode, marks, scope, routeId } = bodyTime(doc);
-    const routes = timeRoutes(scope, events, board);
+    const routes = pathsFor(scope);
     const route = view ?? routeId;
     // A hidden chapter can contain a visible scene or inline exception. Its
     // first visible words continue the selected route, never the hidden one.
@@ -250,7 +267,7 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
     const chapter: Chapter = { initial: state, points: [], states: [], mode };
     chapters.set(doc.id, chapter);
     for (const { pos, stamp: s, scope: local } of marks) {
-      const paths = local ? timeRoutes(local, events, board) : routes;
+      const paths = local ? pathsFor(local) : routes;
       const onRoute = !paths || paths.includes(route);
       const applies = onRoute || (!local && view === undefined);
       const line = s.timelineId, clock = clocks.get(line);
@@ -266,7 +283,7 @@ export function storyTime(docs: Body[], board?: Board, routeStatus: RouteStatus 
       if (s.endOf) {
         if (applies && last?.point.stamp.id === s.endOf) {
           // A branch may end a common range without closing it on other paths.
-          if (onRoute || last.point.docId === doc.id) last.point.closedBy = p;
+          if ((onRoute && !passage) || last.point.docId === doc.id) last.point.closedBy = p;
           p.label = last.previous ? "结束范围 · 恢复" + last.previous.label : "结束范围 · 回到未指定";
         } else if (applies) p.warning = "未找到当前对应的开始节点，可能已切换时间或范围交叉";
       } else {
@@ -368,7 +385,7 @@ export function timesAt(chapter: Chapter | undefined, pos: number): Times {
 }
 // A second clock can confirm or contradict a past experience. Never infer
 // chronology from the visual order of two unplaced, simultaneous or tied items.
-function evidence(board: Board, times: Times, settingId: string, primary = "") {
+function evidence(board: Board, times: Times, settingId?: string, primary = "") {
   const past = new Map<string, StoryEvent>(),
     blocked = new Set<string>(),
     uncertain = new Set<string>();
@@ -376,21 +393,22 @@ function evidence(board: Board, times: Times, settingId: string, primary = "") {
     ([a], [b]) => Number(b === primary) - Number(a === primary),
   )) {
     const a = point.stamp,
-      events = lineEvents(board, line);
+      events = lineEvents(board, line).filter((e) => e.progress !== "discarded");
     const ref = a.eventId ? events.find((e) => e.id === a.eventId) : undefined;
     const mode = board.clocks.find((c) => c.id === line)?.mode;
     const groups = ref ? simultaneous(events) : undefined;
+    const timing = ref && changeTiming(events, mode, a, groups);
+    const crossesDay = ref && a.phase === "after" && spansDays(ref, mode);
     const value = ref ? ref.start : a.value;
     const when = a.detail || ref?.at;
     const refIndex = ref ? events.indexOf(ref) : -1;
     for (const [index, e] of events.entries()) {
       if (
-        e.progress === "discarded" ||
-        !(
+        (settingId !== undefined && !(
           e.placeId === settingId ||
           e.participantIds?.includes(settingId) ||
           e.documentIds.includes(settingId)
-        )
+        ))
       )
         continue;
       let prior: boolean | undefined;
@@ -398,7 +416,10 @@ function evidence(board: Board, times: Times, settingId: string, primary = "") {
         uncertain.add(e.id);
         continue;
       }
-      if (ref && groups?.get(ref.id) === groups?.get(e.id)) prior = a.phase === "after";
+      if (timing && (e.end || crossesDay)) {
+        prior = timing(index).included;
+        if (prior == null) uncertain.add(e.id);
+      } else if (ref && groups?.get(ref.id) === groups?.get(e.id)) prior = a.phase === "after";
       else if (
         ref?.relations.some((r) => r.target === e.id && r.kind === "after") ||
         e.relations.some((r) => r.target === ref?.id && r.kind === "before")
@@ -433,7 +454,7 @@ function evidence(board: Board, times: Times, settingId: string, primary = "") {
     }
   return { events: [...past.values()], conflicts };
 }
-export function pastEvents(board: Board, times: Times, settingId: string) {
+export function pastEvents(board: Board, times: Times, settingId?: string) {
   return evidence(board, times, settingId).events;
 }
 

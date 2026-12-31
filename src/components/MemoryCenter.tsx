@@ -13,7 +13,7 @@ export function ProfileFields({ value, change }: { value: Profile; change: (v: P
     </select></label>
     {value.projectType === "custom" && <label>类型名称<input required maxLength={32} value={value.customName} placeholder="例如广播剧" onChange={e => change({ ...value, customName: e.target.value })} /></label>}
     <label>创作说明（可选）<textarea maxLength={500} rows={3} placeholder="例如通过对白与音效交代动作" value={value.brief} onChange={e => change({ ...value, brief: e.target.value })} /></label>
-    <small>类型和说明用于项目标识与 AI 上下文，随时可改，保留已有内容。</small>
+    <small>创作说明可写长期约定，例如「结尾由我写，只提建议」。AI 读取后需自行遵守，原文不会锁定。</small>
   </div>;
 }
 
@@ -21,7 +21,7 @@ export type LibraryTab = "all" | "current" | "pending" | "history" | "batch" | "
 export type LibraryRequest = { tab: LibraryTab; selection?: string; draft?: string; reviewMemoryId?: string };
 type Props = {
   projectId: string; projectName: string; documents: ProjectDocument[]; activeId: string | null;
-  request: LibraryRequest; onClose: () => void; onSaved: (entries: Memory[]) => void;
+  request: LibraryRequest; onClose: () => void; onSaved: (entries: Memory[], savedProfile?: Profile) => void;
   onAlreadyReviewed?: (entries: Memory[]) => void;
   onEvent?: (m:Memory)=>void;
   onSource: (id: string, excerpt?: string) => void;
@@ -103,7 +103,7 @@ export default function MemoryCenter({ projectId, projectName, documents, active
       if (action) {
         setEditing(null); setPendingDelete(undefined);
         if (action.type === "add") switchTab(tab === "current" && source === activeId ? "current" : "all");
-        setNotice("已保存到本机"); onSaved(data.entries);
+        setNotice("已保存到本机"); onSaved(data.entries, action.type === "profile" ? data.profile : undefined);
       } else {
         baseline.current = documents;
         setNotice("已重新读取项目资料");

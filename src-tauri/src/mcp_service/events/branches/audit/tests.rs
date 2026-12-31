@@ -218,6 +218,38 @@ fn key_story_preserves_alternatives_waivers_scope_and_unknowns() {
 }
 
 #[test]
+fn phase_order_key_story_uses_the_last_effective_change_before_the_checkpoint() {
+    let (c, mut b) = case_routes();
+    let changes = |value: &str| {
+        decode(&json!([{
+        "id":"report","kind":"attribute","subject":"p","name":"调查状态","value":value,"phase":"after"
+    }])).unwrap()
+    };
+    b.events[0].end = "10".into();
+    b.events[0].changes = changes("已结案");
+    let trial = b.events.last_mut().unwrap();
+    trial.requirement = Some(
+        decode(&json!({
+            "kind":"fact","factId":"report","op":"eq","value":"已结案"
+        }))
+        .unwrap(),
+    );
+    b.events.push(Event {
+        id: "report".into(),
+        timeline_id: "main".into(),
+        start: "3".into(),
+        changes: changes("调查中"),
+        ..Default::default()
+    });
+    let args =
+        json!({"inspection":"keyStory","eventId":"trial","phase":"before","routeId":"inspect"});
+    let status = |b: &Board| inspect(&c, b, &args, true).unwrap()["lanes"][0]["status"].clone();
+    assert_eq!(status(&b), "missing");
+    b.events.iter_mut().find(|e| e.id == "trial").unwrap().start = "11".into();
+    assert_eq!(status(&b), "met");
+}
+
+#[test]
 fn key_story_respects_occurrence_before_checkpoint_and_route_overrides() {
     let (c, mut b) = case_routes();
     let args = json!({"inspection":"keyStory","eventId":"trial","phase":"before"});

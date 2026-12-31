@@ -391,7 +391,20 @@ export default function RichEditor({ story,onEvent, onReview, reviewThreads, onR
   // Reference targets are updated whenever the parent saves a keystroke.
   // They must not themselves trigger normalization, or a pause while typing
   // would incorrectly turn a partial title into a link.
-  useEffect(() => { editor?.commands.setContent(contentValue(content), { emitUpdate: false }); onOutlineActiveRef.current(null); hideMenu(); hideImageMenu(); setHoveredReference(null); linkPickerOpenRef.current = false; setLinkPickerOpen(false); }, [documentId, editor, hideMenu, hideImageMenu]);
+  // useEditor already loaded this document. Replacing it again on mount
+  // moves the initial selection (and the story clock) to the last paragraph.
+  useEffect(() => {
+    // Let the trailing paragraph plugin run before the first user action
+    // without recording its normalization as an edit or an undo step.
+    if (editor && !editor.isDestroyed && editor.state.doc.lastChild?.type.name !== "paragraph")
+      editor.view.dispatch(editor.state.tr.setMeta("preventUpdate", true).setMeta("addToHistory", false));
+    onOutlineActiveRef.current(null);
+    hideMenu();
+    hideImageMenu();
+    setHoveredReference(null);
+    linkPickerOpenRef.current = false;
+    setLinkPickerOpen(false);
+  }, [documentId, editor, hideMenu, hideImageMenu]);
   useEffect(() => {
     if (!editor) return;
     if (lastLocal.current?.serialized === content && lastLocal.current.doc === editor.state.doc) return;

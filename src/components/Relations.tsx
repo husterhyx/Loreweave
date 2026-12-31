@@ -22,6 +22,7 @@ import {
   type TimelineRequest,
   type StoryEvent,
   blank,
+  calendarDay,
   unscheduled,
   dateLabel,
   timelineApi,
@@ -83,6 +84,26 @@ const tabs = [
   ["pending", "待确认", Inbox],
 ] as const;
 const eventsFor = (b: Board, line: string) => activeEvents(b, line).filter((e) => !unscheduled(e));
+// The list is ordered by start. A change at the end of a long event may
+// take effect after the last item in that list, including on a route override.
+function pairHistoryMoment(events: StoryEvent[], mode: string, request: Request) {
+  let latest: string | undefined, day: number | undefined;
+  let pairEnd = false;
+  for (const e of events) {
+    if (!e.changes?.length) continue;
+    const after = e.end ? e.changes.filter(f => !f.phase || f.phase === "after") : [];
+    const effective = calendarDay(mode, after.length ? e.end : e.start);
+    // Another event on the end date cannot prove the interval is over.
+    // Prefer the pair's own end marker in that tie. Otherwise keep line order.
+    const ownEnd = after.some(f => f.kind === "relation" &&
+      applies(f, request.focus || "") && applies(f, request.counterpart || ""));
+    if (day != null && effective != null && (day > effective || (day === effective && pairEnd && !ownEnd))) continue;
+    latest = e.id;
+    day = effective;
+    pairEnd = ownEnd;
+  }
+  return latest ?? "";
+}
 const eventOptions = (b: Board, line: string, events: StoryEvent[]) =>
   events.map((e) => ({
     id: e.id,
@@ -273,7 +294,9 @@ export default function Relations({ initial, docs, request: r, projectId, close,
   const clock = selectedClock ?? b.clocks[0];
   const local = selectedClock ? activeEvents(b, line) : [],
     scheduled = local.filter((e) => !unscheduled(e));
-  const moment = selectedMoment ?? ((route.id && !r.counterpart ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id || "");
+  const moment = selectedMoment ?? (r.counterpart
+    ? pairHistoryMoment(scheduled, clock.mode, r)
+    : (route.id ? scheduled : scheduled.filter(e => e.changes?.length)).at(-1)?.id ?? "");
   const atAnchor = anchorChoice && anchorChoice.id === moment && anchor?.timelineId === line ? anchor : undefined;
   const events = scheduled.filter((e) => showAll || !!e.changes?.length || [moment, other].includes(e.id));
   const current = scheduled.find((e) => e.id === moment);

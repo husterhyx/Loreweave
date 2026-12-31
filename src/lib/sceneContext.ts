@@ -2,8 +2,8 @@ import type { JSONContent } from "@tiptap/core";
 import { snapshot, timeMoments, worldOf, type Change, type RecordAt } from "./relations";
 import { manuscript, type Scene, type SceneRange } from "./scenes";
 import type { ProjectDocument } from "./project-api";
-import { roles, type Board } from "./timeline";
-import type { Times } from "./storyTime";
+import { onLine, roles, unscheduled, type Board } from "./timeline";
+import { eventTime, validValue, type Times } from "./storyTime";
 import type { Review } from "./reviews";
 import { sourceBlock } from "./sourceText";
 
@@ -48,12 +48,43 @@ export function sceneDetails(doc: ProjectDocument, r: SceneRange, board?: Board,
   return { passage, mentions, anchors, flags, events, threads };
 }
 
+export type PerspectiveMoment = { eventId: string; line: string; phase: import("./relations").Phase };
+
+// Use the route's own schedule, including overrides and inherited times.
+export function perspectiveTimes(board: Board, doc: ProjectDocument | undefined, moment: PerspectiveMoment): Times | string {
+  const { eventId, line, phase } = moment;
+  const clock = board.clocks.find(c => c.id === line);
+  const event = board.events.find(e => e.id === eventId && e.progress !== "discarded");
+  const slot = event && onLine(event, line);
+  if (board.uncertainEvents?.includes(eventId)) return "所选时点的事件条件未定";
+  if (board.excludedEvents?.includes(eventId)) return "本路线不经过所选时点";
+  if (!clock || !slot || unscheduled(slot) || slot.timeConflict) return "所选时点待核对";
+  return new Map([[line, { point: {
+    stamp: { id: "", timelineId: line, mode: clock.mode, name: clock.name, value: "", eventId, phase },
+    label: eventTime(slot, clock, phase), title: doc?.title ?? "", docId: doc?.id ?? "", name: clock.name, pos: 0,
+  } }]]);
+}
+
+export function perspectiveProblem(board: Board, times: Times) {
+  const points = [...times.values()].map(t => t.point);
+  if (!points.length) return "讲述时点未指定，可临时选择一个事件核对。";
+  return board.orderWarning || points.find(p => p.warning)?.warning
+    || (points.some(p => {
+      const { eventId, timelineId, mode, value } = p.stamp;
+      if (!eventId) return mode === "free" || mode === "custom" || !validValue(mode, value);
+      const e = board.events.find(e => e.id === eventId);
+      const slot = e && onLine(e, timelineId);
+      return !slot || unscheduled(slot) || slot.timeConflict;
+    }) ? "当前时间缺少可比较的依据，请选择已安排的事件。" : "");
+}
+
 // Events select the information to inspect, never the time of acquisition.
 // The caller supplies the telling position and its independently projected route.
-export function povCheck(s: Pick<Scene, "view" | "pov">, b: Board, times: Times, events: Set<string>,
+// Omit the event filter only when choosing from the person's full knowledge.
+export function povCheck(s: Pick<Scene, "view" | "pov">, b: Board, times: Times, events: Set<string> | undefined,
   original = b, resolved?: ReturnType<typeof snapshot>) {
   if (s.view !== "limited" || !s.pov) return [];
-  const linked = worldOf(b).secrets.filter((secret) => secret.eventIds.some((id) => events.has(id)));
+  const linked = worldOf(b).secrets.filter(secret => !events || secret.eventIds.some(id => events.has(id)));
   if (!linked.length) return [];
   const moments = timeMoments(times);
   const uncertain = !times.size || b.orderWarning || moments.some(t => t.uncertain);
@@ -84,6 +115,6 @@ export function povCheck(s: Pick<Scene, "view" | "pov">, b: Board, times: Times,
     const label = reason ? "待核对" : !item ? "无知情记录" : item.fact.ended ? "记录已结束"
       : item.fact.value === "知情" ? "已知情" : "仅有线索";
     return { id: secret.id, title: secret.title, label, reason, evidence: item,
-      eventIds: secret.eventIds.filter(id => events.has(id)) };
+      eventIds: secret.eventIds.filter(id => !events || events.has(id)) };
   });
 }

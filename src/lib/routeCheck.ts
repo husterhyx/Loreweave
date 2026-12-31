@@ -63,14 +63,48 @@ type EditorSelection = Editor["state"]["selection"];
 type Bounds = Pick<Passage, "from" | "to">;
 const selectionBounds = new WeakMap<EditorSelection, Bounds>();
 
+// A landing point immediately before the opening clock names the same
+// position. Never cross prose, choices or the end of this text block.
+function openingPrefix(node: Passage["doc"] | null) {
+  return node?.type.name === "hardBreak" || (node?.type.name === "storyCue" && node.attrs.kind === "point");
+}
+export function leadingContent(doc: Passage["doc"], at: number) {
+  if (!openingPrefix(doc.nodeAt(at))) return at;
+  const pos = doc.resolve(at);
+  for (let i = 0; i < pos.index(); i++)
+    if (!openingPrefix(pos.parent.child(i))) return at;
+  let next = at;
+  let point: number | undefined;
+  for (let i = pos.index(); i < pos.parent.childCount; i++) {
+    const node = pos.parent.child(i);
+    if (node.type.name === "timeAnchor") return next;
+    if (!openingPrefix(node)) return point ?? next;
+    if (node.type.name === "storyCue") point ??= next;
+    next += node.nodeSize;
+  }
+  return point ?? at;
+}
+
 // AllSelection includes the outer document, list and quote boundaries.
 // Resolve its content once per immutable ProseMirror selection for all panels.
 export function selectedContent(selection: EditorSelection): Bounds {
-  if (selection.empty) return selection;
   const cached = selectionBounds.get(selection);
   if (cached) return cached;
   const { from, to, $from: { doc } } = selection;
+  if (selection.empty) {
+    const at = leadingContent(doc, from);
+    if (at === from) return selection;
+    const bounds = { from: at, to: at };
+    selectionBounds.set(selection, bounds);
+    return bounds;
+  }
   if (doc.nodeAt(from)?.isText && doc.nodeAt(to - 1)?.isText) return selection;
+  const bounds = contentBounds(doc, from, to);
+  selectionBounds.set(selection, bounds);
+  return bounds;
+}
+
+export function contentBounds(doc: Passage["doc"], from: number, to: number): Bounds {
   let start: number | undefined, end = to;
   doc.nodesBetween(from, to, (node, pos) => {
     if (!isScopeItem(node)) return;
@@ -78,18 +112,25 @@ export function selectedContent(selection: EditorSelection): Bounds {
     start ??= Math.max(from, pos + inset);
     end = Math.min(to, pos + node.nodeSize - inset);
   });
-  const bounds = start == null ? { from, to } : { from: start, to: end };
-  selectionBounds.set(selection, bounds);
-  return bounds;
+  return start == null ? { from, to } : { from: start, to: end };
 }
 
 // At the boundary of two runs, prefer the one starting here. At the end
 // of a paragraph, keep the preceding run without crossing a block boundary.
 export function passageCursor(doc: Passage["doc"], at: number) {
+  at = leadingContent(doc, at);
   const pos = doc.resolve(at);
   const right = doc.nodeAt(at);
   if (isPassageLeaf(right)) return at - pos.textOffset;
-  const left = pos.nodeBefore;
+  let left = pos.nodeBefore;
+  // Soft breaks carry no passage scope. Stay inside this paragraph and
+  // stop at a scene cue or time marker instead of using an earlier run.
+  let index = pos.index();
+  while (left?.type.name === "hardBreak") {
+    at -= left.nodeSize;
+    left = index > 1 ? pos.parent.child(index - 2) : null;
+    index--;
+  }
   return left && isPassageLeaf(left) ? at - left.nodeSize : undefined;
 }
 
@@ -104,7 +145,7 @@ export function passageTarget({ doc, from, to }: Passage) {
   let previous: typeof doc | null = null;
   let breaks = 0;
   doc.descendants((n, pos, parent) => {
-    if (pos > to) return false;
+    if (pos > (cursorPos ?? to)) return false;
     if (n.type.name === "storyCue" && !cursor && pos >= from && pos < to) crossesCue = true;
     if (n.type.name === "horizontalRule" && pos >= from && pos < to) crossesRule = true;
     // Keep internal line breaks in the quote without assigning them leaf

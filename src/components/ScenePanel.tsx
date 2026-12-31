@@ -3,7 +3,7 @@ import { ChevronRight, Eye, EyeOff, Plus, PanelsTopLeft, Pencil } from "lucide-r
 import type { Editor, EditorEvents } from "@tiptap/core";
 import { autoReferenceMeta } from "./DocumentReference";
 import { scopeFromAttrs } from "../lib/branches";
-import { selectedContent } from "../lib/routeCheck";
+import { leadingContent, selectedContent } from "../lib/routeCheck";
 import type { Node } from "@tiptap/pm/model";
 import type { ProjectDocument } from "../lib/project-api";
 import {
@@ -176,6 +176,7 @@ type PanelProps = Inputs & {
   event: (id: string) => void;
   review: (id: string) => void;
   ask: (id: string) => void;
+  prepareWriting?: (seed: import("../lib/writingContext").WritingSeed) => void;
   link: (id: string) => void;
   threads: Review[];
 };
@@ -198,14 +199,15 @@ function Current({ r, editor, props, more, expand, source }: {
     start++;
     node = node.firstChild;
   }
+  start = leadingContent(editor.state.doc, start);
   const sceneRoute = timeScopeKey(s.storyScope ?? scopeFromAttrs(editor.state.doc.attrs));
   const chapter = m.chapterForRoute(sceneRoute);
   // All projections retain the physical markers. Keep the same edit target
   // even while the scene's route has not finished loading.
-  const first = node.type.name === "timeAnchor" ? (chapter ?? m.chapter)?.points.find((p) => p.pos === start) : undefined;
+  const first = (chapter ?? m.chapter)?.points.find((p) => p.pos === start);
   const times = (pos: number) => (chapter ? timesAt(chapter, pos) : undefined);
   const empty = isSharedTimeKey(sceneRoute) ? "时间待确定" : "未指定";
-  const opening = chapter ? labels(times(start + (first ? node.nodeSize : 0)), empty) : "待核对场景路线",
+  const opening = chapter ? labels(times(start + (first ? 1 : 0)), empty) : "待核对场景路线",
     last = chapter ? labels(times(finish), empty) : opening;
   const info = useMemo(
     () => (more ? sceneDetails(doc, r, m.board, threads) : null),
@@ -287,7 +289,8 @@ function Current({ r, editor, props, more, expand, source }: {
               批注 · {t.text.slice(0, 36)} ↗
             </button>
           ))}
-          <Perspective {...props} editor={editor} source={source} range={r} edit={preview ? undefined : props.editSetting} />
+          <Perspective {...props} editor={editor} source={source} range={r} edit={preview ? undefined : props.editSetting}
+            prepareWriting={preview ? undefined : props.prepareWriting} />
           {s.view === "limited" && !preview &&
             <button disabled={!!problem} title={problem} onClick={() => props.ask(s.id)}>请求本场视角审阅 ↗</button>}
           {!preview && (

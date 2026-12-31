@@ -297,6 +297,92 @@ export function onLine(e: StoryEvent, line: string): StoryEvent | undefined {
   return s ? { ...e, ...s, rank: s.rank ?? null, at: s.at, sequence: s.sequence, timeConflict: conflictOn(e, line) } : undefined;
 }
 const projected = new WeakMap<Board, Map<string, StoryEvent[]>>();
+// A symbolic date cannot be compared by its spelling. Only follow explicit
+// sequencing links on this timeline, treating simultaneous events as one node.
+function relativeOrder(events: StoryEvent[], group: number[], index: Map<string, number>, ref: number) {
+  const prior = events.map((): number[] => []);
+  const later = events.map((): number[] => []);
+  events.forEach((event, i) => {
+    for (const { kind, target } of event.relations) {
+      const j = index.get(target);
+      if (j == null || (kind !== "before" && kind !== "after")) continue;
+      const [a, b] = kind === "before" ? [group[i], group[j]] : [group[j], group[i]];
+      prior[b].push(a);
+      later[a].push(b);
+    }
+  });
+  const order = new Map<number, boolean>();
+  for (const edges of [prior, later]) {
+    const todo = [group[ref]];
+    while (todo.length) {
+      for (const next of edges[todo.pop()!]) {
+        if (order.has(next)) continue;
+        order.set(next, edges === prior);
+        todo.push(next);
+      }
+    }
+  }
+  return order;
+}
+
+export function calendarDay(mode: string | undefined, value?: string) {
+  if (!value || (mode !== "day" && mode !== "date")) return undefined;
+  const n = mode === "day" ? Number(value) : Date.parse(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+// An end on the same day retains the ordering known at the start.
+export function spansDays(event: StoryEvent, mode: string | undefined) {
+  return !!event.end && calendarDay(mode, event.start) !== calendarDay(mode, event.end);
+}
+
+// Keep in sync with world::resolve. "Before" and "during" take effect at
+// the start. Only "after" uses the end, which has no time of day.
+export function changeTiming(
+  events: StoryEvent[],
+  mode: string | undefined,
+  point: import("./relations").Moment,
+  groups = simultaneous(events),
+) {
+  const index = new Map(events.map((e, i) => [e.id, i]));
+  const group = events.map((e, i) => index.get(groups.get(e.id)?.[0] || e.id) ?? i);
+  const ref = index.get(point.eventId || "") ?? -1;
+  const anchor = events[ref];
+  const phaseIndex = { before: 0, during: 1, after: 2 };
+  const cutoff = phaseIndex[point.phase || "during"];
+  const atEnd = !!anchor?.end && point.phase === "after";
+  const crossesDay = atEnd && spansDays(anchor, mode);
+  const boundary = anchor ? (atEnd ? anchor.end : anchor.start) : point.value;
+  const dated = mode === "day" || mode === "date";
+  const limit = calendarDay(mode, boundary);
+  let order: Map<number, boolean> | undefined;
+  return (i: number, phase: import("./relations").Phase = "after") => {
+    const e = events[i];
+    const ends = phase === "after" && !!e.end;
+    // Simultaneous events share one start, but may have different ends.
+    const effective = calendarDay(mode, ends ? e.end : events[group[i]].start);
+    const same = ref >= 0 && group[i] === group[ref];
+    let included: boolean | undefined;
+    if (ref < 0) {
+      included = mode === "order"
+        ? !!boundary && e.rank != null && e.rank < Number(boundary)
+        : effective != null && limit != null && (effective < limit ||
+          (effective === limit && !ends && !!e.at && !!point.detail &&
+            /^\d\d:\d\d$/.test(point.detail) && e.at < point.detail));
+    } else if (i === ref || (same && (!ends || point.phase !== "after"))) {
+      included = phaseIndex[phase] <= cutoff;
+    } else if (dated && (ends || crossesDay)) {
+      if (effective != null && limit != null)
+        included = effective < limit || (same && effective === limit && atEnd && ends);
+    } else if (ends && (mode === "free" || mode === "custom")) {
+      order ??= relativeOrder(events, group, index, ref);
+      included = order.get(group[i]);
+    } else {
+      included = i < ref;
+    }
+    return { included, day: effective ?? Infinity, group: group[i], phase: phaseIndex[phase] };
+  };
+}
 export function lineEvents(b: Board, line: string) {
   let byLine = projected.get(b);
   if (!byLine) {

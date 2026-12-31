@@ -790,6 +790,17 @@ try {
   assert.equal(await page.evaluate(() => window.docs[2].revision), "3");
   console.log("Delayed revision, cross-chapter recall, legacy POV conflict, cancel, repair and knowledge evidence passed.");
   await photo("perspective");
+  await button("准备创作资料 ↗").click();
+  const writing = page.locator(".writing-context");
+  assert.equal(await writing.getByLabel("创作视角人物").inputValue(), "d2");
+  await writing.getByText(/人物已知与来源 · 1/).click();
+  await writing.getByText(/信件的内容/).click();
+  await writing.getByLabel("附上人物、路线与时点").check();
+  const knowledge = await writing.getByLabel("创作资料复制预览").inputValue();
+  assert.match(knowledge, /旅客敲门 · 进行中[\s\S]+信件的内容[\s\S]+知情来源 · 《旅客敲门》 · 进行中/);
+  assert.doesNotMatch(knowledge, /信件下落|门外传来脚步声/);
+  await button("关闭审阅中心").click();
+  assert.equal(await page.evaluate(() => window.docs[1].content), original);
   await page.locator(".sc-pov").getByText(/依据 · 旅客敲门 · 进行中/).click();
   await button("编辑", page.locator(".tl-panel")).click();
   await page.locator(".tl-editor").getByLabel("开始", { exact: true }).fill("次日清晨");
@@ -1281,7 +1292,49 @@ try {
     assert.ok(await dialog.getByRole("button", { name: "下载并验证" }).isEnabled());
     await dialog.getByRole("button", { name: "稍后再说" }).click();
     await dialog.waitFor({ state: "detached" });
+    await page.locator(".ProseMirror").getByText("雪落在旅店的窗檐上。").click();
+    await page.getByRole("button", { name: /审阅中心/ }).first().click();
+    const panel = page.getByRole("dialog", { name: "审阅中心" });
+    await button("创作资料", panel).click();
+    assert.ok(await button("复制创作资料", panel).isDisabled());
+    await panel.getByLabel("本次创作要求").fill("给三条建议。");
+    await panel.getByLabel("创作视角人物").selectOption("d2");
+    await panel.getByLabel("创作故事时点").selectOption(JSON.stringify(["knock","inn"]));
+    await panel.getByLabel("附上正文摘录").check();
+    await panel.getByLabel("附上人物、路线与时点").check();
+    await panel.getByText("参考设定与事件", { exact: true }).click();
+    await panel.getByLabel("参考设定", { exact: true }).selectOption("d2");
+    await panel.getByText("设定 · 守夜人", { exact: true }).click();
+    const output = panel.getByLabel("创作资料复制预览");
+    assert.match(await output.inputValue(), /旅客敲门[\s\S]+雪落在旅店/);
+    await panel.getByLabel("这段留给我写，不附原文").check();
+    await panel.getByLabel(/作者预留说明/).fill("开门后的第一句话由我写。");
+    const preview = await output.inputValue();
+    assert.doesNotMatch(preview, /雪落在旅店|旅店的故事|旧钥匙|钥匙有两把/);
+    assert.match(preview, /开门后的第一句话由我写。[\s\S]+不要代写[\s\S]+设定 · 守夜人/);
+    const reviewBounds = await panel.boundingBox();
+    const header = panel.locator(":scope > header");
+    for (const name of ["批注与建议", /^本地检查/, "路线检查", "综合对照", "请求 AI 审阅", "创作资料"]) {
+      const view = button(name, header);
+      await view.click();
+      assert.equal(await view.getAttribute("aria-pressed"), "true");
+      assert.deepEqual(await panel.boundingBox(), reviewBounds, "Review dialog moved or resized on " + name);
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight),
+        "Review content must scroll inside its panel on " + name);
+    }
+    assert.equal(await output.inputValue(), preview);
+    await button("复制创作资料", panel).click();
+    assert.equal(await page.evaluate(() => window.copied), preview);
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await panel.screenshot({ path: resolve(tmpdir(), "loreweave-scene-writing-" + theme + ".png") });
+    await button("关闭审阅中心", panel).click();
+    await page.getByRole("button", { name: /审阅中心/ }).first().click();
+    await button("创作资料", panel).click();
+    assert.ok(await button("复制创作资料", panel).isDisabled());
+    assert.equal(await panel.getByLabel("本次创作要求").inputValue(), "");
+    await button("关闭审阅中心", panel).click();
   }
+  console.log("Writing context passed in both themes, including exact clipboard text and author reservations.");
   assert.deepEqual(errors, []);
   console.log(
     "Scene UI passed: create, fold, jump, inspector, POV request, preview, plan, drag, transfer, place, focus, hide and restore, narrow viewport, auto-link on punctuation and blur, MCP backfill and undo, selected hover attributes, relation event and phase, cross-scene quote guard, quoted and shared opening anchors, divergent inheritance, project popup handoff, stable AI settings, branch add buttons and read-only relation routes, compact chapter rows, icon autosave, two-theme palettes, paged recovery, memory review handoff, per-marker payoff stages, inline plan counts, exact Flag jumps and two-theme release notes.",

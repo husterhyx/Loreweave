@@ -345,6 +345,83 @@ pub(crate) fn benchmark(id: &str, did: &str, count: usize) -> Value {
 }
 
 #[test]
+fn guidance_has_priority_and_never_silently_disappears_at_low_budget() {
+    use crate::mcp_service::events;
+    let c = fixture();
+    let mut board = events::snapshot(&c).unwrap();
+    board["world"]["initial"] = json!((0..27).map(|i| json!({
+        "id":format!("trait{i}"),"kind":"attribute","subject":"b",
+        "name":format!("公开属性{i}"),"value":"普通参考资料".repeat(6)
+    })).collect::<Vec<_>>());
+    events::restore(&c, &board).unwrap();
+    let mut lib = Library::load(&c).unwrap();
+    lib.profile.brief = "结尾由作者亲自创作，请只提建议。".repeat(2);
+    let args = json!({"includeRelations":true,"maxTokens":2000});
+    let full = context::build(&c, &lib, &args).unwrap();
+    assert!(full["relations"].as_array().is_some_and(|r| !r.is_empty()));
+    assert!(full["omittedRelations"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(full["guidance"], json!([lib.profile.brief]));
+    assert!(full.get("guidanceOmitted").is_none());
+    assert!(context::fits(&full, 2000));
+    lib.profile.brief = "禁止代写结局".repeat(50);
+    let mut small = json!({"maxTokens":500});
+    let short = context::build(&c, &lib, &small).unwrap();
+    assert!(short.get("guidance").is_none());
+    assert_eq!(short["guidanceOmitted"], true);
+    assert!(short["guidanceHint"].as_str().unwrap().contains("maxTokens"));
+    assert!(context::fits(&short, 500));
+    small["knownDigest"] = short["digest"].clone();
+    let repeat = context::build(&c, &lib, &small).unwrap();
+    assert_eq!(repeat["unchanged"], true);
+    assert_eq!(repeat["guidanceOmitted"], true);
+    small["maxTokens"] = json!(2000);
+    let recovered = context::build(&c, &lib, &small).unwrap();
+    assert_eq!(recovered["guidance"], json!([lib.profile.brief]));
+    assert!(recovered.get("guidanceOmitted").is_none());
+}
+
+#[test]
+fn phase_order_context_and_relations_show_the_same_effective_change() {
+    use crate::mcp_service::events;
+    let c = fixture();
+    let mut board = events::snapshot(&c).unwrap();
+    board["clocks"][0]["mode"] = json!("day");
+    board["direct"] = json!(true);
+    board["world"] = json!({"direct":true});
+    events::restore(&c, &board).unwrap();
+    let change = |phase: &str, value: &str| {
+        json!({
+            "kind":"attribute","subject":"b","name":"航程状态","phase":phase,"value":value
+        })
+    };
+    let saved = events::propose(&c, &json!({"items":[
+        {"title":"航行","start":"1","end":"10","changes":[change("during","在途"),change("after","归港")]},
+        {"title":"途中停靠","start":"3","changes":[change("after","停靠")]},
+        {"title":"返乡","start":"11"}
+    ]}), true).unwrap();
+    let lib = Library::load(&c).unwrap();
+    for (i, expected, source) in [(1, "停靠", 1), (0, "归港", 0), (2, "归港", 0)] {
+        let args = json!({"eventId":saved[i]["eventId"],"includeRelations":true});
+        let ctx = context::build(&c, &lib, &args).unwrap();
+        let result = events::world::read(
+            &c,
+            &json!({
+                "eventId":saved[i]["eventId"],"includeHistory":true
+            }),
+        )
+        .unwrap();
+        assert_eq!(ctx["relations"][0]["value"], expected);
+        assert_eq!(ctx["relations"][0]["eventId"], saved[source]["eventId"]);
+        assert_eq!(ctx["relations"][0], result["items"][0]);
+        assert_eq!(result["items"][1]["history"]["value"], "在途");
+        assert_eq!(result["items"][2]["history"]["value"], "停靠");
+        if i != 1 {
+            assert_eq!(result["items"][3]["history"]["value"], "归港");
+        }
+    }
+}
+
+#[test]
 fn context_uses_one_time_selector_for_events_and_relations() {
     use crate::mcp_service::events;
     let c = fixture();

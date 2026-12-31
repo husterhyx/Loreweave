@@ -92,6 +92,103 @@ function pairClocks() {
   return b;
 }
 const pairRequest = { tab: "history" as const, focus: "p0", counterpart: "p1", line: "main" };
+
+it.each(["day","date"] as const)("opens pair history at the latest effective change on a %s timeline", mode => {
+  const b = board();
+  b.clocks[0].mode = mode;
+  b.world!.initial = [];
+  const day = (n:number) => mode === "day" ? String(n) : "2026-12-"+String(n).padStart(2,"0");
+  b.events = [
+    {...b.events[0], start:day(1),end:day(10), at:"", changes:[{...f,value:"敌对",phase:"after"}]},
+    {...b.events[1], start:day(3), changes:[f]},
+  ];
+  mount(b,pairRequest);
+  const moment = screen.getByLabelText("查看时点") as HTMLSelectElement;
+  expect(moment.value).toBe("e");
+  expect(screen.getByText("截至当前时点 · 2 条")).toBeTruthy();
+  fireEvent.change(moment,{target:{value:"reveal"}});
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+  fireEvent.change(moment,{target:{value:""}});
+  expect(screen.getByText("截至当前时点 · 0 条")).toBeTruthy();
+});
+it("does not lose the only pair change to an unrelated attribute during a voyage",()=>{
+  const b=board();
+  b.world!.initial=[];
+  b.events=[
+    {...b.events[0],start:"1",end:"10",at:"",changes:[f]},
+    {...b.events[1],start:"3",changes:[{id:"other",subject:"p2",kind:"attribute",name:"位置",value:"港口"}]},
+  ];
+  mount(b,pairRequest);
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+  expect(screen.getByText(/伙伴/,{selector:".rw-block > strong"})).toBeTruthy();
+});
+
+it.each([
+  {day:"11",phase:"after",expected:"reveal"},
+  {day:"3",phase:"during",expected:"reveal"},
+  {day:"10",phase:"after",expected:"e"},
+] as const)("uses the effective phase for a voyage and an unrelated change on day $day ($phase)",({day,phase,expected})=>{
+  const b=board();
+  b.world!.initial=[];
+  b.events=[
+    {...b.events[0],start:"1",end:"10",at:"",changes:[{...f,phase}]},
+    {...b.events[1],start:day,changes:[{id:"other",subject:"p2",kind:"attribute",name:"位置",value:"港口"}]},
+  ];
+  mount(b,pairRequest);
+  expect((screen.getByLabelText("查看时点") as HTMLSelectElement).value).toBe(expected);
+  expect(screen.getByText("截至当前时点 · 1 条")).toBeTruthy();
+});
+
+it.each(["free", "custom"] as const)("applies an ordered symbolic interval on %s to history and hover in both directions",mode=>{
+  const b = board();
+  b.clocks[0].mode = mode;
+  const voyage = {...b.events[0],start:"首航日",end:"归港日",at:""};
+  const home = {...b.events[1],start:"次年返乡",changes:[],relations:[{kind:"after" as const,target:"e"}]};
+  b.events = [voyage,home];
+  const point = {timelineId:"main",eventId:"reveal",phase:"after" as const};
+  const atHome = (b:Board)=>snapshot(b,[point]);
+  expect(atHome(b).now.get("x")?.fact.value).toBe("敌对");
+  const times:any=new Map([["main",{point:{stamp:point}}]]);
+  expect(cardState(b,times,"p1",docs).facts).toContain("敌对 · 阿禾");
+  const reverse:Board={...b,events:[{...voyage,relations:[{kind:"before",target:home.id}]},{...home,relations:[]}]};
+  expect(atHome(reverse).now.get("x")?.fact.value).toBe("敌对");
+  const ambiguous={...b,events:[voyage,{...home,relations:[]}]};
+  expect(atHome(ambiguous).conflicts.has("x")).toBe(true);
+  expect(cardState(ambiguous,times,"p1",docs)).toMatchObject({facts:[],uncertain:true});
+  expect(cardState({...ambiguous,world:emptyWorld},times,"p1",docs).uncertain).toBe(true);
+  const arrival = {...blank("main"),id:"arrival",start:"归港日",relations:[{kind:"after" as const,target:"e"}]};
+  const bell = {...blank("main"),id:"bell",start:"归港日",relations:[{kind:"same" as const,target:arrival.id}]};
+  const throughGroup: Board = {...b,events:[voyage,arrival,bell,{...home,relations:[{kind:"after",target:bell.id}]}]};
+  expect(atHome(throughGroup).now.get("x")?.fact.value).toBe("敌对");
+  mount(b,{...pairRequest,event:"reveal"});
+  expect(screen.getByText("截至当前时点 · 2 条")).toBeTruthy();
+  expect(screen.getByText(/敌对/,{selector:".rw-block > strong"})).toBeTruthy();
+});
+it("orders simultaneous intervals by their own ends and checks changes at a shared end together", () => {
+  const b = board();
+  b.events = [
+    {...b.events[0], start: "1", at: "", end: "10", relations: [{kind: "same", target: "reveal"}]},
+    {...b.events[1], start: "1", end: "5"},
+  ];
+  const after = (board: Board, eventId: string) => snapshot(board, [{timelineId:"main", eventId, phase:"after"}]);
+  expect(after(b, "reveal").now.get("x")?.fact.value).toBe("朋友");
+  expect(after(b, "e").now.get("x")?.fact.value).toBe("敌对");
+  const together = structuredClone(b);
+  together.events[1].end = "10";
+  expect(after(together, "e").conflicts.has("x")).toBe(true);
+});
+it("orders changes by effective date in pair history even when a later start ends earlier",()=>{
+  const b=board();
+  const voyage={...b.events[0],start:"1",end:"10",at:"",changes:[{...f,value:"决裂",phase:"after" as const,previous:"朋友"}]};
+  b.events=[voyage,{...b.events[1],start:"3",end:"5"},{...blank("main"),start:"11",id:"home",title:"返乡"}];
+  const state=snapshot(b,[{timelineId:"main",eventId:"e",phase:"after"}]);
+  expect(state.history.map(r=>r.fact.value)).toEqual(["伙伴","朋友","决裂"]);
+  expect(state.now.get("x")?.prior?.value).toBe("朋友");
+  expect(state.issues).toEqual([]);
+  expect(snapshot(b,[{timelineId:"main",value:"11"}]).now.get("x")?.fact.value).toBe("决裂");
+  mount(b,{...pairRequest,event:"e"});
+  expect(screen.getByText("截至当前时点 · 3 条")).toBeTruthy();
+});
 it("distinguishes a conflicting viewing moment from an empty pair history", () => {
   const b = pairClocks();
   b.events.push(

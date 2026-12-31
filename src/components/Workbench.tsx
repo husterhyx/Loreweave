@@ -38,25 +38,32 @@ export function withLayout(p: Profile, layout = preset(p.projectType)): Profile 
 }
 type Data = { profile: Profile; plans: Scene[] };
 export function useWorkbench(id?: string) {
-  const [loaded, set] = useState<Data & { id: string }>();
+  const [loaded, set] = useState<{
+    id: string; request: number; profile: Profile; plans?: Scene[];
+    briefStatus: "loading" | "ready" | "failed"; error?: string;
+  }>();
   const seq = useRef(0);
-  const [error, fail] = useState("");
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (saved?: Profile) => {
     const n = ++seq.current;
     if (!id) return;
+    // The save response already contains the committed brief. Other reloads
+    // may reuse the old layout, but must not offer the old brief for copying.
+    set(previous => {
+      const old = previous?.id === id ? previous : undefined;
+      return { id, request:n, plans:old?.plans, profile:saved ?? old?.profile ?? initialProfile,
+        briefStatus:saved ? "ready" : "loading" };
+    });
     try {
       const data = await invoke<Data>("project_workbench", { projectId: id });
       if (n === seq.current) {
-        set({ ...data, id });
-        fail("");
+        set({ ...data, id, request:n, briefStatus:"ready" });
       }
     } catch (e) {
-      if (n === seq.current) fail("工作台暂时无法读取。" + String(e));
+      if (n === seq.current) set(old => old?.request === n
+        ? { ...old, briefStatus:"failed", error:"工作台暂时无法读取。" + String(e) } : old);
     }
   }, [id]);
   useEffect(() => {
-    set(undefined);
-    fail("");
     void refresh();
     return () => {
       seq.current++;
@@ -66,7 +73,9 @@ export function useWorkbench(id?: string) {
   const profile = data?.profile ?? initialProfile;
   const layout = layoutFor(profile);
   const shown = (key: Module) => !layout.hidden.includes(key);
-  return { profile, layout, shown, plans: data?.plans ?? [], ready: !!data, error, refresh };
+  return { profile, layout, shown, plans: data?.plans ?? [], ready: !!data?.plans, error:data?.error ?? "", refresh,
+    briefStatus:data?.briefStatus ?? "loading",
+    briefCurrent:() => data?.briefStatus === "ready" && data.request === seq.current };
 }
 
 export function LayoutFields({

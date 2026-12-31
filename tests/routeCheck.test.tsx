@@ -92,6 +92,36 @@ it.each([
   expect(title()).toBe("剧情路线 · 转述");
 });
 
+it.each([1,2])("uses the first local run before %i leading soft breaks", count => {
+  editor.commands.setContent("<p>旅人点头。</p>");
+  applyScope(editor, false, "quick");
+  editor.commands.setTextSelection({from:1,to:6});
+  applyScope(editor, true, "friends");
+  editor.commands.setTextSelection(1);
+  for(let i=0; i<count; i++) editor.commands.setHardBreak();
+  for(let i=1; i<=count+1; i++) {
+    editor.commands.setTextSelection(i);
+    expect(scopeAt(editor)).toEqual({kind:"routes",ids:["friends"]});
+    expect(passageTarget({doc:editor.state.doc,from:i,to:i})).toEqual({first:0,last:0,quote:"旅人点头。"});
+  }
+});
+
+it("retains the local scope after consecutive soft breaks but not across an empty paragraph",()=>{
+  editor.commands.setContent("<p>旅人点头。</p>");
+  applyScope(editor, false, "quick");
+  editor.commands.setTextSelection({from:1,to:6});
+  applyScope(editor, true, "friends");
+  editor.commands.setTextSelection(6);
+  for (let i=0; i<2; i++) {
+    editor.commands.setHardBreak();
+    const {from,to}=editor.state.selection;
+    expect(scopeAt(editor)).toEqual({kind:"routes",ids:["friends"]});
+    expect(passageTarget({doc:editor.state.doc,from,to})).toEqual({first:0,last:0,quote:"旅人点头。"});
+  }
+  editor.commands.splitBlock();
+  expect(scopeAt(editor)).toEqual({kind:"routes",ids:["quick"]});
+});
+
 it.each(["<p>旅人点头。</p>", "<blockquote><p>旅人点头。</p></blockquote>",
   "<ul><li><p>旅人点头。</p></li></ul>", "<p></p><p>旅人点头。</p><p></p>"])(
   "uses the first selected content for Ctrl+A and manual selection in %s", html => {

@@ -2,6 +2,8 @@ import { flagReport, rememberFlagRoute } from "../lib/flagPlans";
 import { chapterScenes, routeOf, sceneTitle, singleRoute } from "../lib/scenes";
 import { povProblem } from "../lib/settings";
 import AuditPanel from "./AuditPanel";
+import WritingContext, { type WritingSource } from "./WritingContext";
+import type { WritingSeed } from "../lib/writingContext";
 import type { AuditOpen, AuditPreview, AuditSourceStatus } from "../lib/audit";
 import { flagIssues } from "../lib/reviews";
 import { localCategories, LocalGroup, localQueue, type VisitLocation } from "./LocalChecks";
@@ -172,6 +174,8 @@ function LocalResults({
 
 const lastAudit = new Map<string, AuditOpen>();
 type Props = {
+  writingSource?: WritingSource;
+  writingSeed?: WritingSeed;
   localSession?: CheckVisit;
   visitError?: string;
   visitLocal?: VisitLocation;
@@ -242,6 +246,8 @@ function Draft({
 }
 
 export default function ReviewCenter({
+  writingSource,
+  writingSeed,
   localSession,
   visitError,
   visitLocal,
@@ -270,12 +276,14 @@ export default function ReviewCenter({
 }: Props) {
   const modal = useRef<HTMLDialogElement>(null);
   const [audit, inspect] = useState<AuditOpen | undefined>(
-    () => inspection ?? (!local && !selection && !reviewId && !sceneId ? lastAudit.get(projectId) : undefined),
+    () => inspection ?? (!local && !selection && !reviewId && !sceneId && !writingSeed ? lastAudit.get(projectId) : undefined),
   );
   useEffect(() => {
     if (audit) lastAudit.set(projectId, { mode: audit.mode });
   }, [projectId, audit]);
-  const [tab, setTab] = useState(sceneId ? "ask" : local ? "local" : selection ? "new" : "list");
+  const [tab, setTab] = useState(writingSeed ? "writing" : sceneId ? "ask" : local ? "local" : selection ? "new" : "list");
+  const [writingStarted, startWriting] = useState(!!writingSeed);
+  const writing = !audit && tab === "writing";
   const [category, setCategory] = useState<keyof typeof categories>(localSession?.filter ?? "all");
   const [route, setRoute] = useState("");
   const [routeIssues, checked] = useState<Notice[]>();
@@ -949,7 +957,7 @@ export default function ReviewCenter({
   return (
     <dialog
       ref={modal}
-      className={"memory-center review-center" + (audit ? " with-audit" : "")}
+      className="memory-center review-center"
       aria-label="审阅中心"
       onCancel={(e) => {
         e.preventDefault();
@@ -962,7 +970,7 @@ export default function ReviewCenter({
         <div className="review-tabs" role="group" aria-label="审阅视图">
           <button
             disabled={busy}
-            aria-pressed={!audit && tab !== "local" && tab !== "ask"}
+            aria-pressed={!audit && tab !== "local" && tab !== "ask" && !writing}
             onClick={() => go("list", thread?.id)}
           >
             <MessageSquareText size={15} />
@@ -1001,6 +1009,8 @@ export default function ReviewCenter({
               </button>
             </>
           )}
+          {writingSource && <button disabled={busy} aria-pressed={writing} title="准备 AI 创作资料"
+            onClick={() => { startWriting(true); go("writing"); }}>创作资料</button>}
         </div>
         <button
           className="review-outline"
@@ -1014,7 +1024,11 @@ export default function ReviewCenter({
           <X size={17} />
         </button>
       </header>
-      {audit && storyBoard ? (
+      {writingStarted && writingSource && <div hidden={!writing} className="wc-host">
+        <WritingContext projectId={projectId} documents={documents} active={active} source={writingSource}
+          seed={writingSeed} status={timelineStatus} refresh={refreshTimeline} ready={ready} />
+      </div>}
+      {writing ? null : audit && storyBoard ? (
         <AuditPanel
           key={audit.mode}
           target={audit}
